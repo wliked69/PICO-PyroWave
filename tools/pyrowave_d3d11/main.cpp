@@ -18,7 +18,11 @@
 #include <vulkan/vulkan.h>
 #include "pyrowave.h"
 
+#include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <cwchar>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -67,7 +71,11 @@ struct Y4M {
                 }
             }
         }
-        if (width <= 0 || height <= 0) { fprintf(stderr, "bad dimensions\n"); return false; }
+        if (width <= 0 || height <= 0 || width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+            height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || (!chroma444 && ((width | height) & 1))) {
+            fprintf(stderr, "bad D3D11 dimensions\n");
+            return false;
+        }
         return true;
     }
 
@@ -104,6 +112,82 @@ struct Y4M {
     }
 };
 
+#ifdef P4PW_SYNTHETIC_ROI
+int decode_chart(pyrowave_device device, Y4M &y4m, const char *path) {
+    // Decode the exact frame recovered by the Rust transport replay, on the same RX adapter.
+    std::vector<uint8_t> src[3], dst[3];
+    if (!y4m.chroma444 || !y4m.read_planes(src[0], src[1], src[2])) return 1;
+    FILE *wave = fopen(path, "rb");
+    if (!wave) return 1;
+    uint8_t magic[8];
+    int32_t params[8];
+    uint32_t len = 0;
+    if (fread(magic, 1, sizeof(magic), wave) != sizeof(magic) || memcmp(magic, "PYROWAVE", 8) ||
+        fread(params, sizeof(params), 1, wave) != 1 || params[0] != y4m.width || params[1] != y4m.height ||
+        fread(&len, sizeof(len), 1, wave) != 1 || len < 8 || len > (64u << 20)) {
+        fclose(wave);
+        return 1;
+    }
+    std::vector<uint8_t> codec(len);
+    const bool valid = fread(codec.data(), 1, len, wave) == len && fgetc(wave) == EOF;
+    fclose(wave);
+    if (!valid) return 1;
+    pyrowave_decoder_create_info info{};
+    info.device = device;
+    info.width = y4m.width; info.height = y4m.height;
+    info.chroma = PYROWAVE_CHROMA_SUBSAMPLING_444;
+    info.wavelet = PYROWAVE_WAVELET_CDF53;
+    pyrowave_decoder dec = nullptr;
+    PW(pyrowave_decoder_create(&info, &dec));
+    PW(pyrowave_decoder_push_packet(dec, codec.data(), codec.size()));
+    if (!pyrowave_decoder_decode_is_ready(dec, false)) {
+        fprintf(stderr, "recovered frame was not ready for decode\n");
+        return 1;
+    }
+    pyrowave_cpu_buffer buffer{};
+    buffer.width = y4m.width; buffer.height = y4m.height;
+    buffer.format = PYROWAVE_CPU_BUFFER_FORMAT_YUV444P;
+    for (int c = 0; c < 3; c++) {
+        // A recognizable sentinel also catches unwritten planes (each starts full-sized).
+        dst[c].resize(src[c].size(), 255);
+        buffer.data[c] = dst[c].data();
+        buffer.row_stride_in_bytes[c] = size_t(y4m.width);
+        buffer.plane_size_in_bytes[c] = dst[c].size();
+    }
+    PW(pyrowave_decoder_decode_cpu_buffer_synchronous(dec, &buffer));
+    pyrowave_decoder_destroy(dec);
+    double mae[3]{};
+    for (int c = 0; c < 3; c++) {
+        uint64_t samples = 0, error = 0;
+        for (int eye = 0; eye < 2; ++eye) {
+            int min_v = 255, max_v = 0;
+            for (int y = 3; y < y4m.height; y += 7) {
+                for (int x = 5; x < y4m.width / 2; x += 11) {
+                    size_t offset = size_t(y) * y4m.width + eye * (y4m.width / 2) + x;
+                    int v = dst[c][offset];
+                    min_v = (std::min)(min_v, v);
+                    max_v = (std::max)(max_v, v);
+                    error += std::abs(v - src[c][offset]);
+                    samples++;
+                }
+            }
+            if (max_v - min_v < 16) {
+                fprintf(stderr, "constant/missing decoded plane %d in eye %d\n", c, eye);
+                return 1;
+            }
+        }
+        mae[c] = double(error) / samples;
+        if (mae[c] > 65.) {
+            fprintf(stderr, "decoded plane %d too far from the synthetic chart\n", c);
+            return 1;
+        }
+    }
+    printf("P4PW_GPU_DECODE {\"width\":%d,\"height\":%d,\"bytes\":%u,\"mae\":[%.4f,%.4f,%.4f]}\n",
+        y4m.width, y4m.height, len, mae[0], mae[1], mae[2]);
+    return 0;
+}
+#endif
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -114,6 +198,10 @@ int main(int argc, char **argv) {
     const char *in_path = argv[1];
     const char *out_path = argv[2];
     const size_t max_bytes = strtoull(argv[3], nullptr, 0);
+#ifdef P4PW_SYNTHETIC_ROI
+    const bool decode_only = !strcmp(argv[3], "--decode");
+    if (!decode_only && (!max_bytes || max_bytes > (64u << 20))) return 1;
+#endif
     const int frame_limit = argc > 4 ? atoi(argv[4]) : 0;
     // PYROWAVE_CPU_PATH=1 encodes the identical NV12 bytes through the CPU entry point instead of
     // the imported D3D11 image. Same data, different pyrowave path -- bisects "is my NV12 wrong"
@@ -134,10 +222,22 @@ int main(int argc, char **argv) {
     IDXGIFactory1 *factory = nullptr;
     IDXGIAdapter *adapter = nullptr;
     HR(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void **)&factory));
+    DXGI_ADAPTER_DESC adapter_desc{};
+#ifdef P4PW_SYNTHETIC_ROI
+    // Do not silently run on the iGPU or Microsoft software adapter.
+    for (UINT i = 0; factory->EnumAdapters(i, &adapter) == S_OK; ++i) {
+        HR(adapter->GetDesc(&adapter_desc));
+        if (adapter_desc.VendorId == 0x1002 &&
+            wcsstr(adapter_desc.Description, L"Radeon RX 9070 XT")) break;
+        adapter->Release();
+        adapter = nullptr;
+    }
+    if (!adapter) { fprintf(stderr, "RX 9070 XT not available to DXGI\n"); return 1; }
+#else
     HR(factory->EnumAdapters(0, &adapter));
-    DXGI_ADAPTER_DESC adapter_desc;
     HR(adapter->GetDesc(&adapter_desc));
-    wprintf(L"adapter: %ls\n", adapter_desc.Description);
+#endif
+    printf("adapter: %ls\n", adapter_desc.Description);
 
     ID3D11Device *device = nullptr;
     ID3D11DeviceContext *context = nullptr;
@@ -150,10 +250,20 @@ int main(int argc, char **argv) {
 
     static_assert(sizeof(LUID) == sizeof(pyrowave_luid), "LUID size mismatch");
     pyrowave_device pyro = nullptr;
+    pyrowave_luid expected{};
+    memcpy(expected.luid, &adapter_desc.AdapterLuid, sizeof(expected.luid));
     PW(pyrowave_create_device_by_compat(
-        0, 0, nullptr, nullptr,
-        reinterpret_cast<pyrowave_luid *>(&adapter_desc.AdapterLuid), &pyro));
+        adapter_desc.VendorId, adapter_desc.DeviceId, nullptr, nullptr, &expected, &pyro));
     printf("pyrowave device created (LUID-matched)\n");
+#ifdef P4PW_SYNTHETIC_ROI
+    printf("P4PW_GPU_ADAPTER AMD Radeon RX 9070 XT (DXGI/Vulkan matched)\n");
+    if (decode_only) {
+        const int result = decode_chart(pyro, y4m, out_path);
+        pyrowave_device_destroy(pyro);
+        return result;
+    }
+    PW(pyrowave_device_set_queue_type(pyro, VK_QUEUE_COMPUTE_BIT));
+#endif
 
     // --- The shared NV12 texture PyroWave reads, and a staging texture to fill it from.
     D3D11_TEXTURE2D_DESC desc = {};
@@ -167,7 +277,7 @@ int main(int argc, char **argv) {
     desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
     desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
     ID3D11Texture2D *shared_tex = nullptr;
-    HR(device5->CreateTexture2D(&desc, nullptr, &shared_tex));
+    if (!y4m.chroma444) HR(device5->CreateTexture2D(&desc, nullptr, &shared_tex));
 
     D3D11_TEXTURE2D_DESC staging_desc = desc;
     staging_desc.Usage = D3D11_USAGE_STAGING;
@@ -175,7 +285,7 @@ int main(int argc, char **argv) {
     staging_desc.MiscFlags = 0;
     staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     ID3D11Texture2D *staging_tex = nullptr;
-    HR(device5->CreateTexture2D(&staging_desc, nullptr, &staging_tex));
+    if (!y4m.chroma444) HR(device5->CreateTexture2D(&staging_desc, nullptr, &staging_tex));
 
     // PYROWAVE_READBACK=1 copies the shared texture back and dumps it as a y4m, to prove whether
     // the texture PyroWave reads actually holds the frame. Attributes chroma faults to the upload
@@ -198,11 +308,6 @@ int main(int argc, char **argv) {
     }
 
     // --- Import the shared texture as a PyroWave external image.
-    HANDLE shared_handle = nullptr;
-    IDXGIResource1 *res1 = nullptr;
-    HR(shared_tex->QueryInterface(__uuidof(IDXGIResource1), (void **)&res1));
-    HR(res1->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &shared_handle));
-
     VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
     ici.imageType = VK_IMAGE_TYPE_2D;
     ici.extent = { uint32_t(width), uint32_t(height), 1u };
@@ -217,39 +322,46 @@ int main(int argc, char **argv) {
     ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ici.tiling = VK_IMAGE_TILING_OPTIMAL;
 
-    pyrowave_image_create_info img_info = {};
-    img_info.device = pyro;
-    img_info.external_handle = (pyrowave_os_handle)shared_handle;
-    img_info.handle_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT;
-    img_info.image_create_info = &ici;
     pyrowave_image pyro_img = nullptr;
-    PW(pyrowave_image_create(&img_info, &pyro_img));
-    printf("imported D3D11 NV12 texture as pyrowave_image\n");
-
-    // NV12 is 2-plane; the helper synthesises the third plane with a component swizzle.
     pyrowave_gpu_buffers buffers = {};
-    const VkImageAspectFlagBits aspects[3] = {
-        VK_IMAGE_ASPECT_PLANE_0_BIT, VK_IMAGE_ASPECT_PLANE_1_BIT, VK_IMAGE_ASPECT_PLANE_2_BIT
-    };
-    for (int i = 0; i < 3; i++)
-        PW(pyrowave_image_get_image_view(pyro_img, aspects[i], VK_IMAGE_USAGE_SAMPLED_BIT,
-                                         &buffers.planes[i]));
-    // PYROWAVE_NV12_HALF=1 rewrites the NV12 chroma views to the chroma plane's own extent.
-    // The helper reports the luma extent for these, which is what the docs specify for a plane
-    // view -- but native extents are what the separate-image path needs, so this tests whether
-    // the helper's value is right for 2-plane chroma.
-    if (getenv("PYROWAVE_NV12_HALF")) {
-        for (int i = 1; i < 3; i++) {
-            buffers.planes[i].width = uint32_t(width / 2);
-            buffers.planes[i].height = uint32_t(height / 2);
+    if (!y4m.chroma444) {
+        HANDLE shared_handle = nullptr;
+        IDXGIResource1 *res1 = nullptr;
+        HR(shared_tex->QueryInterface(__uuidof(IDXGIResource1), (void **)&res1));
+        HR(res1->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &shared_handle));
+        pyrowave_image_create_info img_info = {};
+        img_info.device = pyro;
+        img_info.external_handle = (pyrowave_os_handle)shared_handle;
+        img_info.handle_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT;
+        img_info.image_create_info = &ici;
+        PW(pyrowave_image_create(&img_info, &pyro_img));
+        printf("imported D3D11 NV12 texture as pyrowave_image\n");
+
+        // NV12 is 2-plane; the helper synthesises the third plane with a component swizzle.
+        const VkImageAspectFlagBits aspects[3] = {
+            VK_IMAGE_ASPECT_PLANE_0_BIT, VK_IMAGE_ASPECT_PLANE_1_BIT, VK_IMAGE_ASPECT_PLANE_2_BIT
+        };
+        for (int i = 0; i < 3; i++)
+            PW(pyrowave_image_get_image_view(pyro_img, aspects[i], VK_IMAGE_USAGE_SAMPLED_BIT,
+                                             &buffers.planes[i]));
+        // PYROWAVE_NV12_HALF=1 rewrites the NV12 chroma views to the chroma plane's own extent.
+        // The helper reports the luma extent for these, which is what the docs specify for a plane
+        // view -- but native extents are what the separate-image path needs, so this tests whether
+        // the helper's value is right for 2-plane chroma.
+        if (getenv("PYROWAVE_NV12_HALF")) {
+            for (int i = 1; i < 3; i++) {
+                buffers.planes[i].width = uint32_t(width / 2);
+                buffers.planes[i].height = uint32_t(height / 2);
+            }
+            printf("NV12 chroma views overridden to %dx%d\n", width / 2, height / 2);
         }
-        printf("NV12 chroma views overridden to %dx%d\n", width / 2, height / 2);
-    }
-    for (int i = 0; i < 3; i++) {
-        const pyrowave_image_view &v = buffers.planes[i];
-        printf("plane[%d]: %ux%u img_fmt=%d view_fmt=%d aspect=0x%x swizzle=%d layout=%d mip=%u layer=%u\n",
-               i, v.width, v.height, (int)v.image_format, (int)v.view_format,
-               (unsigned)v.aspect, (int)v.swizzle, (int)v.layout, v.mip_level, v.layer);
+        for (int i = 0; i < 3; i++) {
+            const pyrowave_image_view &v = buffers.planes[i];
+            printf("plane[%d]: %ux%u img_fmt=%d view_fmt=%d aspect=0x%x swizzle=%d layout=%d mip=%u layer=%u\n",
+                   i, v.width, v.height, (int)v.image_format, (int)v.view_format,
+                   (unsigned)v.aspect, (int)v.swizzle, (int)v.layout, v.mip_level, v.layer);
+        }
+        res1->Release();
     }
 
     // PYROWAVE_3PLANE=1 imports three separate single-component textures (Y full-res, Cb and Cr
@@ -293,6 +405,7 @@ int main(int argc, char **argv) {
             pinfo.image_create_info = &pi;
             pyrowave_image &pimg = plane_images[i];
             PW(pyrowave_image_create(&pinfo, &pimg));
+            r1->Release();
             PW(pyrowave_image_get_image_view(pimg, VK_IMAGE_ASPECT_PLANE_0_BIT,
                                              VK_IMAGE_USAGE_SAMPLED_BIT, &buffers.planes[i]));
             // PYROWAVE_LUMA_EXTENT=1 forces the chroma views to report the luma extent. The
@@ -313,8 +426,9 @@ int main(int argc, char **argv) {
     pyrowave_encoder_create_info enc_info = {};
     enc_info.device = pyro;
 #ifdef P4PW_SYNTHETIC_ROI
-    // This build of the harness operates only on the fixed, synthetic PICO smoke chart.
-    if (width != 3840 || height != 1920 || !y4m.chroma444 || !three_plane) return 1;
+    // PICO regression: real R8 import only; no source from a headset or desktop.
+    if (!y4m.chroma444 || !three_plane || (width | height) % 32) return 1;
+    if (getenv("P4PW_SYNTH_ROI") && (width != 3840 || height != 1920)) return 1;
     enc_info.wavelet = PYROWAVE_WAVELET_CDF53;
 #endif
     enc_info.width = width;
@@ -434,6 +548,9 @@ int main(int argc, char **argv) {
             context->Unmap(readback_tex, 0);
         }
 
+#ifdef P4PW_SYNTHETIC_ROI
+        const auto encode_started = std::chrono::steady_clock::now();
+#endif
         pyrowave_rate_control rc = {};
         rc.maximum_bitstream_size = max_bytes;
         if (cpu_path) {
@@ -493,6 +610,19 @@ int main(int argc, char **argv) {
             fprintf(stderr, "expected a single whole-frame packet, got %zu\n", out_packets);
             return 1;
         }
+#ifdef P4PW_SYNTHETIC_ROI
+        const double wall_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - encode_started).count();
+        double gpu_ms = 0;
+        PW(pyrowave_encoder_get_gpu_encode_ms(enc, &gpu_ms));
+        if (!std::isfinite(gpu_ms) || gpu_ms <= 0 || packets[0].size > max_bytes) {
+            fprintf(stderr, "invalid GPU timer or encoder budget: %zu > %zu\n", packets[0].size, max_bytes);
+            return 1;
+        }
+        printf("P4PW_GPU_ENCODE {\"frame\":%d,\"width\":%d,\"height\":%d,\"cap_bytes\":%zu,"
+               "\"bytes\":%zu,\"gpu_ms\":%.4f,\"wall_ms\":%.4f}\n", frames,
+               width, height, max_bytes, packets[0].size, gpu_ms, wall_ms);
+#endif
         const uint32_t size32 = uint32_t(packets[0].size);
         fwrite(&size32, sizeof(size32), 1, out);
         fwrite(bitstream.data() + packets[0].offset, 1, packets[0].size, out);
@@ -513,7 +643,7 @@ int main(int argc, char **argv) {
 
     pyrowave_encoder_destroy(enc);
     for (auto img : plane_images) if (img) pyrowave_image_destroy(img);
-    pyrowave_image_destroy(pyro_img);
+    if (pyro_img) pyrowave_image_destroy(pyro_img);
     pyrowave_device_destroy(pyro);
     return frames > 0 ? 0 : 1;
 }

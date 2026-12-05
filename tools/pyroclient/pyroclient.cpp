@@ -166,7 +166,16 @@ struct pyroclient {
     // Mode 7 (Haar or Decoder V2): present_ycbcr for 4:4:4. Luma, Cb and Cr quads side by side; each
     // buffer is 3/2 width x height/2. The fallback is mode 3 (planes allocated as for it).
     bool present_444 = false;
-    uint32_t present_width() const { return present_444 ? width / 2 * 3 : chroma_pairs ? width / 4 * 3 : width; }
+    uint32_t max_image_dim_2d = 0;
+    // Source dimensions are capped by the 14-bit sequence header before any math.
+    // Divide before multiplying to match the shader quad layout.
+    static constexpr uint32_t packed_width(uint32_t w, bool full, bool pairs) {
+        return full ? w / 2 * 3 : pairs ? w / 4 * 3 : w;
+    }
+    uint32_t present_width() const { return packed_width(width, present_444, chroma_pairs); }
+    bool fits_image(uint32_t w, uint32_t h) const {
+        return w && h && w <= max_image_dim_2d && h <= max_image_dim_2d;
+    }
 
     // Conversion pass.
     VkSampler sampler = VK_NULL_HANDLE;
@@ -231,6 +240,10 @@ struct pyroclient {
     void destroy();
 };
 
+static_assert(pyroclient::packed_width(11008, true, false) == 16512);
+static_assert(pyroclient::packed_width(10304, true, false) == 15456);
+static_assert(pyroclient::packed_width(11008, false, true) == 8256);
+
 bool pyroclient::create_device() {
     app_info = { VK_STRUCTURE_TYPE_APPLICATION_INFO };
     app_info.pApplicationName = "pyroclient";
@@ -247,8 +260,9 @@ bool pyroclient::create_device() {
     gpu = gpus[0];
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(gpu, &props);
-    if (width > props.limits.maxImageDimension2D || height > props.limits.maxImageDimension2D) {
-        LOGE("geometry %ux%u exceeds Vulkan 2D limit %u", width, height, props.limits.maxImageDimension2D);
+    max_image_dim_2d = props.limits.maxImageDimension2D;
+    if (!fits_image(width, height)) {
+        LOGE("geometry %ux%u exceeds Vulkan 2D limit %u", width, height, max_image_dim_2d);
         return false;
     }
     ns_per_tick = props.limits.timestampPeriod;
@@ -294,11 +308,11 @@ bool pyroclient::create_device() {
         vkGetPhysicalDeviceProperties2(gpu, &p2);
         // Adreno's driverInfo spans several lines; keep the tagged line whole for log filters.
         for (char &ch : p12.driverInfo) if (ch == '\n' || ch == '\r') ch = ' ';
-        LOGI("[Q3PW_GPU_CAPS] api=%u.%u driver=%s/%s subgroup=%u min=%u max=%u sized_stages=0x%x shared=%u ts_period=%.3f",
+        LOGI("[Q3PW_GPU_CAPS] api=%u.%u driver=%s/%s subgroup=%u min=%u max=%u sized_stages=0x%x shared=%u max_image_dim_2d=%u ts_period=%.3f",
              VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion),
              p12.driverName, p12.driverInfo, p11.subgroupSize, p13.minSubgroupSize, p13.maxSubgroupSize,
              unsigned(p13.requiredSubgroupSizeStages), props.limits.maxComputeSharedMemorySize,
-             props.limits.timestampPeriod);
+             max_image_dim_2d, props.limits.timestampPeriod);
         for (uint32_t i = 0; i < fc; i++) {
             const VkQueueFamilyProperties &q = fams[i].queueFamilyProperties;
             int low = -1;
@@ -869,6 +883,10 @@ bool pyroclient::create_slot(Slot &s) {
     // half is width/4 wide).
     const uint32_t slot_height = present_ycbcr ? height / 2 : height;
     const uint32_t slot_width = present_ycbcr ? present_width() : width;
+    if (!fits_image(slot_width, slot_height)) {
+        LOGE("output slot %ux%u exceeds Vulkan 2D limit %u", slot_width, slot_height, max_image_dim_2d);
+        return false;
+    }
     AHardwareBuffer_Desc d = {};
     d.width = slot_width; d.height = slot_height; d.layers = 1;
     d.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
@@ -1302,7 +1320,10 @@ extern "C" pyroclient *pyroclient_create_ex(uint32_t width, uint32_t height, int
 }
 
 extern "C" pyroclient *pyroclient_create_prioritized(uint32_t width, uint32_t height, int chroma444, int full_range, uint32_t ring_size, int wavelet, int decode_path, int low_queue_priority) {
-    if (!width || !height || (!chroma444 && ((width | height) & 1))) { LOGE("bad geometry %ux%u", width, height); return nullptr; }
+    if (!width || !height || width > 16384 || height > 16384 || (!chroma444 && ((width | height) & 1))) {
+        LOGE("bad PyroWave sequence geometry %ux%u", width, height);
+        return nullptr;
+    }
     if (wavelet != 97 && wavelet != 53 && wavelet != 2) { LOGE("bad wavelet %d (97, 53 or 2=Haar)", wavelet); return nullptr; }
     char pairs_prop[PROP_VALUE_MAX] = {};
     if (__system_property_get("debug.q3pw.haar_pairs", pairs_prop) > 0) {
@@ -1399,7 +1420,9 @@ extern "C" pyroclient *pyroclient_create_prioritized(uint32_t width, uint32_t he
         VkImageFormatProperties2 p2 = { VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2 };
         p2.pNext = &ep;
         c->storage_on_ahb = vkGetPhysicalDeviceImageFormatProperties2(c->gpu, &fi, &p2) == VK_SUCCESS
-            && (ep.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT);
+            && (ep.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT)
+            && p2.imageFormatProperties.maxExtent.width >= width
+            && p2.imageFormatProperties.maxExtent.height >= height;
         LOGI("RGBA8 AHB as storage image: %s", c->storage_on_ahb ? "yes (direct convert)" : "no (convert + copy)");
         VkPhysicalDeviceProperties properties;
         vkGetPhysicalDeviceProperties(c->gpu, &properties);
@@ -1410,7 +1433,9 @@ extern "C" pyroclient *pyroclient_create_prioritized(uint32_t width, uint32_t he
         if (c->storage_on_ahb && prefer_fragment_convert && !getenv("PYROWAVE_CONVERT_COMPUTE") && !c->lpac) {
             fi.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
             if (vkGetPhysicalDeviceImageFormatProperties2(c->gpu, &fi, &p2) == VK_SUCCESS &&
-                (ep.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT)) {
+                (ep.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) &&
+                p2.imageFormatProperties.maxExtent.width >= width &&
+                p2.imageFormatProperties.maxExtent.height >= height) {
                 c->fragment_convert = c->create_fragment_convert();
             }
         }
@@ -1470,17 +1495,46 @@ extern "C" pyroclient *pyroclient_create_prioritized(uint32_t width, uint32_t he
         }
     }
     if (c->haar32_mode >= 5 || c->cdf53v2_mode >= 5) {
-        // Mode 5 needs PyroWave to write the imported buffer as a storage image; otherwise step
-        // down to mode 4, whose planes are already allocated.
-        const char *reason = !c->storage_on_ahb ? "no storage on AHB" : c->fuse_color ? "fused colour" : nullptr;
-        if (reason && c->haar32_mode >= 5 && pyrowave_decoder_set_haar32(c->decoder, 4) == PYROWAVE_SUCCESS) c->haar32_mode = 4;
-        else if (reason && c->cdf53v2_mode >= 5 && pyrowave_decoder_set_cdf53v2(c->decoder, 4) == PYROWAVE_SUCCESS) c->cdf53v2_mode = 4;
-        else if (reason && c->haar32_mode >= 7 && pyrowave_decoder_set_haar32(c->decoder, 3) == PYROWAVE_SUCCESS) c->haar32_mode = 3;
-        else if (reason && c->cdf53v2_mode == 7 && pyrowave_decoder_set_cdf53v2(c->decoder, 3) == PYROWAVE_SUCCESS) c->cdf53v2_mode = 3;
-        else if (reason) { c->destroy(); delete c; return nullptr; }
-        c->present_ycbcr = c->haar32_mode >= 5 || c->cdf53v2_mode >= 5;
-        c->chroma_pairs = c->haar32_mode == 6 || c->haar32_mode == 8 || c->cdf53v2_mode == 6;
-        c->present_444 = c->haar32_mode >= 7 || c->cdf53v2_mode == 7;
+        const bool packed444 = c->haar32_mode >= 7 || c->cdf53v2_mode == 7;
+        const bool pairs = c->haar32_mode == 6 || c->haar32_mode == 8 || c->cdf53v2_mode == 6;
+        const uint32_t pw = c->packed_width(width, packed444, pairs), ph = height / 2;
+        // An allowed SBS image can still exceed the limit when 4:4:4 is packed:
+        // 11008x5504 -> 16512x2752 on a device whose maximum is 16384.
+        const char *reason = !c->fits_image(pw, ph) ? "packed extent exceeds Vulkan limit"
+            : !c->storage_on_ahb ? "no storage on AHB" : c->fuse_color ? "fused colour" : nullptr;
+        if (!reason) {
+            VkPhysicalDeviceExternalImageFormatInfo ext = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO };
+            ext.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+            VkPhysicalDeviceImageFormatInfo2 fi = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2 };
+            fi.pNext = &ext; fi.format = VK_FORMAT_R8G8B8A8_UNORM; fi.type = VK_IMAGE_TYPE_2D;
+            fi.tiling = VK_IMAGE_TILING_OPTIMAL;
+            fi.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+            VkExternalImageFormatProperties ep = { VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES };
+            VkImageFormatProperties2 props = { VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2 };
+            props.pNext = &ep;
+            if (vkGetPhysicalDeviceImageFormatProperties2(c->gpu, &fi, &props) != VK_SUCCESS
+                || !(ep.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT)
+                || props.imageFormatProperties.maxExtent.width < pw
+                || props.imageFormatProperties.maxExtent.height < ph) {
+                reason = "packed extent/usage not importable";
+            }
+        }
+        if (reason) {
+            // Likewise allocated planes: mode 3 for 444 and mode 4 for 420. Renegotiate
+            // the per-decoder output before allocating any AHB.
+            const int fallback = packed444 ? 3 : 4;
+            const bool haar = c->haar32_mode >= 5;
+            const auto result = haar ? pyrowave_decoder_set_haar32(c->decoder, fallback)
+                                     : pyrowave_decoder_set_cdf53v2(c->decoder, fallback);
+            if (result != PYROWAVE_SUCCESS) { c->destroy(); delete c; return nullptr; }
+            (haar ? c->haar32_mode : c->cdf53v2_mode) = fallback;
+            LOGI("[Q3PW_PRESENT_YCBCR] packed=%ux%u limit=%u fallback_rgba=%ux%u (%s)",
+                pw, ph, c->max_image_dim_2d, width, height, reason);
+        } else {
+            c->present_ycbcr = true;
+            c->chroma_pairs = pairs;
+            c->present_444 = packed444;
+        }
         LOGI("[Q3PW_PRESENT_YCBCR] active=%d chroma_pairs=%d chroma444=%d (%s)", c->present_ycbcr ? 1 : 0,
              c->chroma_pairs ? 1 : 0, c->present_444 ? 1 : 0, reason ? reason : "applied");
     }

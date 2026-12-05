@@ -33,7 +33,12 @@ vec2 light_foveated_uv(vec2 stereo_uv) {
 #ifdef P4PW_VALID_RECT
     // Trim padded texels before mirroring the right eye. Use only whole valid pixels.
     vec2 texel = vec2(4.0, 2.0) * ffe_half_texel;
+#ifdef P4PW_DFE_GRID
+    // DFE valid_extent is an integer count. Undo float ratio roundoff before clamping.
+    vec2 valid = round(ffe_view_ratio / texel) * texel;
+#else
     vec2 valid = floor(ffe_view_ratio / texel + 0.00001) * texel;
+#endif
     encoded = clamp(encoded * ffe_view_ratio, 0.5 * texel, valid - 0.5 * texel);
 #else
     encoded *= ffe_view_ratio;

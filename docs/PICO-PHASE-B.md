@@ -87,6 +87,127 @@ To reproduce the shader with the pinned Granite slangmosh, from reconstructed Py
 compare its bytes with `shaders/slangmosh.hpp` and run `python tools/ci/check_shader_manifest.py <pyrowave-tree>`
 from this repo. Never update a manifest merely to silence an unexpected compiler difference.
 
+## 4K and Max resolution controls
+
+**Stream resolution** is the encoded/decoded size. **Game render resolution** is the size
+SteamVR recommends to the game, independent of the stream. Both preset lists retain the Quest
+percentages and offer these absolute PICO choices per eye:
+
+| Choice | Saved per-eye size |
+|---|---:|
+| Wi-Fi baseline | 2048 × 2048 |
+| 3K | 3072 × 3072 |
+| 4K | 3552 × 3840 or 3840 × 3840 |
+| 4K+ | 4096 × 4096 |
+| 4.5K | 4608 × 4608 |
+| 5K | 5120 × 5120 |
+| Max | 5500 × 5500 (negotiated as 5504 × 5504) |
+
+For a custom size, open **Settings → Video → Advanced**, choose **Stream resolution (custom)**
+or **Game render resolution (custom)**, then **Absolute**. Turn on **Height** to set both
+axes (32–8192 pixels in steps of 32); otherwise height follows the headset's recommended
+aspect. Keep SteamVR's render scale at a custom 100% if you want games to use the chosen
+recommendation. Expect a stream/SteamVR restart for a size change.
+
+The same presets are available in the headset's Stream size / Game render rows. Tagged PICO
+sizes use the existing optional integer fields; old Quest percentages keep their meaning.
+A custom Dashboard size isn't rewritten by entering the menu or editing another row.
+The new **PICO 4K 444** and **PICO 4K DFE** profiles request 3840 × 3840 per eye at 90 Hz and
+800 Mbps, not a measured headset frame rate. Static 800 is a codec bitrate target; DFE 800
+is an IP wire cap, including protection. Keep the separate render setting at least as high as
+the stream if the PC can sustain it. Static 700/600 and DFE 500/650/800 at the baseline size
+remain available; static 700 is still the fresh-install default.
+
+### Boundary audit
+
+| Expanded per eye | Static SBS | Light DFE coded SBS |
+|---|---:|---:|
+| 3840 × 3840 | 7680 × 3840 | 7168 × 3584 |
+| 5504 × 5504 | 11008 × 5504 | 10304 × 5152 |
+
+Light saves ceil(size/15) pixels per axis before each coded eye aligns to 32. The 7200 × 3616
+SBS test case is a separate raw R8 canvas, not the Light negotiation result: 7200 / 2 = 3600,
+which is not divisible by 32. PWS2's Light geometry, bitrate and peer checks still apply; no
+size-dependent reduction of the configured wire cap is required to negotiate these modes.
+
+* The OpenXR app logs the recommended and maximum eye extent. It scales both output axes
+  together down to the stricter runtime/GLES limit and rounds down to even pixels. It leaves
+  the decoded source size and PDF1 grid unchanged; GLES draws/scissors use the output
+  viewport, and staging uses the coded eye extent. Valid texel centres exclude padding and
+  the other eye. A runtime allocation rejection returns to the lobby.
+* On a device with a 16384-pixel Vulkan limit, the packed 4:4:4 output of 11008 × 5504 would be
+  16512 × 2752. The bridge checks that extent before AHB allocation and uses ordinary RGBA8
+  (11008 × 5504) instead. PICO's generic RGBA path remains the default. The checks do not
+  promise the device has enough memory for every supported extent.
+* 11008 and 10304 fit both D3D11's 2D limit and the 14-bit PyroWave sequence width. The old
+  GPU RDO packed a block index into 16 bits; it now derives the full index from its bucket
+  slot. The rate-control prefix scan also omitted the stride at 256 groups of four
+  buckets; the upper half then forgot earlier savings and could over-quantize a large
+  frame. On the same Max / 800 Mbps checkerboard, adding that step changed **8 bytes
+  (only a sequence header) to 1,111,092 bytes** against a 1,111,108-byte cap. The 4K
+  800/2000 Mbps probe arms kept their codec byte counts. The encoder bounds the pre-RDO
+  4:4:4 payload and packed GPU writes; allocation and packetization errors propagate.
+  The on-wire 24-bit block index and bitstream syntax are unchanged.
+* Static PICO uses the selected codec rate instead of raising it to the Quest pixel-rate
+  quality floor. At 2000 Mbps / 90 Hz the aligned frame budget is 2,777,776 bytes. The legacy
+  UDP/TCP receivers accept up to 64 MiB per frame, with at most eight pending and 64 MiB total
+  retained. Static UDP avoids IP fragmentation at MTU 1500 on both IPv4 and IPv6. The app logs
+  the actual receive-buffer grant; an OS limit or Wi-Fi congestion can still reduce throughput.
+  PWS2 retains its separate IP budget, deadlines and memory limits.
+
+### Reproduce the high-resolution host check
+
+After the ordered offline gates and paired build above, with SteamVR closed:
+
+```powershell
+python tools/pico/roi_probe.py --large
+```
+
+This selects the RX 9070 XT in DXGI and matches it to Vulkan. It runs five synthetic
+frames per case (first is warmup), with real D3D11 R8 shared textures. Static exercises
+800/2000 Mbps at 4K and Max over the legacy reassembler. Light exercises Off and XOR4 at
+800 Mbps using the real PWS2 budget and planner. The replay removes the first critical data
+shard and requires byte-for-byte recovery with XOR4, and no recovery with Off. The matched
+GPU decodes the reassembled payload to three planes and the probe compares it with the
+synthetic chart. Timings come from Vulkan timestamps around encode, separate from CPU
+packetization. There is no headset, real network throughput, live SteamVR render, or measured
+display refresh in this check.
+
+### RX 9070 XT host result (December 5)
+
+Windows display driver 32.0.32029.2010; D3D11 and Vulkan matched on the RX 9070 XT.
+CDF 5/3 4:4:4, synthetic SBS chart, five frames per case. Medians discard the first
+frame. Wall time starts after the D3D upload/fence and includes GPU completion and CPU
+packetization. The last frame of each case is used for transport replay and decode.
+
+| Mode | Encoder SBS | GPU p50 (ms) | Wall p50 (ms) | Codec B/frame / cap | PWS2 IP B/frame |
+|---|---:|---:|---:|---:|---:|
+| 4K Static 800 | 7680 × 3840 | 2.49 | 3.27 | 1,110,916 / 1,111,108 | — |
+| 4K Static 2000 | 7680 × 3840 | 2.51 | 4.32 | 2,777,664 / 2,777,776 | — |
+| 4K Light 800, Off | 7168 × 3584 | 2.18 | 3.06 | 1,028,024 / 1,028,080 | 1,082,944 |
+| 4K Light 800, XOR4 | 7168 × 3584 | 2.17 | 3.47 | 821,600 / 821,600 | 885,000 |
+| Max Static 800 | 11008 × 5504 | 4.95 | 6.31 | 1,111,092 / 1,111,108 | — |
+| Max Static 2000 | 11008 × 5504 | 5.05 | 8.89 | 2,777,760 / 2,777,776 | — |
+| Max Light 800, Off | 10304 × 5152 | 4.46 | 5.93 | 1,027,952 / 1,028,080 | 1,082,872 |
+| Max Light 800, XOR4 | 10304 × 5152 | 4.46 | 6.32 | 821,592 / 821,600 | 899,992 |
+| Extra raw SBS 800 | 7200 × 3616 | 2.28 | 3.09 | 1,111,100 / 1,111,108 | — |
+
+All 45 encodes stayed within the word-aligned codec budgets. All nine reassembled frames
+decoded on the matched RX 9070 XT and met the chart check. The five legacy cases matched
+byte-for-byte under IPv4 UDP, IPv6 UDP and four-slice TCP replay. All four Light cases passed
+pristine replay; after erasing the first critical data shard, XOR4 recovered **2/2**
+byte-for-byte, while Off recovered **0/2**. All four Light IP totals, including headers and
+parity, were below the 1,083,333 B/frame cap after the control reserve. This is a replay with
+no live sockets; it does not establish loss rates, GPU time on PICO, perceptual quality or
+sustained streaming performance.
+
+The earlier 3840 × 1920 SBS ROI smoke test also reproduced its 399,968 / 399,976
+codec bytes, chroma errors, 24/24 pristine cases, and 18/18 protected recoveries.
+The host suite passed 218 Python tests (plus 109 subtests) and 235 Rust tests (two
+pre-existing skips). Package verification found five stored and 16 KiB-aligned
+arm64 libraries, 19 aligned PT_LOAD headers, unchanged signing identity through
+APK repackaging and a valid Windows bundle. Neither package was deployed.
+
 ## Later on-device acceptance (not executed here)
 
 1. Get the wearer's consent and an unused PC/headset. Use an isolated test system with a rollback

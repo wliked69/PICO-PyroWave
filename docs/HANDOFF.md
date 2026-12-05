@@ -4,6 +4,20 @@ Prepared October 4, 2026, with dated updates through October 9. Read [AGENTS.md]
 first. Machine-specific state, raw captures, signing material and rollback snapshots stay outside
 this repo.
 
+## December 5: PICO 4K / Max sizing (host acceptance only)
+
+The two PICO tails now expose independent stream and game-render settings up to the
+5500 × 5500 per-eye Max preset (5504 × 5504 negotiated). The two 4K 4:4:4 profiles request
+90 Hz / 800 Mbps; neither changes the default 2048 × 2048 profile or claims a measured rate.
+Max uses 11008 × 5504 SBS in Static or 10304 × 5152 coded SBS in Light DFE. The OpenXR limit
+only downsizes the output swapchain. The codec audit fixed 16-bit GPU RDO block-index
+aliasing, the incomplete RDO prefix scan found during the Max RX run, and bounds on packed
+output and buffer growth. The RX 9070 XT passed all nine encode/reassembly/decode cases:
+2.49–2.51 ms GPU encode p50 at 4K Static and 4.95–5.05 ms at Max Static. Both Light XOR4
+cases recovered the erased first critical shard; Off recovered neither. See the
+[Phase B guide](PICO-PHASE-B.md) for timings and measured bytes. Headset presentation,
+Wi-Fi throughput, and sustained pacing remain separate acceptance steps.
+
 ## December 5: PICO Space Pro Phase B (host acceptance only)
 
 The separate PICO product now binds one immutable integer gaze grid to each composed, encoded,

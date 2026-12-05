@@ -8,7 +8,9 @@ FILES = ("shaders/wavelet_dequant.comp", "shaders/dwt_quant_scale.h", "shaders/c
          "shaders/dwt_swizzle.h", "shaders/resolve_rate_control.comp", "shaders/slangmosh.json", "shaders/slangmosh.hpp")
 
 def manifest(root):
-    files = FILES + (("shaders/wavelet_quant.comp",) if (root / "pyrowave_roi.h").is_file() else ())
+    pico = ("shaders/wavelet_quant.comp", "shaders/analyze_rate_control.comp",
+            "shaders/analyze_rate_control_finalize.comp", "shaders/block_packing.comp")
+    files = FILES + (pico if (root / "pyrowave_roi.h").is_file() else ())
     return {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in files}
 
 def main():
