@@ -4,6 +4,14 @@ Prepared October 4, 2026, with dated updates through October 9. Read [AGENTS.md]
 first. Machine-specific state, raw captures, signing material and rollback snapshots stay outside
 this repo.
 
+## December 5: PICO Space Pro Phase A (offline, separate product)
+
+The PICO build has its own package, loader, Windows session and two Wi-Fi profiles. Its default is
+90 Hz requested, 4:4:4 at 700 Mbps; the 4:2:0 comparison is 600 Mbps at the same size. Neither is a
+headset measurement. The Quest recipe and the historical results below do not include the PICO tail.
+See [PICO Phase A](PICO-PHASE-A.md) for the build, artifact checks, safety gates and next hardware
+acceptance. No headset was connected, and no SteamVR or streaming driver was started or registered.
+
 ## October 9: beta.2, `.135`-`.136`
 
 `.136`: the dashboard's notification bar skips the periodic diagnostics (`[Q3PW_TRACKING_RX]`,

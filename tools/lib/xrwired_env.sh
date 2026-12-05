@@ -38,7 +38,7 @@ unset xrw_host
 # Release signing for the client APK: the beta key in <workspace>/keys/beta-release (never in the
 # repo; CI gets it from a secret), so a local build installs over the CI-built beta. cargo-apk
 # reads these two variables; set them yourself to sign with a different key.
-if [ -z "${CARGO_APK_RELEASE_KEYSTORE:-}" ] \
+if [ "${P4PW_PICO:-0}" != 1 ] && [ -z "${CARGO_APK_RELEASE_KEYSTORE:-}" ] \
     && [ -f "$inputs_dir/keys/beta-release/pyrowave-beta-release.p12" ] \
     && [ -f "$inputs_dir/keys/beta-release/keystore-password.txt" ]; then
     CARGO_APK_RELEASE_KEYSTORE=$(xrw_native "$inputs_dir/keys/beta-release")/pyrowave-beta-release.p12

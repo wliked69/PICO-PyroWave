@@ -22,6 +22,9 @@ Vulkan handles wavelet decoding; ALVR supplies SteamVR integration, tracking, co
 
 </div>
 
+**PICO Space Pro:** [Phase A build and verification](docs/PICO-PHASE-A.md). This is a separate
+Wi-Fi build with an isolated package and settings. The Quest measurements below do not apply to it.
+
 > [!IMPORTANT]
 > **Preview.** SteamVR video, audio and tracking work in tested setups over USB and Wi-Fi 6E.
 > Over USB the recommended **Quality 120 Hz** profile holds about 111–120 fresh frames per second

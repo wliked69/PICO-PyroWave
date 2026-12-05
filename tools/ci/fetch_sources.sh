@@ -3,13 +3,13 @@
 #   <dest>/ALVR-20.13.0  alvr-org/ALVR at ALVR_BASE + patches/alvr-20.13.0-server-instrumentation.patch
 #   <dest>/pyrowave      Themaister/pyrowave at PYROWAVE_BASE + patches/pyrowave-cdf53-haar-experiments2-3.patch,
 #                        with Granite (and its submodules) at GRANITE_COMMIT
-# Both patches are cumulative: base + one patch reproduces the measured clone exactly.
+# P4PW_PICO=1 opts into the PICO product. Without it the measured Quest tree is unchanged.
 # Usage: tools/ci/fetch_sources.sh <dest>
 # Q3PW_PYROWAVE_ONLY=1 reconstructs just the patched pyrowave tree, without ALVR or Granite, for
 # shader-level checks that need only its sources and generated slangmosh.hpp.
 # Q3PW_BASE_REPOS=<dir> takes the pinned base commits from an earlier full reconstruction in <dir>
 # instead of GitHub and skips the unpatched submodules (ALVR's openvr headers, Granite). It stages
-# only the patched trees, in about a second, for tools/local/fast_build.py; CI never sets it.
+# only the patched trees, for incremental builds and the secondary product check in CI.
 set -eu
 : "${ALVR_BASE:=7eda092dbf0002281410a4222683ec228700cffb}"
 : "${PYROWAVE_BASE:=d2997ac172bdc00e29c58e3f2938acb7e94580bf}"
@@ -36,6 +36,10 @@ checkout https://github.com/alvr-org/ALVR "$dest/ALVR-20.13.0" "$ALVR_BASE"
 [ -n "$base_repos" ] || git -C "$dest/ALVR-20.13.0" submodule update -q --init --recursive --depth 1   # openvr headers
 git -C "$dest/ALVR-20.13.0" apply --binary "$repo/patches/alvr-20.13.0-server-instrumentation.patch"
 git -C "$dest/ALVR-20.13.0" apply --binary "$repo/patches/quest3-alvr.patch"
+if [ "${P4PW_PICO:-0}" = 1 ]; then
+    git -C "$dest/ALVR-20.13.0" apply --check --binary --whitespace=error "$repo/patches/pico-space-pro-alvr.patch"
+    git -C "$dest/ALVR-20.13.0" apply --binary --whitespace=error "$repo/patches/pico-space-pro-alvr.patch"
+fi
 cp "$repo/tools/foveation/light.glsl" "$dest/ALVR-20.13.0/alvr/graphics/resources/light_foveation.glsl"
 cp "$repo/tools/latency/latency_stamp.h" "$dest/ALVR-20.13.0/alvr/server_openvr/cpp/platform/win32/latency_stamp.h"
 cp "$repo/tools/fences/native_ready.rs" "$dest/ALVR-20.13.0/alvr/graphics/src/native_ready.rs"

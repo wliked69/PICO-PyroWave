@@ -5,6 +5,7 @@
 #include "decode_path.h"
 #include "fuse_color_policy.h"
 #include "lpac_queue.h"
+#include <strings.h>
 #include "release_fence_registry.h"
 #include "prerecord_state.h"
 #include <string>
@@ -118,6 +119,7 @@ struct pyroclient {
     // [0] the graphics family (Granite requires one); [1] the LPAC family when debug.q3pw.lpac applies.
     VkDeviceQueueCreateInfo queue_infos[2]{};
     VkDeviceQueueGlobalPriorityCreateInfoKHR lpac_global_priority{};
+    bool pico_baseline = false;
     bool lpac_requested = false;
     bool lpac = false; // decode + RGBA conversion submit on the compute-only LOW (LPAC) queue
     VkPhysicalDeviceVulkan13Features f13{};
@@ -245,6 +247,10 @@ bool pyroclient::create_device() {
     gpu = gpus[0];
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(gpu, &props);
+    if (width > props.limits.maxImageDimension2D || height > props.limits.maxImageDimension2D) {
+        LOGE("geometry %ux%u exceeds Vulkan 2D limit %u", width, height, props.limits.maxImageDimension2D);
+        return false;
+    }
     ns_per_tick = props.limits.timestampPeriod;
     LOGI("gpu %s", props.deviceName);
 
@@ -343,9 +349,9 @@ bool pyroclient::create_device() {
     device_info.queueCreateInfoCount = lpac ? 2 : 1;
     device_info.pQueueCreateInfos = queue_infos;
     char release_prop[PROP_VALUE_MAX] = {};
-    const bool release_requested = __system_property_get("debug.q3pw.release_fd", release_prop) > 0 && !strcmp(release_prop, "1");
+    const bool release_requested = !pico_baseline && __system_property_get("debug.q3pw.release_fd", release_prop) > 0 && !strcmp(release_prop, "1");
     char ready_prop[PROP_VALUE_MAX] = {};
-    const bool ready_requested = __system_property_get("debug.q3pw.ready_fd", ready_prop) > 0 && !strcmp(ready_prop, "1");
+    const bool ready_requested = !pico_baseline && __system_property_get("debug.q3pw.ready_fd", ready_prop) > 0 && !strcmp(ready_prop, "1");
     if (release_requested || ready_requested) {
         uint32_t count = 0;
         vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, nullptr);
@@ -1325,9 +1331,12 @@ extern "C" pyroclient *pyroclient_create_prioritized(uint32_t width, uint32_t he
     c->legall53 = wavelet == 53;
     c->haar = wavelet == 2;
     c->decode_path_hint = decode_path;
-    c->low_queue_priority = low_queue_priority != 0;
+    char vendor[PROP_VALUE_MAX] = {};
+    __system_property_get("ro.product.manufacturer", vendor);
+    c->pico_baseline = strcasecmp(vendor, "pico") == 0;
+    c->low_queue_priority = !c->pico_baseline && low_queue_priority != 0;
     char lpac_prop[PROP_VALUE_MAX] = {};
-    c->lpac_requested = __system_property_get("debug.q3pw.lpac", lpac_prop) > 0 && !strcmp(lpac_prop, "1");
+    c->lpac_requested = !c->pico_baseline && __system_property_get("debug.q3pw.lpac", lpac_prop) > 0 && !strcmp(lpac_prop, "1");
     char stage_prop[PROP_VALUE_MAX] = {};
     __system_property_get("debug.q3pw.decode_stages", stage_prop);
     c->decode_stage_probe = !strcmp(stage_prop, "1");
@@ -1367,6 +1376,13 @@ extern "C" pyroclient *pyroclient_create_prioritized(uint32_t width, uint32_t he
             unsetenv("PYROWAVE_V2_PACKED_LEVELS");
         }
         LOGI("[Q3PW_PACKED_LEVELS] %s", packed_prop[0] ? packed_prop : "default");
+    }
+    if (c->pico_baseline) {
+        // Start with the generic compute decoder, RGBA presentation and synchronous completion.
+        // A matching SoC name does not establish Quest subgroup/queue behaviour on this runtime.
+        c->haar32_requested = c->cdf53v2_requested = 0;
+        ring_size = 3;
+        LOGI("[P4PW_FRAME] native_baseline=generic ring=3 lpac=off ready_fd=off release_fd=off");
     }
     c->ring.resize(ring_size < 2 ? 2 : ring_size);
     if (!c->create_device() || !c->create_planes() || !c->create_convert()) { c->destroy(); delete c; return nullptr; }
@@ -1574,7 +1590,7 @@ extern "C" void pyroclient_destroy(pyroclient *c) { if (!c) return; c->destroy()
 // Explicit standalone diagnostic APIs. None are invoked by the installed ALVR
 // path. Single producer owner, no early publication, exactly three output slots.
 extern "C" int pyroclient_prerecord_enable(pyroclient *c) {
-    if (!c || c->pending_submission || c->release_poisoned || c->prerecord_enabled ||
+    if (!c || c->pico_baseline || c->pending_submission || c->release_poisoned || c->prerecord_enabled ||
         !c->planes_initialised || !std::all_of(c->ring.begin(), c->ring.end(), [](const Slot &s) { return !s.first_use; }) ||
         !c->haar || c->chroma444 || c->fragment_path || c->fuse_color ||
         c->ready_fences || c->release_fences || c->decode_stage_probe || c->ring.size()!=3 ||

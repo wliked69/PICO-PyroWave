@@ -190,6 +190,10 @@ jobs:
           java-version: '17'
       - name: Reconstruct pinned source trees
         run: sh tools/ci/fetch_sources.sh "$XRWIRED_INPUTS/research"
+      - name: Check the separate PICO tail recipe and its pinned 16 KiB loader
+        run: |
+          python3 tools/pico/build_pico.py verify --sources "$XRWIRED_INPUTS/research" --root "$RUNNER_TEMP/p4pw"
+          python3 tools/pico/artifacts.py --cache "$RUNNER_TEMP/p4pw/dl" --dest "$RUNNER_TEMP/p4pw/openxr"
       - name: Compile ALVR's run-time GLES shader variants (glslang)
         run: |
           sudo apt-get update -qq

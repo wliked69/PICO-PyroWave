@@ -12,6 +12,7 @@ python3 "$workspace_dir/tools/ci/check_shader_manifest.py" "$pyrowave_dir"
 build="$pyrowave_dir/build-android"
 cmake -S "$pyrowave_dir" -B "$build" -G Ninja \
     -DCMAKE_TOOLCHAIN_FILE="$android_ndk/build/cmake/android.toolchain.cmake" \
+    -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON \
     -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-30 \
     -DCMAKE_BUILD_TYPE=Release -DPYROWAVE_DEVEL=OFF -DPYROWAVE_FP32_MATH=ON
 cmake --build "$build" --target pyrowave-shared

@@ -1,0 +1,2528 @@
+diff --git a/alvr/client_openxr/Cargo.toml b/alvr/client_openxr/Cargo.toml
+index d9d9cf1e00309959aa02bab31454c848d7a1bcf8..bb35847d45882035cb3a3b4e9173ecbc44df55f7 100644
+--- a/alvr/client_openxr/Cargo.toml
++++ b/alvr/client_openxr/Cargo.toml
+@@ -1,221 +1,112 @@
+ [package]
+ name = "alvr_client_openxr"
+ version.workspace = true
+ edition.workspace = true
+ rust-version.workspace = true
+ authors.workspace = true
+ license.workspace = true
+
+ [lib]
+ crate-type = ["cdylib"]
+
+ [dependencies]
+ alvr_common.workspace = true
+ alvr_client_core.workspace = true
+ alvr_graphics.workspace = true
+ alvr_packets.workspace = true
+ alvr_session.workspace = true
+ alvr_system_info.workspace = true
+
+ openxr = { git = "https://github.com/Ralith/openxrs", rev = "9270509d23dc774b43a8b7289e8adf69fcac6828" }
+
+ [target.'cfg(target_os = "android")'.dependencies]
+ android-activity = { version = "0.6", features = ["native-activity"] }
+ jni = "0.21"
+ libc = "0.2"
+ ndk-context = "0.1"
+
+ [package.metadata.android]
+-package = "io.github.jms1717.quest3pyrowave"          # Galaxy XR 20.13 test app
++package = "io.github.jms1717.p4pw"
+ install_location = "auto"
+ build_targets = ["aarch64-linux-android"]
+ runtime_libs = "../../deps/android_openxr"
+ resources = "resources"
+
+ [package.metadata.android.signing.release]
+ path = "../../build/alvr_client_android/debug.keystore"
+ keystore_password = "alvrclient"
+
+ [package.metadata.android.signing.distribution]
+ path = "../../build/alvr_client_android/debug.keystore"
+ keystore_password = "alvrclient"
+
+ [package.metadata.android.sdk]
+ min_sdk_version = 26
+ target_sdk_version = 35
+
+ [[package.metadata.android.uses_feature]]
+ name = "android.hardware.microphone"
+-required = true
++required = false
+ [[package.metadata.android.uses_feature]]
+ name = "android.hardware.vr.headtracking"
+ required = true
+ version = 1
+ [[package.metadata.android.uses_feature]]
+ opengles_version = [3, 2]
+ required = true
+
+ [[package.metadata.android.uses_permission]]
+ name = "android.permission.ACCESS_WIFI_STATE"
+ [[package.metadata.android.uses_permission]]
+ name = "android.permission.INTERNET"
+ [[package.metadata.android.uses_permission]]
+ name = "android.permission.ACCESS_NETWORK_STATE"
+ [[package.metadata.android.uses_permission]]
+ name = "android.permission.RECORD_AUDIO"
+ # WAKE_LOCK is needed for proper wifi locking
+ # https://developer.android.com/reference/android/net/wifi/WifiManager.WifiLock
+ [[package.metadata.android.uses_permission]]
+ name = "android.permission.WAKE_LOCK"
+ [[package.metadata.android.uses_permission]]
+ name = "org.khronos.openxr.permission.OPENXR"
+ [[package.metadata.android.uses_permission]]
+ name = "org.khronos.openxr.permission.OPENXR_SYSTEM"
+-# Android XR gates gaze behind a dangerous permission in the XR_EYE_SENSITIVE group. Declaring it
+-# is necessary but not sufficient -- it must also be requested at runtime, see interaction.rs.
+-[[package.metadata.android.uses_permission]]
+-name = "android.permission.EYE_TRACKING_FINE"
+-# Hand joints (XR_EXT_hand_tracking) likewise; the Meta permission of the same name below does
+-# not cover Android XR.
+-[[package.metadata.android.uses_permission]]
+-name = "android.permission.HAND_TRACKING"
+-
+ [[package.metadata.android.queries.intent]]
+ actions = ["org.khronos.openxr.OpenXRRuntimeService"]
++[[package.metadata.android.queries.intent]]
++actions = ["org.khronos.openxr.OpenXRApiLayerService"]
+ [[package.metadata.android.queries.provider]]
+ name = "org.khronos.openxr"
+ authorities = "org.khronos.openxr.runtime_broker;org.khronos.openxr.system_runtime_broker"
+
+ [package.metadata.android.application]
+ debuggable = false
+ theme = "@android:style/Theme.Black.NoTitleBar.Fullscreen"
+ icon = "@mipmap/ic_launcher"
+-label = "Quest3 PyroWave"
++label = "PICO PyroWave"
+
+ [package.metadata.android.application.activity]
+ config_changes = "density|keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|uiMode"
++exported = true
+ launch_mode = "singleTask"
+ orientation = "landscape"
+
+ [[package.metadata.android.application.activity.intent_filter]]
+ actions = ["android.intent.action.MAIN"]
+ categories = [
+     "android.intent.category.LAUNCHER",
+-    "com.oculus.intent.category.VR",
+-    "com.yvr.intent.category.VR",
+     "org.khronos.openxr.intent.category.IMMERSIVE_HMD",
+ ]
+
+-# Quest entries
+-[[package.metadata.android.uses_feature]]
+-name = "oculus.software.eye_tracking"
+-required = false
+-[[package.metadata.android.uses_feature]]
+-name = "oculus.software.face_tracking"
+-required = false
+-[[package.metadata.android.uses_feature]]
+-name = "oculus.software.handtracking"
+-required = false
+-[[package.metadata.android.uses_feature]]
+-name = "com.oculus.feature.PASSTHROUGH"
+-required = false
+-[[package.metadata.android.uses_feature]]
+-name = "com.oculus.software.body_tracking"
+-required = false
+-[[package.metadata.android.uses_permission]]
+-name = "com.oculus.permission.BODY_TRACKING"
+-[[package.metadata.android.uses_permission]]
+-name = "com.oculus.permission.EYE_TRACKING"
+-[[package.metadata.android.uses_permission]]
+-name = "com.oculus.permission.FACE_TRACKING"
+-[[package.metadata.android.uses_permission]]
+-name = "com.oculus.permission.HAND_TRACKING"
+-[[package.metadata.android.uses_permission]]
+-name = "com.oculus.permission.WIFI_LOCK"
+-[[package.metadata.android.application.meta_data]]
+-name = "com.oculus.intent.category.VR"
+-value = "vr_only"
+-[[package.metadata.android.application.meta_data]]
+-name = "com.oculus.supportedDevices"
+-# Note: value is changed for the Meta store, which requires an explicit list of platforms.
+-# "all" is required to support Quest 1 which doesn't have newer platform names registered.
+-value = "quest3"
+-[[package.metadata.android.application.meta_data]]
+-name = "com.oculus.vr.focusaware"
+-value = "true"
+-[[package.metadata.android.application.meta_data]]
+-name = "com.oculus.handtracking.frequency"
+-value = "HIGH"
+-[[package.metadata.android.application.meta_data]]
+-name = "com.oculus.handtracking.version"
+-value = "V2.0"
+-
+-# Vive entries
+-[[package.metadata.android.uses_feature]]
+-name = "wave.feature.eyetracking"
+-required = false
+-[[package.metadata.android.uses_feature]]
+-name = "wave.feature.handtracking"
+-required = true
+-[[package.metadata.android.uses_feature]]
+-name = "wave.feature.lipexpression"
+-required = false
+-[[package.metadata.android.application.meta_data]]
+-name = "minWaveSDKVersion"
+-value = "1"
+-[[package.metadata.android.application.meta_data]]
+-name = "com.htc.vr.content.NumController"
+-value = "1,2"
+-[[package.metadata.android.application.meta_data]]
+-name = "com.htc.vr.content.NumDoFController"
+-value = "3,6DoF"
+-[[package.metadata.android.application.meta_data]]
+-name = "com.htc.vr.content.NumDoFHmd"
+-value = "3,6DoF"
+-
+-# Pico entries
++# Phase B declaration only. Swan never requests or samples gaze in Phase A.
+ [[package.metadata.android.uses_permission]]
+ name = "com.picovr.permission.EYE_TRACKING"
+-[[package.metadata.android.uses_permission]]
+-name = "com.picovr.permission.FACE_TRACKING"
+-[[package.metadata.android.application.meta_data]]
+-name = "eyetracking_calibration"
+-value = "true"
+-[[package.metadata.android.application.meta_data]]
+-name = "handtracking"
+-value = "1"
+ [[package.metadata.android.application.meta_data]]
+ name = "picovr.software.eye_tracking"
+ value = "1"
+ [[package.metadata.android.application.meta_data]]
+-name = "picovr.software.face_tracking"
+-value = "true"
+-[[package.metadata.android.application.meta_data]]
+ name = "pvr.app.type"
+ value = "vr"
+ [[package.metadata.android.application.meta_data]]
+-name = "pvr.display.orientation"
+-value = "180"
+-[[package.metadata.android.application.meta_data]]
+ name = "pvr.sdk.version"
+ value = "OpenXR"
+-[[package.metadata.android.application.meta_data]]
+-name = "pxr.sdk.version_code"
+-value = "5900"
+-
+-# Yvr entries
+-[[package.metadata.android.application.meta_data]]
+-name = "com.yvr.intent.category.VR"
+-value = "vr_only"
+-
+-# Lynx entries
+-[[package.metadata.android.application.uses_native_library]]
+-name = "libopenxr.google.so"
+-required = false
+-
+-
+-
+-[[package.metadata.android.queries.package]]
+-name = "com.ultraleap.tracking.service"
+-[[package.metadata.android.queries.package]]
+-name = "com.ultraleap.openxr.api_layer"
+diff --git a/.cargo/config.toml b/.cargo/config.toml
+index 7b7713162e92869749ee1c3e9f508e091e9c7070..691fec151a17092e007ce673e560244b29559402 100644
+--- a/.cargo/config.toml
++++ b/.cargo/config.toml
+@@ -1,2 +1,5 @@
+ [alias]
+ xtask = "run -p alvr_xtask --"
++
++[target.aarch64-linux-android]
++rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]
+diff --git a/alvr/adb/src/lib.rs b/alvr/adb/src/lib.rs
+index 4e4d289e7b4e56c91b78924782b6e46eac6e7e6e..debd0a547adee6caa0a93c6769e7a53a216864c6 100644
+--- a/alvr/adb/src/lib.rs
++++ b/alvr/adb/src/lib.rs
+@@ -101,6 +101,23 @@ fn is_usb_serial(serial: &str) -> bool {
+     !serial.contains(':') && !serial.contains("._adb-tls-") && !serial.starts_with("emulator-")
+ }
+
++// Gate both setup and shutdown/restore BEFORE any forwarding, Quest property access or launch.
++fn quest_usb_serial(adb_path: &str) -> Result<Option<String>> {
++    let Some(serial) = usb_device_serial(adb_path)? else { return Ok(None) };
++    let manufacturer = commands::shell(adb_path, &serial, "getprop ro.product.manufacturer")?;
++    Ok(quest_vendor(&manufacturer).then_some(serial))
++}
++
++fn quest_vendor(value: &str) -> bool {
++    matches!(value.trim().to_ascii_lowercase().as_str(), "oculus" | "meta")
++}
++
++#[test]
++fn non_quest_usb_never_enters_display_or_launch_helpers() {
++    for value in ["Pico", "PICO", "", "Unknown"] { assert!(!quest_vendor(value)); }
++    assert!(quest_vendor("Oculus\r\n"));
++}
++
+ impl display_override::Shell for AdbShell<'_> {
+     fn shell(&self, command: &str) -> Result<String> {
+         commands::shell(self.adb_path, self.device_serial, command)
+@@ -130,7 +147,7 @@ impl WiredConnection {
+
+     /// Put back the Quest display/GPU values saved by an earlier request (server shutdown).
+     pub fn restore_display(&self) -> Result<()> {
+-        let Some(device_serial) = usb_device_serial(&self.adb_path)?
++        let Some(device_serial) = quest_usb_serial(&self.adb_path)?
+         else {
+             return Ok(());
+         };
+@@ -179,7 +196,10 @@ impl WiredConnection {
+         client_autolaunch: bool,
+         display_request: display_override::Request,
+     ) -> Result<WiredConnectionStatus> {
+-        let Some(device_serial) = usb_device_serial(&self.adb_path)?
++        if client_type.pico_wifi_only() {
++            return Ok(WiredConnectionStatus::NotReady("PICO Wi-Fi uses network discovery".into()));
++        }
++        let Some(device_serial) = quest_usb_serial(&self.adb_path)?
+         else {
+             return Ok(WiredConnectionStatus::NotReady(
+                 "No wired devices found".to_owned(),
+@@ -199,7 +219,7 @@ impl WiredConnection {
+         for port in missing_ports {
+             commands::forward_port(&self.adb_path, &device_serial, *port)?;
+             dbg_connection!(
+-                "setup_wired_connection: Forwarded port {port} of device {device_serial}"
++                "setup_wired_connection: Forwarded port {port} for USB headset"
+             );
+         }
+
+diff --git a/alvr/client_core/src/video_decoder/mod.rs b/alvr/client_core/src/video_decoder/mod.rs
+index ede26d5c01b2bb815de16606c06bbf1719bfad40..e17f686fd6ac32c28c1a67bf740478df5d3e0c05 100644
+--- a/alvr/client_core/src/video_decoder/mod.rs
++++ b/alvr/client_core/src/video_decoder/mod.rs
+@@ -37,13 +37,13 @@ impl PyroWaveConfig {
+     /// One line for logcat, the headset's half of the server's "PyroWave effective config".
+     pub fn summary(&self) -> String {
+         format!(
+-            "PyroWave effective config (headset): {}x{} chroma={} transport={} wavelet=CDF {} \
++            "PyroWave effective config (headset): {}x{} chroma={} legacy_udp_flag={} wavelet={} \
+              decode_path={} range={}",
+             self.width,
+             self.height,
+             if self.chroma444 { "4:4:4" } else { "4:2:0" },
+-            if self.udp { "UDP" } else { "TCP" },
+-            if self.wavelet == 53 { "5/3" } else { "9/7" },
++            self.udp,
++            match self.wavelet { 53 => "CDF 5/3", 2 => "Haar", _ => "CDF 9/7" },
+             match self.decode_path {
+                 1 => "fragment",
+                 2 => "compute",
+@@ -67,6 +67,11 @@ pub fn parse_pyrowave_config(buffer: &[u8]) -> Result<PyroWaveConfig> {
+     if width == 0 || height == 0 {
+         bail!("PyroWave decoder config has zero geometry");
+     }
++    // Limits apply before decoder creation. Unknown trailing fields remain forward compatible.
++    if width > 16384 || height > 16384 || buffer[8] > 1 || buffer[9] > 1
++        || (buffer[8] == 0 && (width | height) % 2 != 0) || buffer.len() == 12 {
++        bail!("Invalid PyroWave geometry, chroma/range flags or truncated deadline");
++    }
+     // Bytes 10.. are optional so an older server's 10-byte blob still parses as TCP.
+     let udp = buffer.len() >= 11 && buffer[10] != 0;
+     let deadline_us = if buffer.len() >= 13 {
+@@ -197,10 +202,17 @@ pub struct PublicationWait {
+     pub condvar_calls: u64,
+ }
+
++/// Immutable properties of *this* publication. Never infer mode 7 vs 8 from AHB size.
++#[derive(Clone, Copy, Default)]
++struct FrameMeta {
++    release_token: u64,
++    pairs_444: bool,
++}
++
+ struct Held {
+     frame: (Duration, usize),
+     published_at: Instant,
+-    release_token: u64,
++    meta: FrameMeta,
+     was_late: bool,
+ }
+
+@@ -214,8 +226,8 @@ struct FrameSlotState {
+     /// The render loop can hold a dequeued buffer across xrWaitFrame. Keep it out
+     /// of the producer's write rotation until a subsequent frame is dequeued.
+     leased: usize,
+-    pending_release_token: u64,
+-    leased_release_token: u64,
++    pending_meta: FrameMeta,
++    leased_meta: FrameMeta,
+     #[cfg(unix)]
+     ready_fds: ready_frames::ReadyFrames,
+     pending_published_at: Option<Instant>,
+@@ -267,22 +279,27 @@ impl FrameSlot {
+         self.publish_with_order(timestamp, buffer, Some(order))
+     }
+     pub fn publish_fenced(&self, timestamp: Duration, buffer: usize, order: u64, token: u64) -> bool {
+-        self.publish_inner(timestamp, buffer, Some(order), token)
++        self.publish_inner(timestamp, buffer, Some(order), FrameMeta { release_token: token, pairs_444: false })
+     }
+     fn publish_with_order(&self, timestamp: Duration, buffer: usize, order: Option<u64>) -> bool {
+-        self.publish_inner(timestamp, buffer, order, 0)
++        self.publish_inner(timestamp, buffer, order, FrameMeta::default())
+     }
+-    fn publish_inner(&self, timestamp: Duration, buffer: usize, order: Option<u64>, token: u64) -> bool {
++    fn publish_inner(&self, timestamp: Duration, buffer: usize, order: Option<u64>, meta: FrameMeta) -> bool {
+         let mut state = self.inner.lock();
+-        let published = Self::publish_locked(&mut state, timestamp, buffer, order, token);
++        let published = Self::publish_locked(&mut state, timestamp, buffer, order, meta);
+         self.consumer_ready.notify_all();
+         published
+     }
+     #[cfg(unix)]
+     pub fn publish_ready_fenced(&self, timestamp: Duration, buffer: usize, order: u64,
+                                 token: u64, ready_fd: std::os::fd::OwnedFd) -> bool {
++        self.publish_ready_layout(timestamp, buffer, order, FrameMeta { release_token: token, pairs_444: false }, ready_fd)
++    }
++    #[cfg(unix)]
++    fn publish_ready_layout(&self, timestamp: Duration, buffer: usize, order: u64,
++                            meta: FrameMeta, ready_fd: std::os::fd::OwnedFd) -> bool {
+         let mut state = self.inner.lock();
+-        if !Self::publish_locked(&mut state, timestamp, buffer, Some(order), token) {
++        if !Self::publish_locked(&mut state, timestamp, buffer, Some(order), meta) {
+             self.consumer_ready.notify_all();
+             return false;
+         }
+@@ -292,7 +309,7 @@ impl FrameSlot {
+         true
+     }
+     fn publish_locked(state: &mut FrameSlotState, timestamp: Duration, buffer: usize,
+-                      order: Option<u64>, token: u64) -> bool {
++                      order: Option<u64>, meta: FrameMeta) -> bool {
+         state.in_flight = false;
+         // Use ingress order: multiple game frames can share a tracking timestamp.
+         // Keep the watermark after take() to reject late independent completions.
+@@ -314,7 +331,7 @@ impl FrameSlot {
+         if let Some(old) = state.pending.replace((timestamp, buffer)) {
+             let older = if hold {
+                 let held = Held { frame: old, published_at: state.pending_published_at.unwrap_or(now),
+-                                  release_token: state.pending_release_token, was_late: state.pending_was_late };
++                                  meta: state.pending_meta, was_late: state.pending_was_late };
+                 state.held.replace(held).map(|h| (h.frame, h.was_late))
+             } else {
+                 Some((old, state.pending_was_late))
+@@ -328,7 +345,7 @@ impl FrameSlot {
+         }
+         state.pending_published_at = Some(now);
+         state.pending_was_late = late.is_some();
+-        state.pending_release_token = token;
++        state.pending_meta = meta;
+         #[cfg(unix)]
+         { state.ready_fds.replace_pending(None); }
+         true
+@@ -388,7 +405,7 @@ impl FrameSlot {
+                 crate::frame_trace::record(b'T', held.frame.0.as_nanos() as u64, age.as_micros() as i64, 1);
+                 if held.was_late { state.freshness.late_taken += 1; }
+                 state.leased = held.frame.1;
+-                state.leased_release_token = held.release_token;
++                state.leased_meta = held.meta;
+                 #[cfg(unix)]
+                 { state.ready_fds.lease(held.frame.1); }
+                 return Some(held.frame);
+@@ -415,8 +432,7 @@ impl FrameSlot {
+         crate::frame_trace::record(b'T', frame.0.as_nanos() as u64, margin.map_or(-1, |m| m.as_micros() as i64), 0);
+         if std::mem::take(&mut state.pending_was_late) { state.freshness.late_taken += 1; }
+         state.leased = frame.1;
+-        state.leased_release_token = state.pending_release_token;
+-        state.pending_release_token = 0;
++        state.leased_meta = std::mem::take(&mut state.pending_meta);
+         #[cfg(unix)]
+         { state.ready_fds.lease(frame.1); }
+         state.awaiting_copy_submit = state.handoff_enabled;
+@@ -433,9 +449,13 @@ impl FrameSlot {
+         let state = self.inner.lock();
+         [state.leased, state.pending.map_or(0, |(_, buffer)| buffer), state.held.as_ref().map_or(0, |h| h.frame.1)]
+     }
++    pub fn leased_444_pairs(&self, buffer: usize) -> bool {
++        let state = self.inner.lock();
++        buffer != 0 && state.leased == buffer && state.leased_meta.pairs_444
++    }
+     pub fn leased_release_token(&self, buffer: usize) -> u64 {
+         let state = self.inner.lock();
+-        if state.leased == buffer { state.leased_release_token } else { 0 }
++        if state.leased == buffer { state.leased_meta.release_token } else { 0 }
+     }
+     #[cfg(unix)]
+     pub fn take_ready_fd(&self, buffer: usize) -> Option<std::os::fd::OwnedFd> {
+@@ -562,6 +582,12 @@ impl VideoDecoderSource {
+     pub fn take_ready_fd(&self, buffer: *mut std::ffi::c_void) -> Option<std::os::fd::OwnedFd> {
+         if let SourceInner::PyroWave(source) = &self.inner { source.take_ready_fd(buffer) } else { None }
+     }
++    pub fn leased_444_pairs(&self, buffer: *mut std::ffi::c_void) -> bool {
++        #[cfg(target_os = "android")]
++        if let SourceInner::PyroWave(source) = &self.inner { return source.leased_444_pairs(buffer); }
++        let _ = buffer;
++        false
++    }
+     /// TCP-only experimental native release-fence handoff. Zero means unsupported.
+     pub fn release_token(&self, buffer: *mut std::ffi::c_void) -> u64 {
+         #[cfg(target_os = "android")]
+@@ -942,6 +968,18 @@ mod tests {
+         worker.join().unwrap();
+     }
+
++    #[test]
++    fn same_size_layout_follows_held_and_leased_frame_not_latest_worker() {
++        let slot = FrameSlot::default();
++        slot.set_hold(Some(Duration::from_secs(10)));
++        assert!(slot.publish_inner(Duration::ZERO, 0x10, Some(1), FrameMeta { pairs_444: true, release_token: 1 }));
++        assert!(slot.publish_fenced(Duration::ZERO, 0x20, 2, 2));
++        assert!(!slot.publish_fenced(Duration::ZERO, 0x10, 0, 9));
++        assert_eq!(slot.take().unwrap().1, 0x10);
++        assert!(slot.leased_444_pairs(0x10));
++        assert_eq!(slot.take().unwrap().1, 0x20);
++        assert!(!slot.leased_444_pairs(0x20) && !slot.leased_444_pairs(0x10));
++    }
+     #[test]
+     fn release_token_stays_with_the_lease_across_superseding() {
+         let slot = FrameSlot::default();
+@@ -958,6 +996,22 @@ mod tests {
+         assert_eq!(slot.leased_release_token(0x30), 43);
+     }
+
++    #[test]
++    fn invalid_geometry_or_truncated_deadline_is_not_sent_to_vulkan() {
++        let mut buf = Vec::from(4096u32.to_le_bytes());
++        buf.extend(2048u32.to_le_bytes());
++        buf.extend([0, 1]);
++        assert!(parse_pyrowave_config(&buf).is_ok());
++        buf[0] = 1;
++        assert!(parse_pyrowave_config(&buf).is_err()); // odd 420
++        buf[8] = 1;
++        assert!(parse_pyrowave_config(&buf).is_ok());
++        buf[3] = 0xff;
++        assert!(parse_pyrowave_config(&buf).is_err());
++        buf[3] = 0;
++        buf.extend([0, 128]);
++        assert!(parse_pyrowave_config(&buf).is_err()); // one byte of the two-byte field
++    }
+     #[test]
+     fn config_round_trips_the_encoder_blob() {
+         let mut buf = Vec::new();
+@@ -1070,7 +1124,7 @@ mod tests {
+         buf.extend_from_slice(&[0, 2]);
+         assert_eq!(
+             parse_pyrowave_config(&buf).unwrap().summary(),
+-            "PyroWave effective config (headset): 1984x896 chroma=4:4:4 transport=UDP \
++            "PyroWave effective config (headset): 1984x896 chroma=4:4:4 legacy_udp_flag=true \
+              wavelet=CDF 9/7 decode_path=compute range=full"
+         );
+     }
+diff --git a/alvr/client_core/src/video_decoder/pyrowave.rs b/alvr/client_core/src/video_decoder/pyrowave.rs
+index a8b71830181099938de73c08bcdc3d29000408bd..2489e331a1bbb8a330965c015a84c3a646e6892d 100644
+--- a/alvr/client_core/src/video_decoder/pyrowave.rs
++++ b/alvr/client_core/src/video_decoder/pyrowave.rs
+@@ -140,6 +140,9 @@ impl VideoDecoderSource {
+     pub fn take_ready_fd(&self, buffer: *mut c_void) -> Option<OwnedFd> {
+         self.decoded.take_ready_fd(buffer as usize)
+     }
++    pub fn leased_444_pairs(&self, buffer: *mut c_void) -> bool {
++        self.decoded.leased_444_pairs(buffer as usize)
++    }
+     pub fn release_token(&self, buffer: *mut c_void) -> u64 {
+         self.decoded.leased_release_token(buffer as usize)
+     }
+@@ -199,20 +202,21 @@ pub fn video_decoder_split(
+             property.as_mut_ptr().cast(),
+         )
+     };
+-    let workers = super::pyrowave_worker_count(&String::from_utf8_lossy(
++    let swan = alvr_system_info::platform() == alvr_system_info::Platform::PicoSpacePro;
++    let workers = if swan { 1 } else { super::pyrowave_worker_count(&String::from_utf8_lossy(
+         &property[..property_len.max(0) as usize],
+-    ));
++    )) };
+     let property_len = unsafe {
+         libc::__system_property_get(
+             c"debug.q3pw.decode_handoff".as_ptr(), property.as_mut_ptr().cast(),
+         )
+     };
+-    let handoff = workers == 1 && &property[..property_len.max(0) as usize] == b"1";
++    let handoff = !swan && workers == 1 && &property[..property_len.max(0) as usize] == b"1";
+     let property_len = unsafe { libc::__system_property_get(c"debug.q3pw.release_fd".as_ptr(), property.as_mut_ptr().cast()) };
+-    let release_requested = &property[..property_len.max(0) as usize] == b"1";
++    let release_requested = !swan && &property[..property_len.max(0) as usize] == b"1";
+     let async_len = unsafe { libc::__system_property_get(c"debug.q3pw.async_eye_copy".as_ptr(), property.as_mut_ptr().cast()) };
+-    let async_requested = async_len == 1 && property[0] == b'1';
+-    let ready_requested = workers == 1 && !handoff && !release_requested && !async_requested &&
++    let async_requested = !swan && async_len == 1 && property[0] == b'1';
++    let ready_requested = !swan && workers == 1 && !handoff && !release_requested && !async_requested &&
+         {
+             let len = unsafe { libc::__system_property_get(c"debug.q3pw.ready_fd".as_ptr(), property.as_mut_ptr().cast()) };
+             len == 1 && property[0] == b'1'
+@@ -232,7 +236,7 @@ pub fn video_decoder_split(
+         libc::__system_property_get(c"debug.q3pw.decode_priority".as_ptr(), property.as_mut_ptr().cast())
+     };
+     let refresh_hz = super::pyrowave_refresh_hz();
+-    let low_priority = super::pyrowave_low_decode_priority(
++    let low_priority = !swan && super::pyrowave_low_decode_priority(
+         &String::from_utf8_lossy(&property[..property_len.max(0) as usize]),
+         refresh_hz,
+         cfg.chroma444,
+@@ -240,7 +244,7 @@ pub fn video_decoder_split(
+     );
+     super::logcat_info("PYROWAVE", &format!("[Q3PW_PRIORITY] policy refresh_hz={refresh_hz} chroma444={} low={low_priority} frame={}x{}", cfg.chroma444, cfg.width, cfg.height));
+     let prerecord_len = unsafe { libc::__system_property_get(c"debug.q3pw.prerecord_mode".as_ptr(), property.as_mut_ptr().cast()) };
+-    let prerecord_requested = prerecord_len == 1 && property[0] == b'1';
++    let prerecord_requested = !swan && prerecord_len == 1 && property[0] == b'1';
+     let other_mode = handoff || ready_requested || release_requested || async_requested || producer_probe ||
+         [c"debug.q3pw.frame_wait_event", c"debug.q3pw.decode_stages", c"debug.q3pw.surface_probe", c"debug.q3pw.surface_chart"].iter().any(|name| {
+             let n=unsafe { libc::__system_property_get(name.as_ptr(),property.as_mut_ptr().cast()) }; n==1 && property[0]==b'1'
+@@ -254,7 +258,7 @@ pub fn video_decoder_split(
+     // Only on the plain synchronous single-decoder path; it needs a fourth output buffer.
+     let hold_len = unsafe { libc::__system_property_get(c"debug.q3pw.frame_hold_us".as_ptr(), property.as_mut_ptr().cast()) };
+     let hold = super::frame_hold(&String::from_utf8_lossy(&property[..hold_len.max(0) as usize]))
+-        .filter(|_| workers == 1 && !handoff && !ready_requested && !prerecord_requested);
++        .filter(|_| !swan && workers == 1 && !handoff && !ready_requested && !prerecord_requested);
+     decoded.set_hold(hold);
+     super::logcat_info("PYROWAVE", &format!("[Q3PW_FRAME_HOLD] hold_us={} ring={}",
+         hold.map_or(0, |h| h.as_micros()), if hold.is_some() { 4 } else { 3 }));
+@@ -297,7 +301,10 @@ pub fn video_decoder_split(
+                 return;
+             }
+             // Haar mode 8 (4:4:4 chroma pairs) shares mode 7's buffer size; tell the eye shader.
+-            alvr_graphics::set_present_444_pairs(unsafe { pyroclient_present_layout(client) } == 8);
++            let layout = unsafe { pyroclient_present_layout(client) };
++            if swan { super::logcat_info("PYROWAVE", &format!(
++                "[P4PW_FRAME] decoder=PyroWave geometry={}x{} chroma444={} full_range={} wavelet={} layout={} ring=3 producer_fence=cpu",
++                cfg.width, cfg.height, cfg.chroma444, cfg.full_range, cfg.wavelet, layout)); }
+             let _native_owner = super::producer_prerecord::NativeOwner::new(|| {
+                 decoded.clear_in_flight();
+                 unsafe { pyroclient_destroy(client) };
+@@ -411,12 +418,12 @@ pub fn video_decoder_split(
+                 }
+                 if dump_left > 0 && !data.is_empty() {
+                     dump_left -= 1;
+-                    let path = format!("/sdcard/Android/data/io.github.jms1717.quest3pyrowave/files/q3pw_frame_{order}.pw");
+-                    match std::fs::write(&path, &data) {
+-                        Ok(()) => super::logcat_info("PYROWAVE", &format!("[Q3PW_DUMP_FRAME] path={path} bytes={} frame={}x{} chroma444={} wavelet={}",
+-                            data.len(), cfg.width, cfg.height, cfg.chroma444, cfg.wavelet)),
+-                        Err(e) => warn!("PyroWave: frame dump to {path} failed: {e}"),
+-                    }
++                    let file = format!("p4pw_frame_{order}.pw");
++                    if let Some(dir) = alvr_system_info::private_files_dir() {
++                        if let Err(e) = std::fs::write(dir.join(&file), &data) {
++                            warn!("PyroWave: writing {file} failed: {e}");
++                        } else { super::logcat_info("PYROWAVE", &format!("[Q3PW_DUMP_FRAME] file={file} bytes={}", data.len())); }
++                    } else { warn!("PyroWave: private files directory unavailable"); }
+                 }
+                 let mut out: *mut c_void = std::ptr::null_mut();
+                 let mut info = FrameInfo::default();
+@@ -512,11 +519,12 @@ pub fn video_decoder_split(
+                 crate::frame_trace::record(b'D', timestamp.as_nanos() as u64, (info.decode_ms * 1000.0) as i64,
+                     (info.total_ms * 1000.0) as i64);
+                 let token = if release_requested { unsafe { pyroclient_output_release_token(out) } } else { 0 };
++                let meta = super::FrameMeta { release_token: token, pairs_444: layout == 8 };
+                 let early = ready_fd.is_some();
+                 let published = if let Some(fd) = ready_fd {
+                     submitted_early += 1;
+-                    decoded.publish_ready_fenced(timestamp, out as usize, order, token, fd)
+-                } else { decoded.publish_fenced(timestamp, out as usize, order, token) };
++                    decoded.publish_ready_layout(timestamp, out as usize, order, meta, fd)
++                } else { decoded.publish_inner(timestamp, out as usize, Some(order), meta) };
+                 if early {
+                     // Frame is fenced, not completed. No packet/codec/context reuse
+                     // or completion counter may precede this verified CPU observation.
+diff --git a/alvr/client_openxr/src/interaction.rs b/alvr/client_openxr/src/interaction.rs
+index 1a2b8152c628566294dfb840971d5b3ed5a67ae3..5f02dc6259e78a09e977e9b9b0eba259e8937d16 100644
+--- a/alvr/client_openxr/src/interaction.rs
++++ b/alvr/client_openxr/src/interaction.rs
+@@ -18,6 +18,8 @@ use openxr as xr;
+ use std::{collections::HashMap, time::Duration};
+ use xr::SpaceLocationFlags;
+
++pub const ULTRA_EXTENSION: &str = "XR_BD_ultra_controller_interaction";
++
+ const IPD_CHANGE_EPS: f32 = 0.001;
+
+ fn create_ext_object<T>(
+@@ -141,15 +143,18 @@ impl InteractionContext {
+
+         let mut bindings = vec![];
+
+-        fn binding<'a, T: xr::ActionTy>(action: &'a xr::Action<T>, path: &str) -> xr::Binding<'a> {
+-            xr::Binding::new(action, action.instance().string_to_path(path).unwrap())
++        fn binding<'a, T: xr::ActionTy>(action: &'a xr::Action<T>, path: &str) -> Option<xr::Binding<'a>> {
++            match action.instance().string_to_path(path) {
++                Ok(p) => Some(xr::Binding::new(action, p)),
++                Err(e) => { warn!("OpenXR input path {path} refused: {e}"); None }
++            }
+         }
+
+         let controllers_profile_path = match platform {
+             p if p.is_quest() => QUEST_CONTROLLER_PROFILE_PATH, // todo: create new controller profile for quest pro and 3
+             Platform::PicoG3 => PICO_G3_CONTROLLER_PROFILE_PATH,
+             Platform::PicoNeo3 => PICO_NEO3_CONTROLLER_PROFILE_PATH,
+-            Platform::Pico4Ultra => PICO4S_CONTROLLER_PROFILE_PATH,
++            Platform::PicoSpacePro | Platform::Pico4Ultra => PICO4S_CONTROLLER_PROFILE_PATH,
+             Platform::Pico4 | Platform::Pico4Pro | Platform::Pico4Enterprise => {
+                 PICO4_CONTROLLER_PROFILE_PATH
+             }
+@@ -215,34 +220,35 @@ impl InteractionContext {
+             let path = &BUTTON_INFO.get(id).unwrap().path;
+             match action {
+                 ButtonAction::Binary(action) => {
+-                    bindings.push(binding(action, path));
++                    bindings.extend(binding(action, path));
+                 }
+                 ButtonAction::Scalar(action) => {
+-                    bindings.push(binding(action, path));
++                    bindings.extend(binding(action, path));
+                 }
+             }
+         }
+
+-        bindings.push(binding(
++        let pose_start = bindings.len();
++        bindings.extend(binding(
+             &left_grip_action,
+             "/user/hand/left/input/grip/pose",
+         ));
+-        bindings.push(binding(
++        bindings.extend(binding(
+             &right_grip_action,
+             "/user/hand/right/input/grip/pose",
+         ));
+
+-        bindings.push(binding(&left_aim_action, "/user/hand/left/input/aim/pose"));
+-        bindings.push(binding(
++        bindings.extend(binding(&left_aim_action, "/user/hand/left/input/aim/pose"));
++        bindings.extend(binding(
+             &right_aim_action,
+             "/user/hand/right/input/aim/pose",
+         ));
+
+-        bindings.push(binding(
++        bindings.extend(binding(
+             &left_vibration_action,
+             "/user/hand/left/output/haptic",
+         ));
+-        bindings.push(binding(
++        bindings.extend(binding(
+             &right_vibration_action,
+             "/user/hand/right/output/haptic",
+         ));
+@@ -273,31 +279,58 @@ impl InteractionContext {
+                 )
+                 .unwrap();
+
+-            bindings.push(binding(
++            bindings.extend(binding(
+                 &left_detached_controller_pose_action,
+                 "/user/detached_controller_meta/left/input/grip/pose",
+             ));
+-            bindings.push(binding(
++            bindings.extend(binding(
+                 &right_detached_controller_pose_action,
+                 "/user/detached_controller_meta/right/input/grip/pose",
+             ));
+         }
+
+-        // Apply bindings:
+-        xr_instance
+-            .suggest_interaction_profile_bindings(
+-                xr_instance
+-                    .string_to_path(controllers_profile_path)
+-                    .unwrap(),
+-                &bindings,
+-            )
+-            .unwrap();
++        let suggest = |profile: &str, bindings: &[xr::Binding<'_>]| {
++            let result = xr_instance.string_to_path(profile)
++                .and_then(|p| xr_instance.suggest_interaction_profile_bindings(p, bindings));
++            if let Err(e) = result { warn!("OpenXR controller profile {profile} refused: {e}"); }
++            result.is_ok()
++        };
++        if platform == Platform::PicoSpacePro {
++            // Suggest all supported alternatives: successful suggestions alone do not identify
++            // which controller the runtime attached. Common poses/haptics apply to all three.
++            let pose_haptics = &bindings[pose_start..];
++            for (profile, supported) in [
++                (PICO_ULTRA_CONTROLLER_PROFILE_PATH, extra_extensions.iter().any(|s| s == ULTRA_EXTENSION)),
++                (PICO4S_CONTROLLER_PROFILE_PATH, xr_instance.exts().bd_controller_interaction.is_some()),
++                (PICO4_CONTROLLER_PROFILE_PATH, xr_instance.exts().bd_controller_interaction.is_some()),
++                (SIMPLE_CONTROLLER_PROFILE_PATH, true),
++            ] {
++                if !supported { continue; }
++                let mut profile_bindings = pose_haptics.to_vec();
++                for id in &CONTROLLER_PROFILE_INFO[&hash_string(profile)].button_set {
++                    let Some(action) = button_actions.get(id) else { continue };
++                    let path = if profile == SIMPLE_CONTROLLER_PROFILE_PATH && id == &*LEFT_TRIGGER_CLICK_ID {
++                        "/user/hand/left/input/select/click"
++                    } else if profile == SIMPLE_CONTROLLER_PROFILE_PATH && id == &*RIGHT_TRIGGER_CLICK_ID {
++                        "/user/hand/right/input/select/click"
++                    } else { BUTTON_INFO[id].path };
++                    match action {
++                        ButtonAction::Binary(a) => profile_bindings.extend(binding(a, path)),
++                        ButtonAction::Scalar(a) => profile_bindings.extend(binding(a, path)),
++                    }
++                }
++                let accepted = suggest(profile, &profile_bindings);
++                info!("[P4PW_XR] suggested_profile={profile} accepted={accepted}");
++            }
++        } else {
++            suggest(controllers_profile_path, &bindings);
++        }
+
+         // Pico headsets require calling get_system_properties to test for extensions, because all
+         // extensions function pointers are available even if the feature is not supported by the
+         // hardware. The full checks are done in supports_eye_gaze_interaction. This is required
+         // to avoid a crash when requesting the EYE_TRACKING permission.
+-        let combined_eyes_action = if !platform.is_quest()
++        let combined_eyes_action = if platform != Platform::PicoSpacePro && !platform.is_quest()
+             && !platform.is_vive()
+             && extra_extensions::supports_eye_gaze_interaction(&xr_session, xr_system)
+         {
+@@ -324,14 +357,8 @@ impl InteractionContext {
+                 .create_action("combined_eye_gaze", "Combined eye gaze", &[])
+                 .unwrap();
+
+-            let res = xr_instance.suggest_interaction_profile_bindings(
+-                xr_instance
+-                    .string_to_path("/interaction_profiles/ext/eye_gaze_interaction")
+-                    .unwrap(),
+-                &[binding(&action, "/user/eyes_ext/input/gaze_ext/pose")],
+-            );
+-            if res.is_err() {
+-                warn!("Failed to register combined eye gaze input: {res:?}");
++            if let Some(gaze) = binding(&action, "/user/eyes_ext/input/gaze_ext/pose") {
++                suggest("/interaction_profiles/ext/eye_gaze_interaction", &[gaze]);
+             }
+
+             Some(action)
+@@ -342,7 +369,8 @@ impl InteractionContext {
+         xr_session.attach_action_sets(&[&action_set]).unwrap();
+
+         // Built before xr_session is moved into the returned struct below.
+-        let eye_tracker_android = extra_extensions::EyeTrackerAndroid::new(&xr_session, xr_system);
++        let eye_tracker_android = (platform != Platform::PicoSpacePro)
++            .then(|| extra_extensions::EyeTrackerAndroid::new(&xr_session, xr_system)).flatten();
+
+         // The gaze action space is created *after* attach, like the grip spaces below.
+         //
+@@ -413,7 +441,7 @@ impl InteractionContext {
+             button_actions,
+             hands_interaction: [
+                 HandInteraction {
+-                    controllers_profile_id,
++                    controllers_profile_id: if platform == Platform::PicoSpacePro { 0 } else { controllers_profile_id },
+                     grip_action: left_grip_action,
+                     grip_space: left_grip_space,
+                     aim_action: left_aim_action,
+@@ -422,7 +450,7 @@ impl InteractionContext {
+                     skeleton_tracker: left_hand_tracker,
+                 },
+                 HandInteraction {
+-                    controllers_profile_id,
++                    controllers_profile_id: if platform == Platform::PicoSpacePro { 0 } else { controllers_profile_id },
+                     grip_action: right_grip_action,
+                     grip_space: right_grip_space,
+                     aim_action: right_aim_action,
+@@ -466,6 +494,8 @@ impl InteractionContext {
+         self.body_sources.body_tracker_bd = None;
+         self.body_sources.motion_tracker_bd = None;
+
++        if self.platform == Platform::PicoSpacePro { return; } // Phase A: controllers only, no tracking permission prompts.
++
+         // todo: check which permissions are needed for htc
+         if let Some(config) = &config.face_tracking {
+             if (config.eye_tracking_fb) && matches!(self.platform, Platform::QuestPro) {
+diff --git a/alvr/client_openxr/src/lib.rs b/alvr/client_openxr/src/lib.rs
+index 912fa275be84098e38d9322b4e1ad0ae755fdde5..dc33a5c80e8e16917a8b835bcc51d6396f8433b1 100644
+--- a/alvr/client_openxr/src/lib.rs
++++ b/alvr/client_openxr/src/lib.rs
+@@ -159,11 +159,45 @@ fn create_session(
+     }
+ }
+
++// Only the runtime can supply a display cadence. A failed FB request (or absent extension)
++// must not turn a profile preference into a reported 90 Hz capability.
++fn pico_refresh_target(extension: bool, rates: &[f32]) -> Option<f32> {
++    rates.iter().copied().find(|r| extension && (r - 90.0).abs() < 0.01)
++}
++
++fn pico_observed_rate(remaining: &mut u8, period_ns: i64) -> Option<f32> {
++    if *remaining == 0 || period_ns <= 0 { return None; }
++    *remaining -= 1;
++    (*remaining == 0).then(|| (1e11 / period_ns as f64).round() as f32 / 100.0)
++}
++
++#[cfg(test)]
++mod pico_refresh_tests {
++    use super::*;
++    #[test]
++    fn never_invent_or_request_an_unlisted_mode() {
++        assert_eq!(pico_refresh_target(false, &[90.0]), None);
++        assert_eq!(pico_refresh_target(true, &[72.0, f32::NAN]), None);
++        assert_eq!(pico_refresh_target(true, &[72.0, 90.0]), Some(90.0));
++        let mut after_refusal = 1;
++        assert_eq!(pico_observed_rate(&mut after_refusal, 0), None);
++        assert_eq!(pico_observed_rate(&mut after_refusal, 13_888_889), Some(72.0));
++    }
++    #[test]
++    fn acceptance_does_not_override_observed_period() {
++        let mut settling = 8;
++        for _ in 0..7 { assert_eq!(pico_observed_rate(&mut settling, 11_111_111), None); }
++        assert_eq!(pico_observed_rate(&mut settling, 12_500_000), Some(80.0));
++        assert_eq!(pico_observed_rate(&mut settling, 11_111_111), None);
++    }
++}
++
+ pub fn entry_point() {
+     alvr_client_core::init_logging();
+
+     let platform = alvr_system_info::platform();
+-    let loop_probe = platform == Platform::Quest3
++    let swan = platform == Platform::PicoSpacePro;
++    let loop_probe = platform.pyrowave_presentation()
+         && extra_extensions::perf_settings::system_property("debug.q3pw.loop_probe") == "1";
+     let use_runtime_display_time = platform == Platform::Quest3
+         && extra_extensions::perf_settings::system_property("debug.q3pw.runtime_display_time") == "1";
+@@ -194,6 +228,7 @@ pub fn entry_point() {
+         Platform::Lynx => "_lynx",
+         _ => "",
+     };
++    if swan { error!("[P4PW_XR] loader=libopenxr_loader{loader_suffix}.so platform={platform}"); }
+     let xr_entry = unsafe {
+         xr::Entry::load_from(Path::new(&format!("libopenxr_loader{loader_suffix}.so"))).unwrap()
+     };
+@@ -217,6 +252,7 @@ pub fn entry_point() {
+         available_extensions.khr_vulkan_enable2,
+         available_extensions.khr_opengl_es_enable,
+     );
++    #[cfg(target_os = "android")]
+     alvr_common::error!(
+         "[Q3PW_SURFACE] android_surface_swapchain={} fb_surface_create={} fb_surface_update={} other={:?}",
+         available_extensions.khr_android_surface_swapchain,
+@@ -230,42 +266,34 @@ pub fn entry_point() {
+
+     let mut exts = xr::ExtensionSet::default();
+     exts.bd_controller_interaction = available_extensions.bd_controller_interaction;
+-    exts.ext_eye_gaze_interaction = available_extensions.ext_eye_gaze_interaction;
+-    // The openxr crate has no bindings for XR_ANDROID_eye_tracking, so it is enabled by name.
+-    // Galaxy XR's gaze action never activates; this extension queries poses directly instead.
+-    if available_extensions
+-        .other
+-        .iter()
+-        .any(|e| e == extra_extensions::ANDROID_EYE_TRACKING_EXTENSION_NAME)
+-    {
+-        exts.other
+-            .push(extra_extensions::ANDROID_EYE_TRACKING_EXTENSION_NAME.into());
+-    }
++    exts.ext_eye_gaze_interaction = !swan && available_extensions.ext_eye_gaze_interaction;
+     exts.ext_hand_tracking = available_extensions.ext_hand_tracking;
+     exts.ext_performance_settings = available_extensions.ext_performance_settings;
+     exts.ext_local_floor = available_extensions.ext_local_floor;
+-    exts.fb_body_tracking = available_extensions.fb_body_tracking;
+-    exts.fb_color_space = available_extensions.fb_color_space;
+-    exts.fb_composition_layer_settings = available_extensions.fb_composition_layer_settings;
+-    exts.meta_automatic_layer_filter = available_extensions.meta_automatic_layer_filter;
+     exts.fb_display_refresh_rate = available_extensions.fb_display_refresh_rate;
+-    exts.fb_eye_tracking_social = available_extensions.fb_eye_tracking_social;
+-    exts.fb_face_tracking2 = available_extensions.fb_face_tracking2;
+-    exts.fb_foveation = available_extensions.fb_foveation;
+-    exts.fb_foveation_configuration = available_extensions.fb_foveation_configuration;
+-    exts.fb_passthrough = available_extensions.fb_passthrough;
+-    exts.fb_swapchain_update_state = available_extensions.fb_swapchain_update_state;
+-    exts.htc_facial_tracking = available_extensions.htc_facial_tracking;
+-    exts.htc_passthrough = available_extensions.htc_passthrough;
+-    exts.htc_vive_focus3_controller_interaction =
+-        available_extensions.htc_vive_focus3_controller_interaction;
++    if !swan {
++        exts.fb_body_tracking = available_extensions.fb_body_tracking;
++        exts.fb_color_space = available_extensions.fb_color_space;
++        exts.fb_composition_layer_settings = available_extensions.fb_composition_layer_settings;
++        exts.meta_automatic_layer_filter = available_extensions.meta_automatic_layer_filter;
++        exts.fb_eye_tracking_social = available_extensions.fb_eye_tracking_social;
++        exts.fb_face_tracking2 = available_extensions.fb_face_tracking2;
++        exts.fb_foveation = available_extensions.fb_foveation;
++        exts.fb_foveation_configuration = available_extensions.fb_foveation_configuration;
++        exts.fb_passthrough = available_extensions.fb_passthrough;
++        exts.fb_swapchain_update_state = available_extensions.fb_swapchain_update_state;
++        exts.htc_facial_tracking = available_extensions.htc_facial_tracking;
++        exts.htc_passthrough = available_extensions.htc_passthrough;
++        exts.htc_vive_focus3_controller_interaction =
++            available_extensions.htc_vive_focus3_controller_interaction;
++    }
+     #[cfg(target_os = "android")]
+     {
+         exts.khr_android_create_instance = true;
+         // [Q3PW_THREAD_HINTS] enabled only when requested, so the default instance is unchanged.
+         exts.khr_android_thread_settings = alvr_client_core::thread_hints::requested()
+             && available_extensions.khr_android_thread_settings;
+-        exts.khr_android_surface_swapchain = (surface_probe::requested() || surface_probe::chart_requested())
++        exts.khr_android_surface_swapchain = !swan && (surface_probe::requested() || surface_probe::chart_requested())
+             && available_extensions.khr_android_surface_swapchain;
+     }
+     exts.khr_convert_timespec_time = true;
+@@ -274,6 +302,8 @@ pub fn entry_point() {
+         .other
+         .into_iter()
+         .filter(|ext| {
++            if swan { return ext == interaction::ULTRA_EXTENSION; }
++            if ext == extra_extensions::ANDROID_EYE_TRACKING_EXTENSION_NAME { return galaxy_xr; }
+             [
+                 META_BODY_TRACKING_FULL_BODY_EXTENSION_NAME,
+                 META_SIMULTANEOUS_HANDS_AND_CONTROLLERS_EXTENSION_NAME,
+@@ -319,9 +349,9 @@ pub fn entry_point() {
+         let (xr_session, mut xr_frame_waiter, mut xr_frame_stream) =
+             create_session(&xr_instance, xr_system, &graphics_context);
+         #[cfg(target_os = "android")]
+-        surface_probe::run(&xr_session);
++        if !swan { surface_probe::run(&xr_session); }
+         #[cfg(target_os = "android")]
+-        let mut surface_chart = surface_probe::SurfaceChart::new(&xr_session)
++        let mut surface_chart = if swan { Ok(None) } else { surface_probe::SurfaceChart::new(&xr_session) }
+             .map_err(|error| error!("[Q3PW_SURFACE_CHART] create_failed={error:?} keep_gles=true"))
+             .ok().flatten();
+         #[cfg(target_os = "android")]
+@@ -334,6 +364,12 @@ pub fn entry_point() {
+             )
+             .unwrap();
+         assert_eq!(views_config.len(), 2);
++        if swan {
++            error!("[P4PW_XR] instance={:?} system={:?} session=GLES stereo_views=2 recommended={}x{} refresh_ext={} ultra_ext={} gaze=false",
++                xr_instance.properties(), xr_instance.system_properties(xr_system).map(|p| p.system_name),
++                views_config[0].recommended_image_rect_width, views_config[0].recommended_image_rect_height,
++                exts.fb_display_refresh_rate, exts.other.iter().any(|e| e == interaction::ULTRA_EXTENSION));
++        }
+
+         // error! so it reaches logcat even once connected -- see gaze_diag in interaction.rs.
+         // ALVR hardcodes EnvironmentBlendMode::OPAQUE and gets passthrough from a separate
+@@ -403,6 +439,8 @@ pub fn entry_point() {
+                         .map(|rate| vec![rate])
+                         .unwrap_or_default()
+                 })
++        } else if swan {
++            Vec::new() // Wait for xrWaitFrame; no fabricated display capability.
+         } else if galaxy_xr {
+             vec![72.0, 90.0]
+         } else {
+@@ -480,7 +518,7 @@ pub fn entry_point() {
+         let capabilities = ClientCapabilities {
+             default_view_resolution,
+             refresh_rates: refresh_rates.clone(),
+-            foveated_encoding: platform == Platform::Quest3,
++            foveated_encoding: platform.pyrowave_presentation(),
+             encoder_high_profile: galaxy_xr || platform != Platform::Unknown,
+             encoder_10_bits: galaxy_xr || platform != Platform::Unknown,
+             encoder_av1: matches!(
+@@ -532,6 +570,10 @@ pub fn entry_point() {
+             .write()
+             .select_sources(&lobby_interaction_sources);
+
++        // Advertise the effective cadence, not the result of a request. Allow a short
++        // settling interval for runtimes that apply a refresh change asynchronously.
++        let pico_target = pico_refresh_target(exts.fb_display_refresh_rate, &refresh_rates);
++        let mut pico_periods_to_wait = 0u8;
+         let mut session_running = false;
+         let mut surface_visible = false;
+         let mut refresh_probe = None;
+@@ -581,6 +623,11 @@ pub fn entry_point() {
+                                         ),
+                                     ),
+                                 ));
++                            } else if swan {
++                                requested_refresh_rate = pico_target;
++                                let request = pico_target.map(|hz| xr_session.request_display_refresh_rate(hz));
++                                pico_periods_to_wait = if matches!(request, Some(Ok(()))) { 8 } else { 1 };
++                                error!("[P4PW_XR] target_hz=90 request_result={request:?}; awaiting observed period");
+                             } else {
+                                 core_context.resume();
+                             }
+@@ -606,7 +653,7 @@ pub fn entry_point() {
+
+                             xr_session.end().unwrap();
+                         }
+-                        xr::SessionState::VISIBLE | xr::SessionState::FOCUSED => { surface_visible = true; }
++                        xr::SessionState::VISIBLE | xr::SessionState::FOCUSED => { surface_visible = true; if swan { error!("[P4PW_XR] session_state={:?}", event.state()); } }
+                         xr::SessionState::SYNCHRONIZED => { surface_visible = false; }
+                         xr::SessionState::EXITING => break 'render_loop,
+                         xr::SessionState::LOSS_PENDING => break 'render_loop,
+@@ -636,8 +683,22 @@ pub fn entry_point() {
+                             event.sub_domain(),
+                         );
+                     }
+-                    xr::Event::InteractionProfileChanged(_) => {
+-                        // todo
++                    xr::Event::InteractionProfileChanged(_) if swan => {
++                        let mut interaction = interaction_context.write();
++                        for (id, (path, device_id)) in [("/user/hand/left", *HAND_LEFT_ID), ("/user/hand/right", *alvr_common::HAND_RIGHT_ID)].into_iter().enumerate() {
++                            let profile = xr_instance.string_to_path(path)
++                                .and_then(|p| xr_session.current_interaction_profile(p))
++                                .and_then(|p| xr_instance.path_to_string(p));
++                            interaction.hands_interaction[id].controllers_profile_id = 0;
++                            if let Ok(profile) = profile {
++                                error!("[P4PW_XR] hand={path} active_profile={profile}");
++                                let hash = alvr_common::hash_string(&profile);
++                                if alvr_common::CONTROLLER_PROFILE_INFO.contains_key(&hash) {
++                                    interaction.hands_interaction[id].controllers_profile_id = hash;
++                                    if stream_context.is_some() { core_context.send_active_interaction_profile(device_id, hash); }
++                                }
++                            }
++                        }
+                     }
+                     xr::Event::PassthroughStateChangedFB(_) => {
+                         // todo
+@@ -665,7 +726,7 @@ pub fn entry_point() {
+                         let config = ParsedStreamConfig::new(&config);
+                         // The runtime may reject a previously confirmed mode after OS/thermal changes.
+                         // Abort this connection, keep the lobby usable and require a new selection/relaunch.
+-                        if exts.fb_display_refresh_rate {
++                        if !swan && exts.fb_display_refresh_rate {
+                             if let Err(err) =
+                                 xr_session.request_display_refresh_rate(config.refresh_rate_hint)
+                             {
+@@ -685,14 +746,9 @@ pub fn entry_point() {
+                                 continue;
+                                 }
+                             }
++                            requested_refresh_rate = Some(config.refresh_rate_hint);
++                            error!("[Q3PW_RATE] requested={} runtime_hz={:?}", config.refresh_rate_hint, xr_session.get_display_refresh_rate());
+                         }
+-                        requested_refresh_rate = Some(config.refresh_rate_hint);
+-                        error!(
+-                            "[Q3PW_RATE] request={} accepted=true runtime_hz={:?}",
+-                            config.refresh_rate_hint,
+-                            xr_session.get_display_refresh_rate()
+-                        );
+-
+                         let context = StreamContext::new(
+                             Arc::clone(&core_context),
+                             xr_session.clone(),
+@@ -824,6 +880,20 @@ pub fn entry_point() {
+             let frame_interval =
+                 Duration::from_nanos(frame_state.predicted_display_period.as_nanos() as _);
+             poll_interval = frame_interval;
++            if swan {
++                if let Some(hz) = pico_observed_rate(&mut pico_periods_to_wait, frame_state.predicted_display_period.as_nanos()) {
++                    refresh_rates = vec![hz];
++                    core_context.set_refresh_rates(refresh_rates.clone());
++                    core_context.resume();
++                }
++                if last_display_period.abs_diff(frame_interval.as_nanos()) > frame_interval.as_nanos() / 200
++                    || last_rate_log.elapsed().as_secs() >= 1 {
++                    error!("[P4PW_XR] predictedDisplayPeriod_ns={} requested_hz={requested_refresh_rate:?} streaming={}",
++                        frame_interval.as_nanos(), stream_context.is_some());
++                    last_rate_log = Instant::now();
++                    last_display_period = frame_interval.as_nanos();
++                }
++            }
+             if let Some(probe) = &mut cadence_probe {
+                 if let Some(line) = probe.observe(
+                     cadence_epoch.elapsed().as_nanos() as u64,
+diff --git a/alvr/client_openxr/src/stream.rs b/alvr/client_openxr/src/stream.rs
+index e17ba7a41382a82f4a8c56287b173e297dd8dfa1..7c9a672ea4535b688c73727e5dc2a929c4c58f1c 100644
+--- a/alvr/client_openxr/src/stream.rs
++++ b/alvr/client_openxr/src/stream.rs
+@@ -90,6 +90,7 @@ impl ParsedStreamConfig {
+ }
+
+ pub struct StreamContext {
++    platform: Platform,
+     core_context: Arc<ClientCoreContext>,
+     xr_session: xr::Session<xr::OpenGlEs>,
+     interaction_context: Arc<RwLock<InteractionContext>>,
+@@ -219,6 +220,11 @@ impl StreamContext {
+         }
+         let format = graphics::swapchain_format(&gfx_ctx, &xr_session, config.enable_hdr);
+
++        if platform == Platform::PicoSpacePro {
++            info!("[P4PW_XR] stream_eye={}x{} swapchain_eye={}x{} format={format:?} foveated_encoding={}",
++                config.view_resolution.x, config.view_resolution.y, target_view_resolution.x, target_view_resolution.y,
++                config.foveated_encoding_config.is_some());
++        }
+         let swapchains = [
+             graphics::create_swapchain(
+                 &xr_session,
+@@ -263,14 +269,10 @@ impl StreamContext {
+             config.sharpening,
+         );
+
+-        core_ctx.send_active_interaction_profile(
+-            *HAND_LEFT_ID,
+-            interaction_ctx.read().hands_interaction[0].controllers_profile_id,
+-        );
+-        core_ctx.send_active_interaction_profile(
+-            *HAND_RIGHT_ID,
+-            interaction_ctx.read().hands_interaction[1].controllers_profile_id,
+-        );
++        for (hand, device_id) in [*HAND_LEFT_ID, *HAND_RIGHT_ID].into_iter().enumerate() {
++            let id = interaction_ctx.read().hands_interaction[hand].controllers_profile_id;
++            if id != 0 { core_ctx.send_active_interaction_profile(device_id, id); }
++        }
+
+         let input_thread_running = Arc::new(RelaxedAtomic::new(false));
+
+@@ -284,6 +286,7 @@ impl StreamContext {
+         ));
+
+         let mut this = StreamContext {
++            platform,
+             core_context: core_ctx,
+             xr_session,
+             interaction_context: interaction_ctx,
+@@ -303,7 +306,7 @@ impl StreamContext {
+             decoder: None,
+             pending_frame: None,
+             frame_wait_budget: frame_wait_budget_property(),
+-            frame_wait_event: platform == Platform::Quest3 &&
++            frame_wait_event: platform.pyrowave_presentation() &&
+                 crate::extra_extensions::perf_settings::system_property("debug.q3pw.frame_wait_event") == "1",
+             event_wait_stats: [0; 4],
+             packet_grace_budget: latest_wait::packet_grace(&crate::extra_extensions::perf_settings::system_property("debug.q3pw.packet_grace_us")),
+@@ -316,14 +319,14 @@ impl StreamContext {
+             pending_frame_selected_at: None,
+             pre_wait_stats: [0; 5],
+             pre_wait_last_log: Instant::now(),
+-            selection_probe: platform == Platform::Quest3
++            selection_probe: platform.pyrowave_presentation()
+                 && crate::extra_extensions::perf_settings::system_property("debug.q3pw.loop_probe") == "1",
+             selection_stats: [0; 8],
+-            fresh_probe: platform == Platform::Quest3
++            fresh_probe: platform == Platform::PicoSpacePro || platform == Platform::Quest3
+                 && crate::extra_extensions::perf_settings::system_property("debug.q3pw.fresh_probe") == "1",
+             fresh_last: Instant::now(),
+         };
+-        alvr_client_core::frame_trace::start(platform == Platform::Quest3
++        alvr_client_core::frame_trace::start(platform.pyrowave_presentation()
+             && crate::extra_extensions::perf_settings::system_property("debug.q3pw.frame_trace") == "1");
+         alvr_client_core::phase_lock::start(
+             platform == Platform::Quest3
+@@ -431,15 +434,16 @@ impl StreamContext {
+             self.released_eye_images_valid = false;
+             self.renderer.set_import_copy_sync(codec == CodecType::PyroWave);
+             self.renderer.set_direct_eye_copy(
+-                codec == CodecType::PyroWave && alvr_system_info::platform() == Platform::Quest3
++                codec == CodecType::PyroWave && self.platform.pyrowave_presentation()
+                     && alvr_client_core::video_decoder::direct_eye_copy_enabled(
+                         &crate::extra_extensions::perf_settings::system_property("debug.q3pw.direct_eye_copy")),
+                 crate::extra_extensions::perf_settings::system_property("debug.q3pw.direct_flip_y") != "0",
+-                crate::extra_extensions::perf_settings::system_property("debug.q3pw.async_eye_copy") == "1",
++                self.platform != Platform::PicoSpacePro && crate::extra_extensions::perf_settings::system_property("debug.q3pw.async_eye_copy") == "1",
+                 crate::extra_extensions::perf_settings::system_property("debug.q3pw.copy_wait_us")
+                     .parse::<i32>().unwrap_or(0).clamp(0, 2000),
+                 crate::extra_extensions::perf_settings::system_property("debug.q3pw.raw_srgb_copy") != "0",
+                 crate::extra_extensions::perf_settings::system_property("debug.q3pw.image_cache") == "1",
++                self.platform != Platform::PicoSpacePro,
+             );
+             video_decoder::set_pyrowave_refresh_hz(self.config.refresh_rate_hint);
+             let (mut sink, source) = video_decoder::create_decoder(
+@@ -471,7 +475,7 @@ impl StreamContext {
+     /// slot further out than necessary (vsync_queue 35-39 ms, ~2.7 periods). Polling before
+     /// xrWaitFrame is the reorder that lets the prediction be made with the frame in hand.
+     pub fn uses_latest_frame_polling(&self) -> bool {
+-        alvr_system_info::platform() == Platform::Quest3
++        self.platform.pyrowave_presentation()
+             && self
+                 .decoder
+                 .as_ref()
+@@ -586,6 +590,10 @@ impl StreamContext {
+             if let Some(f) = self.decoder.as_ref().filter(|_| self.fresh_probe)
+                 .and_then(|(_, source)| source.take_freshness())
+             {
++                if self.platform == Platform::PicoSpacePro {
++                    alvr_graphics::log_quest_experiment(format!("[P4PW_FRAME] selected={} superseded={} empty={} direct_eye={} period_ns={}",
++                        f.taken, f.superseded, f.empty, self.renderer.last_copy_was_direct(), frame_interval.as_nanos()));
++                }
+                 alvr_graphics::log_quest_experiment(format!(
+                     "[Q3PW_FRESH] wait_us={} ready={} packet_grace_us={} taken={} empty={} late_taken={} late_superseded={} \
+                      superseded={} margin={:?} late={:?} edges_us={:?}",
+@@ -695,6 +703,7 @@ impl StreamContext {
+
+         let (timestamp, view_params, buffer_ptr) =
+             if let Some((timestamp, buffer_ptr)) = frame_result {
++                self.renderer.set_leased_444_pairs(self.decoder.as_ref().is_some_and(|(_, source)| source.leased_444_pairs(buffer_ptr)));
+                 let view_params = self.core_context.report_compositor_start(timestamp);
+
+                 // Avoid passing invalid timestamp to runtime
+diff --git a/alvr/common/src/inputs.rs b/alvr/common/src/inputs.rs
+index 25f19907994e44bd68bf7f8e94dd643137064c3a..e771459455b69ef7ad3d4b6b4a58f54fc3efa3c5 100644
+--- a/alvr/common/src/inputs.rs
++++ b/alvr/common/src/inputs.rs
+@@ -20,6 +20,9 @@ interaction_profile!(PICO_NEO3, "bytedance/pico_neo3");
+ interaction_profile!(PICO4, "bytedance/pico4");
+ interaction_profile!(PICO4S, "bytedance/pico4s");
+ interaction_profile!(PICO_G3, "bytedance/pico_g3");
++// Unlike the legacy paths the registered BD suffix is *after* "controller".
++pub const PICO_ULTRA_CONTROLLER_PROFILE_PATH: &str = "/interaction_profiles/bytedance/pico_ultra_controller_bd";
++pub const SIMPLE_CONTROLLER_PROFILE_PATH: &str = "/interaction_profiles/khr/simple_controller";
+ interaction_profile!(FOCUS3, "htc/vive_focus3");
+ interaction_profile!(YVR, "yvr/touch");
+
+@@ -149,7 +152,7 @@ pub struct InteractionProfileInfo {
+ }
+
+ pub static CONTROLLER_PROFILE_INFO: Lazy<HashMap<u64, InteractionProfileInfo>> = Lazy::new(|| {
+-    [
++    let mut profiles: HashMap<_, _> = [
+         (
+             *QUEST_CONTROLLER_PROFILE_ID,
+             InteractionProfileInfo {
+@@ -486,5 +489,34 @@ pub static CONTROLLER_PROFILE_INFO: Lazy<HashMap<u64, InteractionProfileInfo>> =
+         ),
+     ]
+     .into_iter()
+-    .collect()
++    .collect();
++    let mut ultra = profiles[&*PICO4S_CONTROLLER_PROFILE_ID].button_set.clone();
++    // XR_BD_ultra_controller_interaction does not specify a thumbrest.
++    ultra.remove(&*LEFT_THUMBREST_TOUCH_ID);
++    ultra.remove(&*RIGHT_THUMBREST_TOUCH_ID);
++    for (path, button_set) in [
++        (PICO_ULTRA_CONTROLLER_PROFILE_PATH, ultra),
++        (SIMPLE_CONTROLLER_PROFILE_PATH, [*LEFT_TRIGGER_CLICK_ID, *RIGHT_TRIGGER_CLICK_ID, *LEFT_MENU_CLICK_ID].into_iter().collect()),
++    ] {
++        profiles.insert(hash_string(path), InteractionProfileInfo { path, button_set });
++    }
++    profiles
+ });
++
++#[cfg(test)]
++mod pico_tests {
++    use super::*;
++
++    #[test]
++    fn swan_profiles_offer_only_actions_created_for_the_legacy_superset() {
++        assert_eq!(PICO_ULTRA_CONTROLLER_PROFILE_PATH, "/interaction_profiles/bytedance/pico_ultra_controller_bd");
++        let buttons = |path| &CONTROLLER_PROFILE_INFO[&hash_string(path)].button_set;
++        let ultra = buttons(PICO_ULTRA_CONTROLLER_PROFILE_PATH);
++        let legacy = buttons(PICO4S_CONTROLLER_PROFILE_PATH);
++        assert!(ultra.is_subset(legacy) && ultra.contains(&*RIGHT_TRIGGER_VALUE_ID));
++        assert!(!ultra.contains(&*LEFT_THUMBREST_TOUCH_ID) && !ultra.contains(&*RIGHT_THUMBREST_TOUCH_ID));
++        let simple = buttons(SIMPLE_CONTROLLER_PROFILE_PATH);
++        assert!(simple.is_subset(legacy) && simple.contains(&*LEFT_TRIGGER_CLICK_ID)
++            && simple.contains(&*RIGHT_TRIGGER_CLICK_ID) && simple.contains(&*LEFT_MENU_CLICK_ID));
++    }
++}
+diff --git a/alvr/dashboard/src/dashboard/components/settings_controls/presets/builtin_schema.rs b/alvr/dashboard/src/dashboard/components/settings_controls/presets/builtin_schema.rs
+index 61876d18ead4227a875f14135609c02e7c1d4625..69fcdf487284288548a087be26f529439ae4f224 100644
+--- a/alvr/dashboard/src/dashboard/components/settings_controls/presets/builtin_schema.rs
++++ b/alvr/dashboard/src/dashboard/components/settings_controls/presets/builtin_schema.rs
+@@ -323,10 +323,9 @@ pub fn streaming_profile_schema() -> PresetSchemaNode {
+         name: "streaming_profile".into(),
+         strings: [(
+             "help".into(),
+-            "Sets every stream setting for a Quest 3 at once. The first seven are the tested \
+-modes, best first for USB; Quality 120 is what a fresh install streams; the starter is a fallback for \
+-any connection; the rest are references and codec comparisons. Changing any setting afterwards leaves no profile selected; pick the profile again to \
+-return to it. The headset menu (hold both thumbsticks) offers the same profiles. Guide: docs/PROFILES.md."
++            "A new PICO install uses Wi-Fi 4:4:4 at 700 Mbps; choose 4:2:0 at 600 Mbps for comparison. \
++Both request 90 Hz; the headset reports the effective period. The Quest profiles below retain their \
++original settings. Pick a profile again to restore its values. See docs/PICO-PHASE-A.md and docs/PROFILES.md."
+                 .into(),
+         )]
+         .into_iter()
+@@ -397,9 +396,9 @@ fn panel_size_schema(
+ /// What PyroWave encodes and the headset decodes. Sets headset GPU cost; never touches the
+ /// game render size.
+ pub fn stream_resolution_schema() -> PresetSchemaNode {
+-    panel_size_schema(
++    let mut schema = panel_size_schema(
+         "stream_resolution",
+-        "Per-eye size PyroWave encodes and the headset decodes, as a share of the Quest 3 2064x2208 panel. \
++        "PICO uses a fixed per-eye comparison size. Percentages below are relative only to the Quest 3 2064x2208 panel. \
+ This sets headset decode cost; the bitrate sets bandwidth. It does not change the game render resolution. \
+ Above 100 % streams more detail than the panel's pixel count, which the lens magnification at the centre \
+ can show: at the same bitrate 125 % keeps more detail than 100 %. 110 % is the largest size that held \
+@@ -409,7 +408,25 @@ profile. Use a game render resolution at least as large as the stream, such as 1
+         "transcoding_view_resolution",
+         &alvr_session::beta::STREAM_SCALES,
+         Some(alvr_session::beta::STREAM_SCALE_120HZ_MAX),
+-    )
++    );
++    if let PresetSchemaNode::HigherOrderChoice(choice) = &mut schema {
++        let (w, h) = alvr_session::beta::PICO_BASELINE_EYE;
++        let label = format!("PICO Wi-Fi baseline ({w}x{h} per eye)");
++        choice.default_option_display_name = label.clone();
++        choice.options.insert(0, HigherOrderChoiceOption {
++            display_name: label,
++            description: Some("Fixed comparison size; not a panel resolution measurement.".into()),
++            modifiers: alvr_session::beta::pico_stream_size_assignments()
++                .into_iter()
++                .map(|(path, value)| PresetModifier {
++                    target_path: format!("session_settings.{path}"),
++                    operation: PresetModifierOperation::Assign(value),
++                })
++                .collect(),
++            content: None,
++        });
++    }
++    schema
+ }
+
+ /// What SteamVR asks games to render, independent of the stream (Virtual Desktop style).
+@@ -436,7 +453,7 @@ pub fn quest_colour_schema() -> PresetSchemaNode {
+                 "help".into(),
+                 "Vivid shows the stream in the Quest 3's own wide colour space, as Virtual Desktop and most \
+ Quest apps do: more saturated, with a cooler white. Accurate uses Rec. 709, which matches a PC monitor but \
+-looks muted on the Quest 3 panel. Applies to every codec when the stream starts."
++looks muted on the Quest 3 panel. PICO uses SDR BT.709 and does not request a Quest runtime colour space."
+                     .into(),
+             ),
+         ]
+@@ -455,18 +472,18 @@ looks muted on the Quest 3 panel. Applies to every codec when the stream starts.
+                 content: None,
+             })
+             .collect(),
+-        default_option_display_name: "Vivid (Quest)".into(),
++        default_option_display_name: "Accurate (Rec. 709)".into(),
+         gui: ChoiceControlType::ButtonGroup,
+     })
+ }
+
+-/// The refresh rates the Galaxy XR runtime enumerates.
++/// Preference list, not evidence that the connected runtime provides these rates.
+ pub fn refresh_rate_schema() -> PresetSchemaNode {
+     PresetSchemaNode::HigherOrderChoice(HigherOrderChoiceSchema {
+         name: "refresh_rate".into(),
+         strings: [(
+             "help".into(),
+-            "90/120 Hz are normal targets. 144/207 Hz use the v2.7 request/frame-period probe. The Quest 3 panel runs any whole rate from 144 to 207 Hz at full 4128x2208 and up to 240 Hz in its scaled 3104x1664 mode (1552x1664 per eye). Choosing 165, 180, 200 or 240 Hz turns on 'Quest 3: set the panel refresh rate over USB', which sets the panel when the headset is on USB and restores it for 120 Hz or less. Other whole rates: set Video > Preferred FPS and turn that option on."
++            "PICO requests 90 Hz only when advertised; its measured display period is logged. The following high-refresh options are for Quest. 90/120 Hz are normal targets. 144/207 Hz use the v2.7 request/frame-period probe. The Quest 3 panel runs any whole rate from 144 to 207 Hz at full 4128x2208 and up to 240 Hz in its scaled 3104x1664 mode (1552x1664 per eye). Choosing 165, 180, 200 or 240 Hz turns on 'Quest 3: set the panel refresh rate over USB', which sets the panel when the headset is on USB and restores it for 120 Hz or less. Other whole rates: set Video > Preferred FPS and turn that option on."
+                 .into(),
+         )]
+         .into_iter()
+@@ -523,6 +540,8 @@ mod tests {
+         assert_eq!(
+             names,
+             [
++                beta::PICO_WIFI_444,
++                beta::PICO_WIFI_420,
+                 "Quest 3 Quality 120 Hz",
+                 "Quest 3 Godlike 120 Hz",
+                 "Quest 3 Godlike 90 Hz",
+@@ -544,7 +563,7 @@ mod tests {
+             beta::RECOMMENDED_PROFILE
+         );
+         assert_eq!(
+-            schema.options[7].description.as_deref(),
++            schema.options.iter().find(|o| o.display_name == beta::STARTER_PROFILE).unwrap().description.as_deref(),
+             Some(beta::STARTER_SUBTITLE)
+         );
+         // every assignment of the shared profile table, under session_settings
+@@ -581,7 +600,7 @@ mod tests {
+     }
+
+     #[test]
+-    fn stream_resolution_is_panel_relative_and_leaves_game_render_alone() {
++    fn stream_resolution_separates_pico_from_quest_panel_scales_and_leaves_game_render_alone() {
+         let schema = choice(stream_resolution_schema());
+         let names = schema
+             .options
+@@ -591,6 +610,7 @@ mod tests {
+         assert_eq!(
+             names,
+             [
++                "PICO Wi-Fi baseline (2048x2048 per eye)",
+                 "50 % (1032x1104 per eye)",
+                 "60 % (1238x1325 per eye)",
+                 "70 % (1445x1546 per eye)",
+@@ -611,7 +631,7 @@ mod tests {
+         for option in 0..schema.options.len() {
+             assert_eq!(sizes_set(&schema, option), ["transcoding_view_resolution"]);
+         }
+-        assert_eq!(width_of(&schema, 2, "transcoding_view_resolution"), Some(1445.into()));
++        assert_eq!(width_of(&schema, 0, "transcoding_view_resolution"), Some(2048.into()));
+     }
+
+     #[test]
+@@ -643,9 +663,9 @@ mod tests {
+     }
+
+     #[test]
+-    fn colour_sets_the_quest_colour_space_and_defaults_to_vivid() {
++    fn colour_keeps_the_quest_choice_but_defaults_to_rec709_for_pico() {
+         let schema = choice(quest_colour_schema());
+-        assert_eq!(schema.default_option_display_name, schema.options[0].display_name);
++        assert_eq!(schema.default_option_display_name, schema.options[1].display_name);
+         for (option, quest) in schema.options.iter().zip([true, false]) {
+             assert_eq!(option.modifiers.len(), 1);
+             assert_eq!(
+@@ -655,7 +675,7 @@ mod tests {
+             let PresetModifierOperation::Assign(value) = &option.modifiers[0].operation;
+             assert_eq!(value, &serde_json::Value::Bool(quest));
+         }
+-        assert!(alvr_session::SessionConfig::default()
++        assert!(!alvr_session::SessionConfig::default()
+             .session_settings
+             .video
+             .pyrowave
+diff --git a/alvr/dashboard/src/dashboard/components/test_report.rs b/alvr/dashboard/src/dashboard/components/test_report.rs
+index 8d62c332528152fb41379e6b13a526207fa8448d..db3b7cc426a110bc3393ce887e6c11b68719f402 100644
+--- a/alvr/dashboard/src/dashboard/components/test_report.rs
++++ b/alvr/dashboard/src/dashboard/components/test_report.rs
+@@ -238,10 +238,10 @@ fn effective_settings(settings: &Settings, session_settings: &Value) -> Value {
+         FrameSize::Scale(scale) => json!({ "scale_of_headset_default": scale }),
+     };
+     let render_percent = match &video.transcoding_view_resolution {
+-        FrameSize::Absolute { width, .. } => {
++        FrameSize::Absolute { width, .. } if !settings.connection.wired_client_type.pico_wifi_only() => {
+             Some((*width as f64 * 100.0 / beta::PANEL_PER_EYE.0 as f64).round())
+         }
+-        FrameSize::Scale(_) => None,
++        _ => None, // Do not express a PICO stream size as a percentage of a Quest panel.
+     };
+     let game_render = match &video.emulated_headset_view_resolution {
+         FrameSize::Absolute { width, height } => json!([width, height.unwrap_or(*width)]),
+@@ -557,9 +557,11 @@ mod tests {
+         assert_eq!(r["schema_version"], 1);
+         assert_eq!(r["settings"]["profile"], beta::RECOMMENDED_PROFILE);
+         assert_eq!(r["settings"]["codec"], "PyroWave");
+-        assert_eq!(r["settings"]["chroma"], "4:2:0");
+-        assert_eq!(r["settings"]["render_per_eye"], json!([2270, 2429]));
+-        assert_eq!(r["settings"]["render_scale_percent"], 110.0);
++        assert_eq!(r["settings"]["chroma"], "4:4:4");
++        assert_eq!(r["settings"]["bitrate_mbps"], 700);
++        assert_eq!(r["settings"]["refresh_hz"], 90.0);
++        assert_eq!(r["settings"]["render_per_eye"], json!([2048, 2048]));
++        assert!(r["settings"]["render_scale_percent"].is_null());
+         assert_eq!(r["settings"]["game_render_per_eye"], json!([3096, 3312]));
+         assert_eq!(r["settings"]["render_downsample_filter"], "Lanczos");
+         assert_eq!(r["settings"]["pyrowave"]["transport"], "UDP");
+diff --git a/alvr/filesystem/src/lib.rs b/alvr/filesystem/src/lib.rs
+index 953236084d62e066744e6a346078f5be5ada79fa..723a6e90eedd443e24dcfa015f19dfb3264a0fd4 100644
+--- a/alvr/filesystem/src/lib.rs
++++ b/alvr/filesystem/src/lib.rs
+@@ -212,7 +212,13 @@ impl Layout {
+     }
+
+     pub fn session(&self) -> PathBuf {
+-        self.config_dir.join("session.json")
++        // The native driver and dashboard both obtain this path from the layout. Keep
++        // sessions and migration backups apart even if both portable builds share a root.
++        if cfg!(windows) {
++            self.config_dir.join("p4pw").join("session.json")
++        } else {
++            self.config_dir.join("session.json")
++        }
+     }
+
+     pub fn session_log(&self) -> PathBuf {
+@@ -337,3 +343,10 @@ pub fn filesystem_layout_invalid() -> Layout {
+         .clone()
+         .unwrap_or_else(|| Layout::new(Path::new("")))
+ }
++
++#[cfg(all(test, windows))]
++#[test]
++fn pico_session_is_not_the_existing_alvr_session() {
++    let root = Path::new("portable");
++    assert_eq!(Layout::new(root).session(), root.join("p4pw/session.json"));
++}
+diff --git a/alvr/graphics/src/direct_eye.rs b/alvr/graphics/src/direct_eye.rs
+index 8758d7da57125fdf303d716deaa4421660685e27..0281fa275466ccae51ee8519472d0ead6ac85168 100644
+--- a/alvr/graphics/src/direct_eye.rs
++++ b/alvr/graphics/src/direct_eye.rs
+@@ -41,14 +41,6 @@ pub(super) fn present_ycbcr_layout(buffer: *const c_void, eye: UVec2) -> bool {
+     { let _ = (buffer, eye); false }
+ }
+
+-/// PyroWave Haar mode 8 writes 4:4:4 into a buffer of mode 7's size, but as (Cb, Cr) of two
+-/// horizontally adjacent pixels per texel instead of Cb and Cr quads. The decoder thread records
+-/// the layout of the decoder it created; the eye shader reads it as the `q3pw_444_pairs` uniform.
+-static PRESENT_444_PAIRS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+-pub(super) fn set_present_444_pairs(pairs: bool) {
+-    PRESENT_444_PAIRS.store(pairs, std::sync::atomic::Ordering::Relaxed);
+-}
+-
+ /// Fragment source with the packed-YCbCr sampling compiled in (`present`) or not.
+ pub(super) fn present_ycbcr_source(source: &str, present: bool) -> String {
+     if !present { return source.to_owned(); }
+@@ -315,7 +307,7 @@ unsafe fn compile_program(gl: &gl::Context, foveation: bool, present: bool, filt
+ impl DirectEyeRenderer {
+     /// Any compile/import-target failure leaves the existing renderer usable.
+     pub fn new(context: Rc<GraphicsContext>, config: &DirectEyeConfig,
+-               flip: bool, asynchronous: bool, copy_wait_us: i32, raw_srgb_requested: bool, image_cache_requested: bool) -> Result<Self, String> {
++               flip: bool, asynchronous: bool, copy_wait_us: i32, raw_srgb_requested: bool, image_cache_requested: bool, allow_release_export: bool) -> Result<Self, String> {
+         context.make_current();
+         let gl = &context.gl_context;
+         unsafe {
+@@ -447,7 +439,7 @@ impl DirectEyeRenderer {
+             match setup {
+                 Ok((view_idx, flip_y)) => {
+                     let timer = RefCell::new(super::eye_timer::EyeTimer::new(&context));
+-                    let native_release = NativeRelease::new(&context);
++                    let native_release = if allow_release_export { NativeRelease::new(&context) } else { None };
+                     Ok(Self { context, program, source_texture,
+                     vertex_array, framebuffers, resolution: config.resolution, decoded, layout_logged: Cell::new(false),
+                     view_idx, flip_y, present, regions, flip, asynchronous: Cell::new(asynchronous),
+@@ -627,7 +619,7 @@ impl DirectEyeRenderer {
+     /// The caller has acquired/waited both indices and retains the PyroWave
+     /// source lease until poll_copy completes. These textures are borrowed;
+     /// this object owns ONLY its FBOs/program/external texture/VAO.
+-    pub unsafe fn render(&self, buffer: *mut c_void, indices: [u32; 2]) {
++    pub unsafe fn render(&self, buffer: *mut c_void, indices: [u32; 2], pairs_444: bool) {
+         if self.pending.borrow().is_some() { self.drain_copy(); }
+         if self.release_fd.borrow().is_some() { self.reject_release_fence(); }
+         self.context.make_current();
+@@ -689,7 +681,7 @@ impl DirectEyeRenderer {
+                     gl.uniform_1_i32(Some(flip_y), self.flip as i32);
+                     gl.uniform_1_i32(Some(view_idx), eye as i32);
+                     if let Some(pairs) = pairs {
+-                        gl.uniform_1_i32(Some(pairs), PRESENT_444_PAIRS.load(std::sync::atomic::Ordering::Relaxed) as i32);
++                        gl.uniform_1_i32(Some(pairs), pairs_444 as i32);
+                     }
+                     if self.ablate > 1 {
+                         let top = (self.resolution.y as i32 / self.ablate).min(y + height);
+diff --git a/alvr/graphics/src/lib.rs b/alvr/graphics/src/lib.rs
+index 374ff45f6f36ac82abefcb4bc55dbb63f99d65b5..5d21cf6a66d48c8a87da35a541d56f5f34c0c3f2 100644
+--- a/alvr/graphics/src/lib.rs
++++ b/alvr/graphics/src/lib.rs
+@@ -35,12 +35,6 @@ pub fn log_quest_experiment(message: String) {
+     direct_eye::import_diagnostic(4, message);
+ }
+
+-/// Whether PyroWave's 4:4:4 present buffers hold (Cb, Cr) pixel pairs (Haar mode 8) rather than
+-/// Cb and Cr quads (mode 7); set by the decoder thread when it creates its decoder.
+-pub fn set_present_444_pairs(pairs: bool) {
+-    direct_eye::set_present_444_pairs(pairs);
+-}
+-
+ #[cfg(target_os = "android")]
+ extern "C" {
+     fn __system_property_get(name: *const std::ffi::c_char, value: *mut std::ffi::c_char) -> i32;
+diff --git a/alvr/graphics/src/staging.rs b/alvr/graphics/src/staging.rs
+index 0b13bfbd3574acb6b64d7d51ed865c188bd68cc9..249dfe13665e275ca4194fa7851b38e6ae7993e7 100644
+--- a/alvr/graphics/src/staging.rs
++++ b/alvr/graphics/src/staging.rs
+@@ -95,7 +95,7 @@ pub struct StagingRenderer {
+     pyrowave_rgba: Option<(gl::Program, gl::UniformLocation)>,
+     // PyroWave mode 5 and 6 buffers (packed YCbCr): program and its view_idx. None when the
+     // driver rejected the program; such frames are then skipped rather than drawn as RGBA.
+-    present: Option<(gl::Program, gl::UniformLocation)>,
++    present: Option<(gl::Program, gl::UniformLocation, Option<gl::UniformLocation>)>,
+     present_skipped: std::cell::Cell<u64>,
+     surface_texture: gl::Texture,
+     framebuffers: [gl::Framebuffer; 2],
+@@ -174,7 +174,7 @@ impl StagingRenderer {
+                 gl.use_program(Some(present_program));
+                 gl.uniform_2_f32(Some(&frame_size), 2.0 * view_resolution.x as f32, view_resolution.y as f32);
+                 gl.use_program(None);
+-                Ok((present_program, view_idx))
++                Ok((present_program, view_idx, gl.get_uniform_location(present_program, "q3pw_444_pairs")))
+             });
+             let present = match present {
+                 Ok(present) => Some(present),
+@@ -201,7 +201,7 @@ impl StagingRenderer {
+     #[allow(unused_variables)]
+     /// `pyrowave`: the buffer comes from the PyroWave decoder, which is already full range and is
+     /// reused by a separate Vulkan queue once the copy finishes.
+-    pub unsafe fn render(&self, hardware_buffer: *mut c_void, pyrowave: bool) {
++    pub unsafe fn render(&self, hardware_buffer: *mut c_void, pyrowave: bool, pairs_444: bool) {
+         let gl = &self.context.gl_context;
+         self.context.make_current();
+         let wait_for_copy = pyrowave;
+@@ -210,7 +210,9 @@ impl StagingRenderer {
+                 Some((program, view_idx)) if pyrowave => (*program, view_idx),
+                 _ => (self.program, &self.view_idx_uloc),
+             }
+-        } else if let Some((program, view_idx)) = &self.present {
++        } else if let Some((program, view_idx, pairs)) = &self.present {
++            gl.use_program(Some(*program));
++            gl.uniform_1_i32(pairs.as_ref(), pairs_444 as i32);
+             (*program, view_idx)
+         } else {
+             // Drawn as RGBA a packed frame shows wrong colours; keep the previous image instead.
+@@ -259,7 +261,7 @@ impl Drop for StagingRenderer {
+         unsafe {
+             ck!(gl.delete_program(self.program));
+             if let Some((program, _)) = &self.pyrowave_rgba { ck!(gl.delete_program(*program)); }
+-            if let Some((program, _)) = &self.present { ck!(gl.delete_program(*program)); }
++            if let Some((program, _, _)) = &self.present { ck!(gl.delete_program(*program)); }
+             ck!(gl.delete_texture(self.surface_texture));
+             for framebuffer in &self.framebuffers {
+                 ck!(gl.delete_framebuffer(*framebuffer));
+diff --git a/alvr/graphics/src/stream.rs b/alvr/graphics/src/stream.rs
+index f79f2a6bfafe4ad5928e103d86b3361e4fef814d..012126dbe3b8d98c8ca853900486c2200ec7046a 100644
+--- a/alvr/graphics/src/stream.rs
++++ b/alvr/graphics/src/stream.rs
+@@ -78,6 +78,7 @@ pub struct StreamRenderer {
+     direct_eye_config: Option<DirectEyeConfig>,
+     direct_eye_renderer: Option<DirectEyeRenderer>,
+     direct_eye_enabled: bool,
++    leased_444_pairs: bool,
+     leased_pyrowave_buffer: Cell<*mut c_void>,
+     last_copy_direct: Cell<bool>,
+     staging_logged: Cell<bool>,
+@@ -333,15 +334,19 @@ impl StreamRenderer {
+             direct_eye_config,
+             direct_eye_renderer: None,
+             direct_eye_enabled: false,
++            leased_444_pairs: false,
+             leased_pyrowave_buffer: Cell::new(ptr::null_mut()),
+             last_copy_direct: Cell::new(false),
+             staging_logged: Cell::new(false),
+         }
+     }
+
++    pub fn set_leased_444_pairs(&mut self, pairs: bool) { self.leased_444_pairs = pairs; }
++
+     pub fn set_import_copy_sync(&mut self, enabled: bool) {
+         self.drain_import_copy();
+         self.wait_for_import_copy = enabled;
++        self.leased_444_pairs = false;
+         // Called before decoder replacement: never retain a pointer into a
+         // destroyed decoder's pool. Other codecs do not provide this lease.
+         self.leased_pyrowave_buffer.set(ptr::null_mut());
+@@ -349,12 +354,12 @@ impl StreamRenderer {
+         self.direct_eye_enabled = false;
+     }
+
+-    pub fn set_direct_eye_copy(&mut self, requested: bool, flip_y: bool, asynchronous: bool, copy_wait_us: i32, raw_srgb_requested: bool, image_cache_requested: bool) {
++    pub fn set_direct_eye_copy(&mut self, requested: bool, flip_y: bool, asynchronous: bool, copy_wait_us: i32, raw_srgb_requested: bool, image_cache_requested: bool, allow_release_export: bool) {
+         self.direct_eye_enabled = false;
+         if !requested || !self.wait_for_import_copy { return; }
+         let Some(config) = &self.direct_eye_config else { return; };
+         // Re-create only on stream/decoder initialization; errors fall back.
+-        match DirectEyeRenderer::new(Rc::clone(&self.context), config, flip_y, asynchronous, copy_wait_us, raw_srgb_requested, image_cache_requested) {
++        match DirectEyeRenderer::new(Rc::clone(&self.context), config, flip_y, asynchronous, copy_wait_us, raw_srgb_requested, image_cache_requested, allow_release_export) {
+             Ok(renderer) => {
+                 self.direct_eye_renderer = Some(renderer);
+                 self.direct_eye_enabled = true;
+@@ -443,7 +448,7 @@ impl StreamRenderer {
+             && view_params.iter().all(|view| view.reprojection_rotation == Quat::IDENTITY)
+         {
+             if let Some(renderer) = self.direct_eye_renderer.as_ref().filter(|r| r.can_render(source)) {
+-                renderer.render(source, [view_params[0].swapchain_index, view_params[1].swapchain_index]);
++                renderer.render(source, [view_params[0].swapchain_index, view_params[1].swapchain_index], self.leased_444_pairs);
+                 self.last_copy_direct.set(true);
+                 return;
+             }
+@@ -459,7 +464,7 @@ impl StreamRenderer {
+         // A direct-only prior frame has no staging copy: use its protected
+         // source on fallback (e.g. passthrough configuration changed on a repeat).
+         if !source.is_null() {
+-            self.staging_renderer.render(source, self.wait_for_import_copy);
++            self.staging_renderer.render(source, self.wait_for_import_copy, self.leased_444_pairs);
+         }
+
+         let mut encoder = self
+diff --git a/alvr/server_core/src/connection.rs b/alvr/server_core/src/connection.rs
+index 7b74fc58251b4511cd861f43bd9dc89954a52c46..86af4ac758ba2a1f7019a6e98a654ab26b1eb39a 100644
+--- a/alvr/server_core/src/connection.rs
++++ b/alvr/server_core/src/connection.rs
+@@ -586,7 +586,8 @@ pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
+         dbg_connection!("handshake_loop: Try connect to wired device");
+
+         let mut wired_client_ips = HashMap::new();
+-        if SESSION_MANAGER
++        let pico_wifi_only = SESSION_MANAGER.read().settings().connection.wired_client_type.pico_wifi_only();
++        if !pico_wifi_only && SESSION_MANAGER
+             .read()
+             .client_list()
+             .iter()
+@@ -901,13 +902,14 @@ fn connection_pipeline(
+         Err(e) => return Err(e),
+     };
+
+-    let maybe_streaming_caps = if let ClientConnectionResult::ConnectionAccepted {
++    let (maybe_streaming_caps, pico_client) = if let ClientConnectionResult::ConnectionAccepted {
+         client_protocol_id,
+         display_name,
+         streaming_capabilities,
+         ..
+     } = connection_result
+     {
++        let pico_client = display_name.to_ascii_lowercase().starts_with("pico");
+         session_manager_lock.update_client_list(
+             client_hostname.clone(),
+             ClientListAction::SetDisplayName(display_name),
+@@ -923,7 +925,7 @@ fn connection_pipeline(
+             return Ok(());
+         }
+
+-        streaming_capabilities
++        (streaming_capabilities, pico_client)
+     } else {
+         debug!("Found client in standby. Retrying");
+         return Ok(());
+@@ -970,7 +972,10 @@ fn connection_pipeline(
+         streaming_caps.default_view_resolution,
+     );
+
+-    if !streaming_caps.supported_refresh_rates.iter().any(|rate| {
++    if !streaming_caps.supported_refresh_rates.iter().any(|r| r.is_finite() && *r > 0.0) {
++        con_bail!("No usable runtime display period reported");
++    }
++    if !pico_client && !streaming_caps.supported_refresh_rates.iter().any(|rate| {
+         rate.is_finite()
+             && *rate > 0.0
+             && (*rate - initial_settings.video.preferred_fps).abs() < 0.01
+@@ -1260,7 +1265,12 @@ fn connection_pipeline(
+                 .ok()
+         });
+     if let Some(sender) = &udp_video {
+-        info!("[PYROWAVE] UDP video to {}", sender.target);
++        if !pico_client { info!("[PYROWAVE] UDP video to {}", sender.target); }
++    }
++    if pico_client {
++        info!("[P4PW_FRAME] video_transport={} codec_pyrowave={} render_eye={}x{} stream_eye={}x{} negotiated_hz={fps} {pyrowave}",
++            if udp_video.is_some() { "wifi-udp" } else { "stream-socket" }, pyrowave.enabled,
++            target_view_resolution.x, target_view_resolution.y, stream_view_resolution.x, stream_view_resolution.y);
+     }
+     let wired_video_connections = initial_settings.video.pyrowave.wired_video_connections;
+     let mut wired_video = (wired && pyrowave.enabled && wired_video_connections > 0)
+@@ -2028,7 +2038,7 @@ mod beta_tests {
+         let session = SessionConfig::default();
+         let config = openvr_config_with_env(&session, &|_| None);
+         assert!(config.pyrowave_enabled);
+-        // Quality 120, the fresh-install profile: CDF 5/3 on the compute decoder.
++        // PICO Wi-Fi baseline: CDF 5/3 on the compute decoder.
+         assert!(config.pyrowave_wavelet_53);
+         assert_eq!(config.pyrowave_decode_path, 2, "compute");
+     }
+@@ -2054,8 +2064,8 @@ mod beta_tests {
+         assert!(changed_settings(&baseline, &stream_start_settings(&live)).is_empty());
+
+         let mut restart = session.clone();
+-        restart.session_settings.video.pyrowave.chroma_444 = true;
+-        restart.session_settings.video.preferred_fps = 90.0;
++        restart.session_settings.video.pyrowave.chroma_444 = !session.session_settings.video.pyrowave.chroma_444;
++        restart.session_settings.video.preferred_fps = 72.0;
+         assert_eq!(
+             changed_settings(&baseline, &stream_start_settings(&restart)),
+             ["pyrowave_chroma_444", "video.preferred_fps", "video.pyrowave"]
+diff --git a/alvr/server_openvr/cpp/alvr_server/HMD.cpp b/alvr/server_openvr/cpp/alvr_server/HMD.cpp
+index 3df9c34e4acba7617b661f1372066ce897c529db..572b519cafb75f2ca2592b94b646403e13c9d701 100644
+--- a/alvr/server_openvr/cpp/alvr_server/HMD.cpp
++++ b/alvr/server_openvr/cpp/alvr_server/HMD.cpp
+@@ -254,7 +254,7 @@ void Hmd::StartStreaming() {
+             Error(
+                 "Your GPU does not meet the requirements for video encoding. %s %s\n%s %s\n",
+                 "If you get this error after changing some settings, you can revert them by",
+-                "deleting the file \"session.json\" in the installation folder.",
++                "resetting this PICO installation's p4pw/session.json.",
+                 "Failed to initialize CEncoder:",
+                 e.what()
+             );
+diff --git a/alvr/server_openvr/cpp/platform/win32/CEncoder.cpp b/alvr/server_openvr/cpp/platform/win32/CEncoder.cpp
+index 2f68f660a49913b593f84749fa254d44475a4d0c..63c2399132326d377fafe99a92f1076ce346dce5 100644
+--- a/alvr/server_openvr/cpp/platform/win32/CEncoder.cpp
++++ b/alvr/server_openvr/cpp/platform/win32/CEncoder.cpp
+@@ -113,6 +113,8 @@ bool CEncoder::CopyToStaging(
+     const std::string& message,
+     const std::string& debugText
+ ) {
++    if (!m_videoEncoder || !m_videoEncoder->CanAcceptFrame())
++        return false; // A poisoned interop generation must not receive another planar render.
+     m_presentationTime = presentationTime;
+     m_targetTimestampNs = targetTimestampNs;
+     m_FrameRender->Startup();
+diff --git a/alvr/server_openvr/cpp/platform/win32/VideoEncoder.h b/alvr/server_openvr/cpp/platform/win32/VideoEncoder.h
+index 81e4ec50704c74cd35dfd8c86263697619cf58d7..400c9cbf74171bd726cbe5f33b06c11f5f17aa5c 100644
+--- a/alvr/server_openvr/cpp/platform/win32/VideoEncoder.h
++++ b/alvr/server_openvr/cpp/platform/win32/VideoEncoder.h
+@@ -9,6 +9,8 @@ class VideoEncoder {
+ public:
+     virtual void Initialize() = 0;
+     virtual void Shutdown() = 0;
++    // Checked before FrameRender writes the shared planes (and by the encoding thread).
++    virtual bool CanAcceptFrame() const { return true; }
+
+     virtual void Transmit(
+         ID3D11Texture2D* pTexture,
+diff --git a/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.cpp b/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.cpp
+index c01916f4ba6707762edc21b21e4312aabc7fae45..c0e801f2dac8f8040bf270a4f68a69bc5445f1fd 100644
+--- a/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.cpp
++++ b/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.cpp
+@@ -58,7 +58,7 @@ void VideoEncoderPyroWave::Initialize() {
+                 L"PyroWave needs ID3D11DeviceContext4.");
+
+     // Match the Vulkan device to the adapter SteamVR is rendering on. Picking a different GPU
+-    // would still "work" but every frame would cross the PCIe bus twice.
++    // must fail before any shared texture is imported; vendor/device IDs alone are ambiguous.
+     Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDevice;
+     OK_OR_THROW(QUERY(m_pD3DRender->GetDevice(), dxgiDevice.GetAddressOf()), L"No IDXGIDevice.");
+     Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+@@ -78,24 +78,77 @@ void VideoEncoderPyroWave::Initialize() {
+     }
+
+     static_assert(sizeof(LUID) == sizeof(pyrowave_luid), "LUID size mismatch");
+-    PYRO_OR_THROW(pyrowave_create_device_by_compat_with_priority(
+-        0, 0, nullptr, nullptr, reinterpret_cast<pyrowave_luid*>(&adapterDesc.AdapterLuid),
+-        queuePriority, &m_pyroDevice
+-    ));
++    pyrowave_luid expected{};
++    memcpy(expected.luid, &adapterDesc.AdapterLuid, sizeof(expected.luid));
++    const auto created = pyrowave_create_device_by_compat_with_priority(
++        adapterDesc.VendorId, adapterDesc.DeviceId, nullptr, nullptr, &expected, queuePriority, &m_pyroDevice);
++    if (created != PYROWAVE_SUCCESS) {
++        throw MakeException("[P4PW_INTEROP] adapter_match=false: no usable Vulkan device for D3D adapter (%d)", (int)created);
++    }
++    // Query the actual device behind PyroWave, not GPU 0 from a second enumeration.
++    VkInstance instance{};
++    VkPhysicalDevice physical{};
++    pyrowave_device_get_vk_device_handles(m_pyroDevice, &instance, &physical, nullptr);
++    auto module = GetModuleHandleW(L"vulkan-1.dll"); // PyroWave already holds the loader.
++    auto getProc = module ? reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(module, "vkGetInstanceProcAddr")) : nullptr;
++    auto getProps = getProc ? reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
++        getProc(instance, "vkGetPhysicalDeviceProperties2")) : nullptr;
++    if (!physical || !getProps) throw MakeException("[P4PW_INTEROP] adapter_match=false: cannot verify Vulkan adapter");
++    VkPhysicalDeviceIDProperties ids{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
++    VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &ids};
++    getProps(physical, &props);
++    // A D3D11 device on a linked adapter uses its primary node. Do not import into a
++    // secondary Vulkan node merely because the linked devices share an adapter LUID.
++    const bool matched = ids.deviceLUIDValid && (ids.deviceNodeMask & 1u) != 0 &&
++        memcmp(ids.deviceLUID, expected.luid, VK_LUID_SIZE) == 0;
++    Warn("[P4PW_INTEROP] adapter_match=%s gpu=%s driver_version=%u vendor=%04x device=%04x\n",
++         matched ? "true" : "false", props.properties.deviceName, props.properties.driverVersion,
++         props.properties.vendorID, props.properties.deviceID);
++    if (!matched) throw MakeException("[P4PW_INTEROP] refusing cross-adapter shared planes");
+     if (computeQueue && pyrowave_device_set_queue_type(m_pyroDevice, VK_QUEUE_COMPUTE_BIT) != PYROWAVE_SUCCESS)
+         computeQueue = false;
+     Warn("[Q3PW_ENCODE_QUEUE] encode queue %s, priority requested %d granted %d\n",
+          computeQueue ? "compute" : "graphics", queuePriority,
+          pyrowave_device_get_queue_priority(m_pyroDevice));
+
+-    if (!pyrowave_device_confirm_interop_support(m_pyroDevice)) {
+-        throw MakeException("PyroWave reports no external memory/semaphore interop on this GPU.");
++    // Tier 1 uses a CPU event, not an imported D3D12 timeline semaphore or an R8 STORAGE
++    // image. Probe exactly the NT texture we import, then require all three real imports.
++    constexpr auto handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT;
++    constexpr VkImageUsageFlags planeUsage = VK_IMAGE_USAGE_SAMPLED_BIT |
++        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++    auto getFormat = reinterpret_cast<PFN_vkGetPhysicalDeviceImageFormatProperties2>(
++        getProc(instance, "vkGetPhysicalDeviceImageFormatProperties2"));
++    if (!getFormat) throw MakeException("[P4PW_INTEROP] missing external image format query");
++    VkPhysicalDeviceExternalImageFormatInfo externalInfo{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO};
++    externalInfo.handleType = handleType;
++    VkPhysicalDeviceImageFormatInfo2 formatInfo{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, &externalInfo};
++    formatInfo.format = VK_FORMAT_R8_UNORM;
++    formatInfo.type = VK_IMAGE_TYPE_2D;
++    formatInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
++    formatInfo.usage = planeUsage;
++    VkExternalImageFormatProperties externalProps{VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES};
++    VkImageFormatProperties2 formatProps{VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2, &externalProps};
++    const auto result = getFormat(physical, &formatInfo, &formatProps);
++    const auto& extMem = externalProps.externalMemoryProperties;
++    if (result != VK_SUCCESS || !(extMem.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT)
++        || !(extMem.compatibleHandleTypes & handleType)) {
++        throw MakeException("[P4PW_INTEROP] R8 D3D11 NT texture not importable: vk=%d features=%x types=%x",
++                            int(result), extMem.externalMemoryFeatures, extMem.compatibleHandleTypes);
+     }
+
+     // Import each plane. Three separate single-component images rather than one NV12 texture:
+     // importing 2-plane NV12 misreads chroma (~26 dB against 60 dB here), and each view must
+     // report its OWN extent -- see tools/pyrowave_d3d11/README.md.
+     for (int i = 0; i < 3; i++) {
++        D3D11_TEXTURE2D_DESC desc{};
++        m_planes[i]->GetDesc(&desc);
++        const UINT scale = i && !Chroma444() ? 2 : 1;
++        if (desc.Format != DXGI_FORMAT_R8_UNORM || desc.SampleDesc.Count != 1 ||
++            desc.Width != UINT(m_renderWidth) / scale || desc.Height != UINT(m_renderHeight) / scale ||
++            desc.Width > formatProps.imageFormatProperties.maxExtent.width ||
++            desc.Height > formatProps.imageFormatProperties.maxExtent.height) {
++            throw MakeException("[P4PW_INTEROP] bad R8 plane %d: %ux%u format=%d", i, desc.Width, desc.Height, int(desc.Format));
++        }
+         Microsoft::WRL::ComPtr<IDXGIResource1> resource;
+         OK_OR_THROW(
+             QUERY(m_planes[i].Get(), resource.GetAddressOf()), L"Plane is not shareable."
+@@ -106,9 +159,6 @@ void VideoEncoderPyroWave::Initialize() {
+             L"Failed to create a shared handle for a YCbCr plane."
+         );
+
+-        D3D11_TEXTURE2D_DESC desc;
+-        m_planes[i]->GetDesc(&desc);
+-
+         VkImageCreateInfo imageInfo = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+         imageInfo.imageType = VK_IMAGE_TYPE_2D;
+         imageInfo.extent = { desc.Width, desc.Height, 1u };
+@@ -118,13 +168,12 @@ void VideoEncoderPyroWave::Initialize() {
+         imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+         imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+         imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+-        imageInfo.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+-            | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++        imageInfo.usage = planeUsage;
+
+         pyrowave_image_create_info importInfo = {};
+         importInfo.device = m_pyroDevice;
+         importInfo.external_handle = (pyrowave_os_handle)sharedHandle;
+-        importInfo.handle_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT;
++        importInfo.handle_type = handleType;
+         importInfo.image_create_info = &imageInfo;
+         PYRO_OR_THROW(pyrowave_image_create(&importInfo, &m_pyroImages[i]));
+
+@@ -135,6 +184,9 @@ void VideoEncoderPyroWave::Initialize() {
+         ));
+     }
+
++    Info("[P4PW_INTEROP] texture_import=3xR8 sync=cpu_event chroma=%s encoder=%dx%d\n",
++         Chroma444() ? "444" : "420", m_renderWidth, m_renderHeight);
++
+     pyrowave_encoder_create_info encoderInfo = {};
+     encoderInfo.device = m_pyroDevice;
+     encoderInfo.width = m_renderWidth;
+@@ -243,6 +295,14 @@ void VideoEncoderPyroWave::Initialize() {
+          m_renderHeight, Chroma444() ? "4:4:4" : "4:2:0");
+ }
+
++void VideoEncoderPyroWave::FailInterop(const char* operation, HRESULT result, DWORD wait) {
++    // Latch once, before returning to CEncoder::Run. No Vulkan read has been submitted for
++    // this frame. Do not reuse the event/planes; normal streamer teardown owns their release.
++    m_interopFailed.store(true);
++    Error("[P4PW_INTEROP] stopped=%s hr=%08lx wait=%lu removed_reason=%08lx; restart stream\n",
++          operation, result, wait, m_device5->GetDeviceRemovedReason());
++}
++
+ void VideoEncoderPyroWave::Shutdown() {
+     BitstreamTap::Stop();
+
+@@ -485,6 +545,7 @@ void VideoEncoderPyroWave::Transmit(
+     // pTexture is deliberately unused: FrameRender has already rendered the three YCbCr planes
+     // this encoder imported, as part of the same frame's render.
+
++    if (!CanAcceptFrame()) return;
+     auto params = GetDynamicEncoderParams();
+     if (params.updated) {
+         m_bitrateBps = params.bitrate_bps;
+@@ -510,16 +571,19 @@ void VideoEncoderPyroWave::Transmit(
+     // Order the D3D11 render before the Vulkan read. A shared fence imported as a timeline
+     // semaphore would avoid the CPU round trip; this is the simpler correct version, and the
+     // encode itself is ~0.25 ms so the wait dominates neither.
+-    if (FAILED(m_context4->Signal(m_fence.Get(), ++m_fenceValue))) {
+-        Error("[PYROWAVE] fence signal failed\n");
+-        return;
+-    }
++    HRESULT hr = m_context4->Signal(m_fence.Get(), ++m_fenceValue);
++    if (FAILED(hr)) { FailInterop("Signal", hr, 0); return; }
+     m_pD3DRender->GetContext()->Flush();
+-    if (FAILED(m_fence->SetEventOnCompletion(m_fenceValue, m_fenceEvent))) {
+-        Error("[PYROWAVE] SetEventOnCompletion failed\n");
++    hr = m_fence->SetEventOnCompletion(m_fenceValue, m_fenceEvent);
++    if (FAILED(hr)) { FailInterop("SetEventOnCompletion", hr, 0); return; }
++    constexpr DWORD fenceTimeoutMs = 250;
++    const DWORD wait = WaitForSingleObject(m_fenceEvent, fenceTimeoutMs);
++    const HRESULT waitError = wait == WAIT_FAILED ? HRESULT_FROM_WIN32(GetLastError()) : E_FAIL;
++    const UINT64 completed = m_fence->GetCompletedValue();
++    if (wait != WAIT_OBJECT_0 || completed == UINT64_MAX || completed < m_fenceValue) {
++        FailInterop("fence completion", waitError, wait);
+         return;
+     }
+-    WaitForSingleObject(m_fenceEvent, INFINITE);
+     ticks[1] = QpcNow();
+
+     if (!m_dumpTriggerDir.empty() && (m_frameCount % 8) == 0)
+diff --git a/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.h b/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.h
+index 6a5dfb1b35b5f684ca9ffabdb1539a32c55ff98e..ddd83d1b27b6c483945083564c9017ec77bf7e85 100644
+--- a/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.h
++++ b/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.h
+@@ -5,6 +5,7 @@
+ #include "VideoEncoder.h"
+ #include "shared/d3drender.h"
+ #include <d3d11_4.h>
++#include <atomic>
+ #include <memory>
+ #include <string>
+ #include <vector>
+@@ -37,6 +38,7 @@ public:
+
+     void Initialize();
+     void Shutdown();
++    bool CanAcceptFrame() const override { return !m_interopFailed.load(); }
+
+     void Transmit(
+         ID3D11Texture2D* pTexture,
+@@ -56,6 +58,8 @@ private:
+     Microsoft::WRL::ComPtr<ID3D11Fence> m_fence;
+     HANDLE m_fenceEvent = nullptr;
+     uint64_t m_fenceValue = 0;
++    std::atomic_bool m_interopFailed{false};
++    void FailInterop(const char* operation, HRESULT result, DWORD wait);
+
+     pyrowave_device m_pyroDevice = nullptr;
+     pyrowave_encoder m_pyroEncoder = nullptr;
+diff --git a/alvr/session/src/beta.rs b/alvr/session/src/beta.rs
+index bd90ae8ddae5321669eaa18b856edd17ca071d05..0a0877154b5a50014e57199ff3983fbd8a3ec7f5 100644
+--- a/alvr/session/src/beta.rs
++++ b/alvr/session/src/beta.rs
+@@ -10,8 +10,11 @@ use serde_json as json;
+ use settings_schema::{SchemaEntry, SchemaNode};
+ use std::fmt;
+
+-/// The fresh-install settings: Quality 120.
+-pub const RECOMMENDED_PROFILE: &str = QUALITY_PROFILE;
++pub const PICO_WIFI_444: &str = "PICO Space Pro Wi-Fi 90 Hz (4:4:4 · 700 Mbps)";
++pub const PICO_WIFI_420: &str = "PICO Space Pro Wi-Fi 90 Hz (4:2:0 · 600 Mbps)";
++pub const RECOMMENDED_PROFILE: &str = PICO_WIFI_444;
++// An explicit comparison size, not a claim about the Swan panel or its optical resolution.
++pub const PICO_BASELINE_EYE: (u32, u32) = (2048, 2048);
+ /// A fallback that asks little of the link, the PC and the headset.
+ pub const STARTER_PROFILE: &str = "Quest 3 Starter 72 Hz";
+ pub const STARTER_SUBTITLE: &str = "Fallback that streams on any connection: 72 Hz, 400 Mbps, full panel resolution, CDF 9/7, 4:2:0, UDP on Wi-Fi. Use it if the stream does not start or stutters, then move back to Quality 120 Hz (USB) or Wi-Fi Quality 120 Hz";
+@@ -290,6 +293,10 @@ fn absolute_stream((width, height): (u32, u32)) -> Vec<(String, json::Value)> {
+     ]
+ }
+
++pub fn pico_stream_size_assignments() -> Vec<(String, json::Value)> {
++    absolute_stream(PICO_BASELINE_EYE)
++}
++
+ fn set(list: &mut Vec<(String, json::Value)>, path: &str, value: json::Value) {
+     list.retain(|(p, _)| p != path);
+     list.push(assign(path, value));
+@@ -447,8 +454,38 @@ fn measured_profile(fps: f32, size: (u32, u32), scaled: bool, gpu: bool) -> Vec<
+
+ /// Every profile the dashboard offers: the product modes, the starter fallback, the reference
+ /// measurements and the hardware-codec comparisons.
++fn pico_wifi(full_chroma: bool) -> StreamingProfile {
++    let mut assignments = shared("PyroWave", if full_chroma { 700 } else { 600 }, 90.0, 100);
++    assignments.retain(|(p, _)| !p.starts_with("video.transcoding_view_resolution."));
++    assignments.extend(pico_stream_size_assignments());
++    assignments.extend(clarity("Cdf53", "Lanczos", 30, false));
++    set(&mut assignments, "video.pyrowave.chroma_444", full_chroma.into());
++    assignments.extend([
++        assign("video.encoder_config.use_full_range", true.into()),
++        assign("video.encoder_config.server_overrides_use_full_range", true.into()),
++        assign("video.encoder_config.server_overrides_enable_hdr", true.into()),
++        assign("video.encoder_config.enable_hdr", false.into()),
++        assign("video.pyrowave.quest_color_space", false.into()),
++        assign("connection.wired_client_type.variant", "Custom".into()),
++        assign("connection.wired_client_type.Custom", alvr_system_info::PACKAGE_NAME_PICO.into()),
++        assign("connection.wired_client_autolaunch", false.into()),
++    ]);
++    StreamingProfile {
++        name: if full_chroma { PICO_WIFI_444 } else { PICO_WIFI_420 },
++        subtitle: "Phase A reference, not a measured rate. Wi-Fi UDP, CDF 5/3, full-range BT.709, fixed 2048x2048 per eye, no gaze or foveation.",
++        menu: Some(MenuProfile {
++            label: if full_chroma { "PICO Wi-Fi 444" } else { "PICO Wi-Fi 420" },
++            help: if full_chroma { "Full chroma at 700 Mbps; request 90 Hz over Wi-Fi." }
++                  else { "4:2:0 at 600 Mbps for comparison and troubleshooting." },
++            usb_only: false,
++        }),
++        assignments,
++    }
++}
++
+ pub fn streaming_profiles() -> Vec<StreamingProfile> {
+-    let mut profiles = product_profiles();
++    let mut profiles = vec![pico_wifi(true), pico_wifi(false)];
++    profiles.extend(product_profiles());
+     let mut starter = shared("PyroWave", 400, 72.0, 100);
+     starter.extend([
+         assign("video.pyrowave.chroma_444", false.into()),
+diff --git a/alvr/session/src/beta_tests.rs b/alvr/session/src/beta_tests.rs
+index 910532dd9223f41246016ef583b0d944a86a2d33..6d25820fe0a8fd085bc101eae44da4cf13067031 100644
+--- a/alvr/session/src/beta_tests.rs
++++ b/alvr/session/src/beta_tests.rs
+@@ -144,18 +144,18 @@ fn default_settings() -> Settings {
+ fn fresh_install_streams_the_recommended_profile() {
+     let s = default_settings();
+     assert_eq!(s.video.preferred_codec, CodecType::PyroWave);
+-    // Quality 120: the recommended profile is what a fresh install streams.
+-    assert_eq!(RECOMMENDED_PROFILE, QUALITY_PROFILE);
++    // Both comparison arms have the same explicit stream geometry.
++    assert_eq!(RECOMMENDED_PROFILE, PICO_WIFI_444);
+     assert!(matches!(
+         s.video.bitrate.mode,
+-        BitrateMode::ConstantMbps(1500)
++        BitrateMode::ConstantMbps(700)
+     ));
+-    assert_eq!(s.video.preferred_fps, 120.0);
++    assert_eq!(s.video.preferred_fps, 90.0);
+     assert!(matches!(
+         s.video.transcoding_view_resolution,
+         FrameSize::Absolute {
+-            width: 2270,
+-            height: Some(2429)
++            width: 2048,
++            height: Some(2048)
+         }
+     ));
+     // The game renders at 150 % and the PC downsamples it to the 110 % stream.
+@@ -170,8 +170,13 @@ fn fresh_install_streams_the_recommended_profile() {
+     assert_eq!(s.video.pyrowave.decode_path, PyroWaveDecodePath::Compute);
+     assert_eq!(s.video.pyrowave.render_downsample_filter, RenderDownsampleFilter::Lanczos);
+     assert_eq!(s.video.pyrowave.sharpening, 30);
+-    assert!(s.video.pyrowave.quest3_max_gpu_clock);
+-    assert!(!s.video.pyrowave.chroma_444);
++    assert!(!s.video.pyrowave.quest3_max_gpu_clock && !s.video.pyrowave.quest_color_space);
++    assert!(s.video.pyrowave.chroma_444 && s.video.encoder_config.use_full_range);
++    assert!(s.connection.wired_client_type.pico_wifi_only() && !s.connection.wired_client_autolaunch);
++    let control = apply(&profile(PICO_WIFI_420));
++    assert!(matches!(control.video.bitrate.mode, BitrateMode::ConstantMbps(600)));
++    assert!(!control.video.pyrowave.chroma_444 && control.video.encoder_config.use_full_range);
++    assert_eq!(control.video.preferred_fps, 90.0);
+     assert_eq!(s.video.max_buffering_frames, 1.5);
+     assert!(s.video.enforce_server_frame_pacing);
+     assert!(!s.video.color_correction.enabled());
+@@ -215,8 +220,10 @@ fn profiles_are_named_for_testers() {
+     let profiles = streaming_profiles();
+     let names = profiles.iter().map(|p| p.name).collect::<Vec<_>>();
+     assert_eq!(
+-        names[..8],
++        names[..10],
+         [
++            PICO_WIFI_444,
++            PICO_WIFI_420,
+             QUALITY_PROFILE,
+             GODLIKE_PROFILE,
+             GODLIKE_90_PROFILE,
+@@ -227,13 +234,13 @@ fn profiles_are_named_for_testers() {
+             STARTER_PROFILE,
+         ]
+     );
+-    assert_eq!(profiles.len(), 14);
+-    assert_eq!(profiles[7].subtitle, STARTER_SUBTITLE);
+-    assert_eq!(profiles[8].name, MEASURED_PROFILES[0].0);
+-    assert_eq!(profiles[11].name, H264_PROFILE);
++    assert_eq!(profiles.len(), 16);
++    assert_eq!(profiles[9].subtitle, STARTER_SUBTITLE);
++    assert_eq!(profiles[10].name, MEASURED_PROFILES[0].0);
++    assert_eq!(profiles[13].name, H264_PROFILE);
+     // the headset menu offers the product modes and the starter, nothing else
+     let menu = headset_profiles().into_iter().map(|p| p.name).collect::<Vec<_>>();
+-    assert_eq!(menu, names[..8]);
++    assert_eq!(menu, names[..10]);
+     let mut seen = std::collections::HashSet::new();
+     for profile in &profiles {
+         assert!(seen.insert(profile.name), "{} listed twice", profile.name);
+@@ -547,7 +554,7 @@ fn effective_config_log_line_names_chroma_and_every_knob() {
+     let line = pyrowave_effective(&default_settings(), &env(&[])).to_string();
+     assert_eq!(
+         line,
+-        "PyroWave effective config: chroma=4:2:0 transport=UDP wavelet=CDF 5/3 \
++        "PyroWave effective config: chroma=4:4:4 transport=UDP wavelet=CDF 5/3 \
+          decode_path=compute follow_gaze=off overrides=none"
+     );
+ }
+diff --git a/alvr/session/src/settings.rs b/alvr/session/src/settings.rs
+index facc771776af0117be63ba2f26c18f83ff9fdbbd..dbf6ae565096825f8fe627d969112f163c55ac1e 100644
+--- a/alvr/session/src/settings.rs
++++ b/alvr/session/src/settings.rs
+@@ -1831,9 +1831,7 @@ pub struct Settings {
+ }
+
+ pub fn session_settings_default() -> SettingsDefault {
+-    // Quest3-Pyrowave: a fresh install streams the Quality 120 profile (beta::QUALITY_PROFILE):
+-    // a 110 % stream (2270x2429 per eye, padded to 2272x2432), rendered at 150 % (3096x3312) and
+-    // downsampled on the PC.
++    // Phase A uses one fixed comparison geometry for both chroma profiles.
+     let view_resolution = |width: u32, height: u32| FrameSizeDefault {
+         variant: FrameSizeDefaultVariant::Absolute,
+         Scale: 1.0,
+@@ -1910,16 +1908,16 @@ pub fn session_settings_default() -> SettingsDefault {
+                 },
+             },
+             adapter_index: 0,
+-            transcoding_view_resolution: view_resolution(2270, 2429),
++            transcoding_view_resolution: view_resolution(crate::beta::PICO_BASELINE_EYE.0, crate::beta::PICO_BASELINE_EYE.1),
+             emulated_headset_view_resolution: view_resolution(3096, 3312),
+-            preferred_fps: 120.,
++            preferred_fps: 90.,
+             max_buffering_frames: 1.5,
+             buffering_history_weight: 0.90,
+             enforce_server_frame_pacing: true,
+             bitrate: BitrateConfigDefault {
+                 gui_collapsed: false,
+                 mode: BitrateModeDefault {
+-                    ConstantMbps: 1500,
++                    ConstantMbps: 700,
+                     Adaptive: BitrateModeAdaptiveDefault {
+                         gui_collapsed: true,
+                         saturation_multiplier: 0.95,
+@@ -1970,7 +1968,7 @@ pub fn session_settings_default() -> SettingsDefault {
+                 foveation_profile: PyroWaveFoveationProfileDefault {
+                     variant: PyroWaveFoveationProfileDefaultVariant::Light,
+                 },
+-                chroma_444: false,
++                chroma_444: true,
+                 transport: PyroWaveTransportDefault {
+                     variant: PyroWaveTransportDefaultVariant::Udp,
+                 },
+@@ -1984,8 +1982,8 @@ pub fn session_settings_default() -> SettingsDefault {
+                     variant: RenderDownsampleFilterDefaultVariant::Lanczos,
+                 },
+                 quest3_240hz_display_scaling: false,
+-                quest3_max_gpu_clock: true,
+-                quest_color_space: true,
++                quest3_max_gpu_clock: false,
++                quest_color_space: false,
+                 wired_video_connections: 4,
+                 sharpening: 30,
+                 sharpening_location: SharpeningLocationDefault {
+@@ -2014,7 +2012,7 @@ pub fn session_settings_default() -> SettingsDefault {
+                 encoding_gamma: 1.0,
+                 server_overrides_encoding_gamma: false,
+                 enable_hdr: false,
+-                server_overrides_enable_hdr: false,
++                server_overrides_enable_hdr: true,
+                 force_hdr_srgb_correction: false,
+                 clamp_hdr_extended_range: false,
+                 nvenc: NvencConfigDefault {
+@@ -2373,10 +2371,10 @@ pub fn session_settings_default() -> SettingsDefault {
+                 },
+             },
+             wired_client_type: ClientFlavorDefault {
+-                Custom: "io.github.jms1717.quest3pyrowave".to_owned(),
++                Custom: alvr_system_info::PACKAGE_NAME_PICO.to_owned(),
+                 variant: ClientFlavorDefaultVariant::Custom,
+             },
+-            wired_client_autolaunch: true,
++            wired_client_autolaunch: false,
+             web_server_port: 8082,
+             stream_port: 9944,
+             osc_local_port: 9942,
+diff --git a/alvr/system_info/src/android.rs b/alvr/system_info/src/android.rs
+index 12a6926af30be36f4e7c924f17c1a0edc59fe88e..a3b16ebfcb3a0accb688b4f068d85ba31391d24d 100644
+--- a/alvr/system_info/src/android.rs
++++ b/alvr/system_info/src/android.rs
+@@ -12,6 +12,19 @@ pub fn context() -> jobject {
+     ndk_context::android_context().context().cast()
+ }
+
++/// Resolve Context.getFilesDir only when an explicit diagnostic dump is requested.
++pub fn private_files_dir() -> Option<std::path::PathBuf> {
++    let vm = vm();
++    let mut env = vm.attach_current_thread().ok()?;
++    env.with_local_frame(4, |env| -> jni::errors::Result<_> {
++        let context = unsafe { JObject::from_raw(context()) };
++        let dir = env.call_method(context, "getFilesDir", "()Ljava/io/File;", &[])?.l()?;
++        let name = env.call_method(dir, "getAbsolutePath", "()Ljava/lang/String;", &[])?.l()?;
++        let path: String = env.get_string(&name.into())?.into();
++        Ok(std::path::PathBuf::from(path))
++    }).ok()
++}
++
+ fn get_api_level() -> i32 {
+     let vm = vm();
+     let mut env = vm.attach_current_thread().unwrap();
+diff --git a/alvr/system_info/src/lib.rs b/alvr/system_info/src/lib.rs
+index f76dc53e9f8ffc43b34e6d51f1f42e113d6fae07..42f38febeff204ff058505937970a65b303d4335 100644
+--- a/alvr/system_info/src/lib.rs
++++ b/alvr/system_info/src/lib.rs
+@@ -8,6 +8,8 @@ use alvr_common::settings_schema::SettingsSchema;
+ use serde::{Deserialize, Serialize};
+ use std::fmt::{Display, Formatter};
+
++pub const PACKAGE_NAME_PICO: &str = "io.github.jms1717.p4pw";
++
+ pub const PACKAGE_NAME_STORE: &str = "alvr.client";
+ pub const PACKAGE_NAME_GITHUB_DEV: &str = "alvr.client.dev";
+ pub const PACKAGE_NAME_GITHUB_STABLE: &str = "alvr.client.stable";
+@@ -26,6 +28,7 @@ pub enum Platform {
+     Pico4Pro,
+     Pico4Enterprise,
+     Pico4Ultra,
++    PicoSpacePro,
+     PicoG3,
+     PicoUnknown,
+     Focus3,
+@@ -65,10 +68,16 @@ impl Platform {
+                 | Platform::Pico4Pro
+                 | Platform::Pico4Enterprise
+                 | Platform::Pico4Ultra
++                | Platform::PicoSpacePro
+                 | Platform::PicoUnknown
+         )
+     }
+
++    /// Devices enabled for the generic PyroWave AHB presentation and latest-frame policy.
++    pub const fn pyrowave_presentation(self) -> bool {
++        matches!(self, Self::Quest3 | Self::PicoSpacePro)
++    }
++
+     pub const fn is_vive(&self) -> bool {
+         matches!(
+             self,
+@@ -96,6 +105,7 @@ impl Display for Platform {
+             Platform::Pico4Enterprise => "Pico 4 Enterprise",
+             Platform::Pico4Ultra => "Pico 4 Ultra",
+             Platform::PicoG3 => "Pico G3",
++            Platform::PicoSpacePro => "PICO Space Pro",
+             Platform::PicoUnknown => "Pico (unknown)",
+             Platform::Focus3 => "VIVE Focus 3",
+             Platform::FocusVision => "VIVE Focus Vision",
+@@ -115,6 +125,59 @@ impl Display for Platform {
+     }
+ }
+
++#[cfg(any(target_os = "android", test))]
++fn android_platform(manufacturer: &str, model: &str, device: &str, product: &str) -> Platform {
++    if manufacturer.trim().eq_ignore_ascii_case("pico") {
++        let [model, device, product] = [model, device, product].map(|s| s.trim().to_ascii_lowercase());
++        if [&model, &device, &product].iter().any(|s| matches!(s.as_str(), "swan" | "b3110")) {
++            return Platform::PicoSpacePro;
++        }
++        return match (model.as_str(), product.as_str()) {
++            ("pico neo 3" | "pico neo3 link", _) => Platform::PicoNeo3,
++            (_, "pico 4 pro") => Platform::Pico4Pro,
++            (_, "pico 4 enterprise") => Platform::Pico4Enterprise,
++            (_, "pico 4") => Platform::Pico4,
++            (_, "pico 4 ultra") => Platform::Pico4Ultra,
++            (_, "pico g3") => Platform::PicoG3,
++            (_, _) => Platform::PicoUnknown,
++        };
++    }
++    match (manufacturer, model, device, product) {
++        ("Oculus", _, "monterey", _) => Platform::Quest1,
++        ("Oculus", _, "hollywood", _) => Platform::Quest2,
++        ("Oculus", _, "eureka", _) => Platform::Quest3,
++        ("Oculus", _, "panther", _) => Platform::Quest3S,
++        ("Oculus", _, "seacliff", _) => Platform::QuestPro,
++        ("Oculus", _, _, _) => Platform::QuestUnknown,
++        ("HTC", "VIVE Focus 3", _, _) => Platform::Focus3,
++        ("HTC", "VIVE Focus Vision", _, _) => Platform::FocusVision,
++        ("HTC", "VIVE XR Series", _, _) => Platform::XRElite,
++        ("HTC", _, _, _) => Platform::ViveUnknown,
++        ("YVR", _, _, _) => Platform::Yvr,
++        ("Play For Dream", _, _, _) => Platform::PlayForDreamMR,
++        ("Lynx Mixed Reality", _, _, _) => Platform::Lynx,
++        _ => Platform::AndroidUnknown,
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn swan_requires_pico_vendor_and_a_complete_identifier() {
++        for vendor in ["Pico", "PICO", "pIcO"] {
++            for ids in [("B3110", "", ""), ("", "sWaN", ""), ("", "", "SWAN")] {
++                let p = android_platform(vendor, ids.0, ids.1, ids.2);
++                assert!(p == Platform::PicoSpacePro && p.is_pico() && !p.is_quest());
++                assert_eq!(p.to_string(), "PICO Space Pro");
++            }
++        }
++        assert!(android_platform("PICO", "B31101", "swan2", "") == Platform::PicoUnknown);
++        assert!(android_platform("other", "B3110", "swan", "") == Platform::AndroidUnknown);
++        assert!(android_platform("PICO", "", "", "PICO 4 Ultra") == Platform::Pico4Ultra);
++    }
++}
++
+ pub fn platform() -> Platform {
+     #[cfg(target_os = "android")]
+     {
+@@ -127,34 +190,7 @@ pub fn platform() -> Platform {
+             "manufacturer: {manufacturer}, model: {model}, device: {device}, product: {product}"
+         );
+
+-        match (
+-            manufacturer.as_str(),
+-            model.as_str(),
+-            device.as_str(),
+-            product.as_str(),
+-        ) {
+-            ("Oculus", _, "monterey", _) => Platform::Quest1,
+-            ("Oculus", _, "hollywood", _) => Platform::Quest2,
+-            ("Oculus", _, "eureka", _) => Platform::Quest3,
+-            ("Oculus", _, "panther", _) => Platform::Quest3S,
+-            ("Oculus", _, "seacliff", _) => Platform::QuestPro,
+-            ("Oculus", _, _, _) => Platform::QuestUnknown,
+-            ("Pico", "Pico Neo 3" | "Pico Neo3 Link", _, _) => Platform::PicoNeo3,
+-            ("Pico", _, _, "PICO 4 Pro") => Platform::Pico4Pro,
+-            ("Pico", _, _, "PICO 4 Enterprise") => Platform::Pico4Enterprise,
+-            ("Pico", _, _, "PICO 4") => Platform::Pico4,
+-            ("Pico", _, _, "PICO 4 Ultra") => Platform::Pico4Ultra,
+-            ("Pico", _, _, "PICO G3") => Platform::PicoG3,
+-            ("Pico", _, _, _) => Platform::PicoUnknown,
+-            ("HTC", "VIVE Focus 3", _, _) => Platform::Focus3,
+-            ("HTC", "VIVE Focus Vision", _, _) => Platform::FocusVision,
+-            ("HTC", "VIVE XR Series", _, _) => Platform::XRElite,
+-            ("HTC", _, _, _) => Platform::ViveUnknown,
+-            ("YVR", _, _, _) => Platform::Yvr,
+-            ("Play For Dream", _, _, _) => Platform::PlayForDreamMR,
+-            ("Lynx Mixed Reality", _, _, _) => Platform::Lynx,
+-            _ => Platform::AndroidUnknown,
+-        }
++        android_platform(&manufacturer, &model, &device, &product)
+     }
+     #[cfg(target_os = "ios")]
+     {
+@@ -197,3 +233,10 @@ pub enum ClientFlavor {
+     Github,
+     Custom(String),
+ }
++
++impl ClientFlavor {
++    /// The PICO Wi-Fi product never opens a USB tunnel, even with a debug cable attached.
++    pub fn pico_wifi_only(&self) -> bool {
++        matches!(self, Self::Custom(package) if package == PACKAGE_NAME_PICO)
++    }
++}
+diff --git a/alvr/xtask/src/dependencies.rs b/alvr/xtask/src/dependencies.rs
+index e8dd840e55f1732d67a56f4c2962ff36bb2917be..d225ebd699c353e126108cad7c706a3eec86a148 100644
+--- a/alvr/xtask/src/dependencies.rs
++++ b/alvr/xtask/src/dependencies.rs
+@@ -300,64 +300,9 @@ pub fn prepare_server_deps(
+     }
+ }
+
+-fn get_android_openxr_loaders(selection: OpenXRLoadersSelection) {
+-    fn get_openxr_loader(name: &str, url: &str, source_dir: &str) {
+-        let sh = Shell::new().unwrap();
+-        let temp_dir = afs::build_dir().join("temp_download");
+-        sh.remove_path(&temp_dir).ok();
+-        sh.create_dir(&temp_dir).unwrap();
+-        let destination_dir = afs::deps_dir().join("android_openxr/arm64-v8a");
+-        fs::create_dir_all(&destination_dir).unwrap();
+-
+-        command::download_and_extract_zip(url, &temp_dir).unwrap();
+-        fs::copy(
+-            temp_dir.join(source_dir).join("libopenxr_loader.so"),
+-            destination_dir.join(format!("libopenxr_loader{name}.so")),
+-        )
+-        .unwrap();
+-        fs::remove_dir_all(&temp_dir).ok();
+-    }
+-
+-    get_openxr_loader(
+-        "",
+-        &format!(
+-            "https://github.com/KhronosGroup/OpenXR-SDK-Source/releases/download/{}",
+-            "release-1.0.34/openxr_loader_for_android-1.0.34.aar",
+-        ),
+-        "prefab/modules/openxr_loader/libs/android.arm64-v8a",
+-    );
+-
+-    if matches!(selection, OpenXRLoadersSelection::OnlyGeneric) {
+-        return;
+-    }
+-
+-    get_openxr_loader(
+-        "_pico_old",
+-        "https://sdk.picovr.com/developer-platform/sdk/PICO_OpenXR_SDK_220.zip",
+-        "libs/android.arm64-v8a",
+-    );
+-
+-    if matches!(selection, OpenXRLoadersSelection::OnlyPico) {
+-        return;
+-    }
+-
+-    get_openxr_loader(
+-        "_quest1",
+-        "https://securecdn.oculus.com/binaries/download/?id=7577210995650755", // Version 64
+-        "OpenXR/Libs/Android/arm64-v8a/Release",
+-    );
+-
+-    get_openxr_loader(
+-        "_yvr",
+-        "https://developer.yvrdream.com/yvrdoc/sdk/openxr/yvr_openxr_mobile_sdk_2.0.0.zip",
+-        "yvr_openxr_mobile_sdk_2.0.0/OpenXR/Libs/Android/arm64-v8a",
+-    );
+-
+-    get_openxr_loader(
+-        "_lynx",
+-        "https://portal.lynx-r.com/downloads/download/16", // version 1.0.0
+-        "jni/arm64-v8a",
+-    );
++fn get_android_openxr_loaders(_selection: OpenXRLoadersSelection) {
++    let loader = afs::deps_dir().join("android_openxr/arm64-v8a/libopenxr_loader.so");
++    assert!(loader.is_file(), "Stage the verified generic loader with tools/pico/build_pico.py first");
+ }
+
+ pub fn build_android_deps(

@@ -6,14 +6,20 @@ workspace_dir=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 . "$workspace_dir/tools/lib/xrwired_env.sh"
 PW="$pyrowave_dir"
 HERE=$(xrw_native "$(dirname -- "$0")")
+out=$HERE
+if [ "${P4PW_PICO:-0}" = 1 ]; then
+    out="$inputs_dir/build/pyroclient"
+    mkdir -p "$out"
+fi
 [ -n "$ndk_bin" ] || { echo "no NDK host toolchain under $android_ndk"; exit 1; }
 [ -f "$PW/build-android/libpyrowave-shared.so" ] || { echo "no libpyrowave-shared.so under $PW/build-android"; exit 1; }
 CXX="$ndk_bin/clang++ --target=aarch64-linux-android29"
 FLAGS="-std=c++17 -O2 -Wall -Wextra -Wno-missing-field-initializers -I$PW -I$PW/Granite/third_party/khronos/vulkan-headers/include"
-$CXX $FLAGS -shared -fPIC -Wl,-soname,libpyroclient.so \
+$CXX $FLAGS -shared -fPIC -Wl,-soname,libpyroclient.so -Wl,-z,max-page-size=16384 \
     -Wl,--version-script="$HERE/exports.map" \
-    "$HERE/pyroclient.cpp" "$HERE/surface_probe.cpp" -o "$HERE/libpyroclient.so" \
+    "$HERE/pyroclient.cpp" "$HERE/surface_probe.cpp" -o "$out/libpyroclient.so" \
     -L"$PW/build-android" -lpyrowave-shared -lvulkan -landroid -llog
+if [ "${P4PW_PICO:-0}" = 1 ]; then echo "BUILD_OK -> $out/libpyroclient.so"; exit 0; fi
 $CXX $FLAGS "$HERE/pyroclient_test.cpp" "$HERE/gpu_readback_gles.cpp" \
     "$HERE/gpu_readback_android.cpp" -o "$HERE/pyroclient_test" \
     -L"$HERE" -lpyroclient -L"$PW/build-android" -lpyrowave-shared -landroid -llog -lEGL -lGLESv3 -lz
