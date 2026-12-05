@@ -150,7 +150,32 @@ def verify_server_zip(archive):
         require(z.testzip() is None, "server archive CRC mismatch")
 
 
+def check_stored_lib_offsets(apk):
+    """zipalign skips deflated entries. Require actual 16 KiB offsets, not a vacuous pass."""
+    offsets = {}
+    with Path(apk).open("rb") as f, zipfile.ZipFile(apk) as z:
+        for item in z.infolist():
+            if item.filename.endswith(".so"):
+                require(item.compress_type == zipfile.ZIP_STORED, "compressed native library")
+                f.seek(item.header_offset)
+                local = f.read(30)
+                require(local[:4] == bytes.fromhex("504b0304"), "bad ZIP local header")
+                n, extra = struct.unpack_from("<HH", local, 26)
+                offset = item.header_offset + 30 + n + extra
+                require(offset % 16384 == 0, "unaligned native library in ZIP")
+                offsets[item.filename] = offset
+    require(len(offsets) == 5, "expected exactly five arm64 libraries")
+    return offsets
+
+
 def verify_apk(apk, build_tools, env=None):
+    check_stored_lib_offsets(apk)
+    with zipfile.ZipFile(apk) as archive:
+        require(archive.namelist().count("classes.dex") == 1, "missing or duplicate classes.dex")
+        dex = archive.read("classes.dex")
+        require(dex.startswith(b"dex\n") and b"Lio/github/jms1717/p4pw/EyePermissionBridge;" in dex,
+                "PICO permission bridge absent from signed APK")
+        require(archive.testzip() is None, "APK ZIP CRC mismatch")
     libs = check_apk_libs(apk)
     apk, bt = str(Path(apk).resolve()), Path(build_tools)
     exe = ".exe" if os.name == "nt" else ""

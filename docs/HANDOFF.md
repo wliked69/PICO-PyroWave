@@ -4,6 +4,18 @@ Prepared October 4, 2026, with dated updates through October 9. Read [AGENTS.md]
 first. Machine-specific state, raw captures, signing material and rollback snapshots stay outside
 this repo.
 
+## December 5: PICO Space Pro Phase B (host acceptance only)
+
+The separate PICO product now binds one immutable integer gaze grid to each composed, encoded,
+decoded and displayed frame. Three opt-in 4:4:4 profiles use an IP-byte cap including UDP, PWS2
+and redundancy. The 700/600 Mbps static references are unchanged. The dashboard and headset share
+the preset table; only the paired headset can opt in to eye data. Both LL4 redundancy and outer
+chroma pruning default off. No live or perceptual performance claim follows from these changes.
+A real offscreen D3D11→Vulkan encode caught and fixed the CDF 5/3 sequence-code mismatch that
+handwritten packets missed. The synthetic checkerboard shifted quality inward at the same budget,
+not the total byte count downward. See [Phase B](PICO-PHASE-B.md) for quantitative results,
+build gates and next hardware checks.
+
 ## December 5: PICO Space Pro Phase A (offline, separate product)
 
 The PICO build has its own package, loader, Windows session and two Wi-Fi profiles. Its default is

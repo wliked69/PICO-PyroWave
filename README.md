@@ -22,8 +22,10 @@ Vulkan handles wavelet decoding; ALVR supplies SteamVR integration, tracking, co
 
 </div>
 
-**PICO Space Pro:** [Phase A build and verification](docs/PICO-PHASE-A.md). This is a separate
-Wi-Fi build with an isolated package and settings. The Quest measurements below do not apply to it.
+**PICO Space Pro:** the [Phase B Wi-Fi build](docs/PICO-PHASE-B.md) adds opt-in 90 Hz 4:4:4
+gaze steering, 500/650/800 Mbps IP budgets and optional LL4 protection and chroma pruning.
+The [Phase A static references](docs/PICO-PHASE-A.md) remain available; 700 Mbps static is
+still the default. The Quest measurements below do not apply to either PICO build.
 
 > [!IMPORTANT]
 > **Preview.** SteamVR video, audio and tracking work in tested setups over USB and Wi-Fi 6E.

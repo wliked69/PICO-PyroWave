@@ -39,6 +39,7 @@ git -C "$dest/ALVR-20.13.0" apply --binary "$repo/patches/quest3-alvr.patch"
 if [ "${P4PW_PICO:-0}" = 1 ]; then
     git -C "$dest/ALVR-20.13.0" apply --check --binary --whitespace=error "$repo/patches/pico-space-pro-alvr.patch"
     git -C "$dest/ALVR-20.13.0" apply --binary --whitespace=error "$repo/patches/pico-space-pro-alvr.patch"
+    cp "$repo/tools/pico/phase_b_vectors.json" "$dest/ALVR-20.13.0/alvr/packets/src/phase_b_vectors.json"
 fi
 cp "$repo/tools/foveation/light.glsl" "$dest/ALVR-20.13.0/alvr/graphics/resources/light_foveation.glsl"
 cp "$repo/tools/latency/latency_stamp.h" "$dest/ALVR-20.13.0/alvr/server_openvr/cpp/platform/win32/latency_stamp.h"
@@ -78,6 +79,10 @@ git -C "$dest/pyrowave" apply --binary "$repo/patches/pyrowave-haar444.patch"
 git -C "$dest/pyrowave" apply --binary "$repo/patches/pyrowave-block-stats.patch"
 # Encoder CSF frequency scaled by stream rows over the panel's 2208 for supersampled streams.
 git -C "$dest/pyrowave" apply --binary "$repo/patches/pyrowave-csf-panel.patch"
+if [ "${P4PW_PICO:-0}" = 1 ]; then
+    git -C "$dest/pyrowave" apply --check --binary --whitespace=error "$repo/patches/pico-space-pro-pyrowave.patch"
+    git -C "$dest/pyrowave" apply --binary --whitespace=error "$repo/patches/pico-space-pro-pyrowave.patch"
+fi
 
 [ "$pyrowave_only" != 1 ] || { echo "pyrowave-only sources ready in $dest/pyrowave (${PYROWAVE_BASE%${PYROWAVE_BASE#???????}})"; exit 0; }
 echo "sources ready in $dest: ALVR ${ALVR_BASE%${ALVR_BASE#???????}}, pyrowave ${PYROWAVE_BASE%${PYROWAVE_BASE#???????}}, Granite ${GRANITE_COMMIT%${GRANITE_COMMIT#???????}}"

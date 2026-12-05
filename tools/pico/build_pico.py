@@ -2,6 +2,7 @@
 
 verify  reconstruct the recipe using the local pinned Git objects; no downloads
 doctor  inspect the local compiler/SDK/tools (no setup and no device enumeration)
+test    rebuild the patch tree and run the affected host Rust suites, offline
 build   verify, sync an isolated incremental tree, build and verify the selected products
 """
 import argparse
@@ -183,7 +184,7 @@ def build_env(args):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=["verify", "doctor", "build"], nargs="?", default="build")
+    parser.add_argument("command", choices=["verify", "doctor", "test", "build"], nargs="?", default="build")
     parser.add_argument("--root", type=Path, default=DEFAULT_ROOT)
     parser.add_argument("--sources", type=Path, default=DEFAULT_SOURCES)
     parser.add_argument("--tools", type=Path, default=DEFAULT_TOOLS)
@@ -206,6 +207,22 @@ def main(argv=None):
     alvr = root / "research" / ALVR
     log = root / "logs" / time.strftime("pico-%Y%m%dT%H%M%S.log")
     log.parent.mkdir(exist_ok=True)
+    if args.command == "test":
+        crates = ("adb", "client_core", "client_openxr", "common", "dashboard", "filesystem", "graphics",
+                  "packets", "server_core", "server_io", "server_openvr", "session", "system_info", "xtask")
+        env.update(CARGO_NET_OFFLINE="true", CARGO_TARGET_DIR=str(root / "rust-target-phase-b"),
+                   PATH=os.pathsep.join([str(alvr / "build/alvr_streamer_windows/bin/win64"),
+                                         str(alvr / "openvr/bin/win64"), env["PATH"]]))
+        env.setdefault("CARGO_BUILD_JOBS", "4")
+        cmd = [Path(env["CARGO_HOME"]) / "bin/cargo.exe", "test", "--locked", "--offline", "--no-fail-fast",
+               *(arg for crate in crates for arg in ("-p", "alvr_" + crate))]
+        fb.run(cmd, env, log, cwd=alvr)
+        results = re.findall(r"test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored",
+                             log.read_text(encoding="utf-8", errors="replace"))
+        artifacts.require(results, "no Rust test result")
+        counts = [sum(int(row[i]) for row in results) for i in range(3)]
+        print(f"Rust ({len(crates)} packages): {counts[0]} passed, {counts[1]} failed, {counts[2]} ignored. Log: {log}")
+        return
     head = rev(REPO)
     dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=REPO))
     out = root / "out" / (head[:12] + ("-dirty" if dirty else "")) / time.strftime("PICO-%Y%m%dT%H%M%S")
@@ -216,9 +233,12 @@ def main(argv=None):
         timer.run("PyroWave Android", lambda: fb.run([sh, "tools/build_pyrowave_android.sh"], env, log))
         timer.run("PICO APK", lambda: fb.run([sh, "tools/build_alvr_2013.sh"], env, log))
         apk = alvr / "build/alvr_client_android/alvr_client_android.apk"
-        libs, cert = artifacts.verify_apk(apk, bt, env)
-        provenance.update(loader_sha256=artifacts.LOCK["elf_sha256"], load_alignments=libs)
-        shutil.copy2(apk, out / "PICO-PyroWave.apk")
+        from tools.pico import eye_bridge
+        packaged = out / "PICO-PyroWave.apk"
+        eye_bridge.package(apk, packaged, alvr / "alvr/client_openxr", bt, env)
+        libs, cert = artifacts.verify_apk(packaged, bt, env)
+        provenance.update(loader_sha256=artifacts.LOCK["elf_sha256"], load_alignments=libs,
+                          stored_lib_offsets=artifacts.check_stored_lib_offsets(packaged))
         (out / "APK-CERTIFICATE.txt").write_text(cert, encoding="utf-8")
     if not args.client:
         # Android uses SDK CMake/Ninja. The Windows DLL uses DLL_NAME_WITH_SOVERSION (3.27+).

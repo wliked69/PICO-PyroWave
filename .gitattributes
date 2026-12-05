@@ -1,5 +1,15 @@
 * text=auto
-*.patch text eol=lf
+/.gitattributes text eol=lf
+/README.md text eol=lf
+/docs/HANDOFF.md text eol=lf
+/docs/PICO-PHASE-B.md text eol=lf
+/tools/foveation/light.glsl text eol=lf
+/tools/pyrowave_d3d11/main.cpp text eol=lf
+/tools/pico/*.json text eol=lf
+*.java text eol=lf
+# Unified diff context has a mandatory prefix space, even on an empty line.
+# The reconstructed sources and both tail patches are checked with --whitespace=error.
+*.patch text eol=lf whitespace=-blank-at-eol,-space-before-tab
 *.sh text eol=lf
 *.py text eol=lf
 *.yml text eol=lf

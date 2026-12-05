@@ -66,6 +66,26 @@ class PicoManifestTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 art.load_alignments(bad)
 
+    def test_zip_alignment_checks_stored_data_not_just_the_entry_name(self):
+        with tempfile.TemporaryDirectory() as td:
+            apk = Path(td) / "test.apk"
+            for mode in ("aligned", "compressed", "misaligned"):
+                with zipfile.ZipFile(apk, "w") as z:
+                    for i in range(5):
+                        name = f"lib/arm64-v8a/lib{i}.so"
+                        item = zipfile.ZipInfo(name)
+                        offset = z.fp.tell() + 30 + len(name)
+                        padding = (-offset) % 16384 + (mode == "misaligned")
+                        item.extra = struct.pack("<HH", 0xffff, padding - 4) + bytes(padding - 4)
+                        item.compress_type = zipfile.ZIP_DEFLATED if mode == "compressed" else zipfile.ZIP_STORED
+                        z.writestr(item, elf(0x4000))
+                if mode == "aligned":
+                    self.assertEqual(list(art.check_stored_lib_offsets(apk).values()),
+                                     [16384 * i for i in range(1, 6)])
+                else:
+                    with self.assertRaises(ValueError):
+                        art.check_stored_lib_offsets(apk)
+
     def test_loader_staging_fails_closed_and_replaces_stale_generic(self):
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)

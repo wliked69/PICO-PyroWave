@@ -30,7 +30,14 @@ vec2 light_foveated_uv(vec2 stereo_uv) {
     encoded.y = light_inverse_axis(eye_uv.y, ffe_p[0].y, ffe_c2.y, ffe_edge_ratio.y,
         ffe_p[0].w, ffe_p[1].y, ffe_p[1].w, ffe_p[2].y,
         ffe_p[2].w, ffe_p[3].y, ffe_p[3].w);
+#ifdef P4PW_VALID_RECT
+    // Trim padded texels before mirroring the right eye. Use only whole valid pixels.
+    vec2 texel = vec2(4.0, 2.0) * ffe_half_texel;
+    vec2 valid = floor(ffe_view_ratio / texel + 0.00001) * texel;
+    encoded = clamp(encoded * ffe_view_ratio, 0.5 * texel, valid - 0.5 * texel);
+#else
     encoded *= ffe_view_ratio;
+#endif
     if (view_idx == 1) encoded.x = 1.0 - encoded.x;
     vec2 result = vec2((encoded.x + float(view_idx)) * 0.5, encoded.y);
     // Bilinear sampling must never borrow the neighbouring eye at the seam.

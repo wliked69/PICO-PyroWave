@@ -259,6 +259,7 @@ int main(int argc, char **argv) {
         const char *e = getenv("PYROWAVE_3PLANE");
         return e && *e && *e != '0';
     }();
+    pyrowave_image plane_images[3] = {};
     ID3D11Texture2D *plane_tex[3] = {};
     ID3D11Texture2D *plane_staging[3] = {};
     if (three_plane) {
@@ -290,7 +291,7 @@ int main(int argc, char **argv) {
             pinfo.external_handle = (pyrowave_os_handle)h;
             pinfo.handle_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT;
             pinfo.image_create_info = &pi;
-            pyrowave_image pimg = nullptr;
+            pyrowave_image &pimg = plane_images[i];
             PW(pyrowave_image_create(&pinfo, &pimg));
             PW(pyrowave_image_get_image_view(pimg, VK_IMAGE_ASPECT_PLANE_0_BIT,
                                              VK_IMAGE_USAGE_SAMPLED_BIT, &buffers.planes[i]));
@@ -311,6 +312,11 @@ int main(int argc, char **argv) {
 
     pyrowave_encoder_create_info enc_info = {};
     enc_info.device = pyro;
+#ifdef P4PW_SYNTHETIC_ROI
+    // This build of the harness operates only on the fixed, synthetic PICO smoke chart.
+    if (width != 3840 || height != 1920 || !y4m.chroma444 || !three_plane) return 1;
+    enc_info.wavelet = PYROWAVE_WAVELET_CDF53;
+#endif
     enc_info.width = width;
     enc_info.height = height;
     enc_info.chroma = y4m.chroma444 ? PYROWAVE_CHROMA_SUBSAMPLING_444
@@ -449,12 +455,32 @@ int main(int argc, char **argv) {
             // compression metadata, so the layout mismatch shows up on chroma first.
             // The semaphore is VK_NULL_HANDLE ("no sync") because the D3D11 fence is CPU-waited
             // above; this operation is purely for the barrier, not for ordering.
-            pyrowave_gpu_external_reference ref = { pyro_img, VK_QUEUE_FAMILY_EXTERNAL };
+            pyrowave_gpu_external_reference refs[3] = {};
             pyrowave_gpu_sync_operation acquire = {};
-            acquire.images = &ref;
-            acquire.num_images = 1;
+            acquire.num_images = three_plane ? 3 : 1;
+            for (unsigned i = 0; i < acquire.num_images; ++i)
+                refs[i] = { three_plane ? plane_images[i] : pyro_img, VK_QUEUE_FAMILY_EXTERNAL };
+            acquire.images = refs;
             pyrowave_gpu_sync_operation release = acquire;
+#ifdef P4PW_SYNTHETIC_ROI
+            pyrowave_frame_roi_v1 roi{};
+            roi.struct_size = sizeof(roi);
+            roi.version = roi.geometry_id = roi.frame_seq = 1;
+            for (unsigned i = 0; i < 2; ++i) {
+                roi.grid[i] = 137;
+                roi.eye_coded[i] = 1920;
+                roi.aligned_center[i] = 1.f - 411.f / 2048.f;
+                roi.edge_ratio[i] = 1.5f;
+                roi.valid_extent[i] = (roi.aligned_center[i] + (1.f - roi.aligned_center[i]) / 1.5f) * 2048.f;
+                roi.protected_radius_xy[i] = i ? .25f : .28f;
+                roi.transition_xy[i] = .12f;
+            }
+            roi.chroma_hf_strength = .85f;
+            PW(pyrowave_encoder_encode_gpu_roi_v1(enc, &acquire, &release, &buffers, &rc,
+                getenv("P4PW_SYNTH_ROI") ? &roi : nullptr));
+#else
             PW(pyrowave_encoder_encode_gpu_synchronous(enc, &acquire, &release, &buffers, &rc));
+#endif
         }
 
         size_t num_packets = 0;
@@ -486,6 +512,7 @@ int main(int argc, char **argv) {
     }
 
     pyrowave_encoder_destroy(enc);
+    for (auto img : plane_images) if (img) pyrowave_image_destroy(img);
     pyrowave_image_destroy(pyro_img);
     pyrowave_device_destroy(pyro);
     return frames > 0 ? 0 : 1;
