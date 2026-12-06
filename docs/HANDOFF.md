@@ -3,6 +3,27 @@
 Prepared October 4, 2026, with dated updates below. Read [AGENTS.md](../AGENTS.md) first.
 Machine-specific state, raw captures, signing material and rollback snapshots stay outside this repo.
 
+## December 6: PICO Plan B — stereo correction and lighter presentation
+
+The owner reported video at 3840 per eye / Light / 800 Mbps on `064bad4`, but binocular
+strain and 22–26 FPS. The renderer now accepts the acknowledged per-frame geometry ID
+instead of the fixed handshake ID, keeps stale frames from replacing the current AHB
+lease, and applies the warp independently to both eyes. SteamVR receives validated
+eye-to-head cant and the same IPD/FOV; Windows composition preserves the submitted eye basis.
+
+The paired build enables layout 7 on capable Space Pro hardware, EGL image caching,
+GL fence-backed async copy and LOW Vulkan priority, with separate kill switches. Native
+sync FDs remain off. The runtime gets another listed 90 Hz request on stream start and
+refocus; effective cadence still comes from `xrWaitFrame`. Light stays the default;
+Balanced and Strong code 3328 and 3072 per eye at a 3840 expanded extent. PWS2 parks
+Windows pacing waits over 700 µs; at 800 Mbps normal 32-packet intervals are shorter.
+
+Offline: 258 Python tests and 109 subtests, pinned patch replay, 268 Rust tests (two
+ignored), and whitespace checks passed. The worst CPU-model warp round trip was 0.068237
+pixel. No install, driver registration or live A/B was performed. Next: use the matched
+APK and Windows bundle to verify binocular comfort, layout/refresh readback, fresh FPS
+and CPU usage. See [Phase B](PICO-PHASE-B.md#plan-b-binocular-correction-and-lower-overhead-presentation).
+
 ## December 6: PICO DFE zero video frames (server only)
 
 At 3840 × 3840 per eye, Light DFE/800 Mbps/Off, the encoder produced its first frame on

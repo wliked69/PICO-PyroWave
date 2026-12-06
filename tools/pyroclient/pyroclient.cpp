@@ -8,6 +8,7 @@
 #include <strings.h>
 #include "release_fence_registry.h"
 #include "prerecord_state.h"
+#include "present_policy.h"
 #include <string>
 #include <thread>
 #include <utility>
@@ -120,6 +121,8 @@ struct pyroclient {
     VkDeviceQueueCreateInfo queue_infos[2]{};
     VkDeviceQueueGlobalPriorityCreateInfoKHR lpac_global_priority{};
     bool pico_baseline = false;
+    bool pico_space_pro = false;
+    bool swan_fast_path = false;
     bool lpac_requested = false;
     bool lpac = false; // decode + RGBA conversion submit on the compute-only LOW (LPAC) queue
     VkPhysicalDeviceVulkan13Features f13{};
@@ -169,12 +172,9 @@ struct pyroclient {
     uint32_t max_image_dim_2d = 0;
     // Source dimensions are capped by the 14-bit sequence header before any math.
     // Divide before multiplying to match the shader quad layout.
-    static constexpr uint32_t packed_width(uint32_t w, bool full, bool pairs) {
-        return full ? w / 2 * 3 : pairs ? w / 4 * 3 : w;
-    }
-    uint32_t present_width() const { return packed_width(width, present_444, chroma_pairs); }
+    uint32_t present_width() const { return q3pw::packed_width(width, present_444, chroma_pairs); }
     bool fits_image(uint32_t w, uint32_t h) const {
-        return w && h && w <= max_image_dim_2d && h <= max_image_dim_2d;
+        return q3pw::fits_image(w, h, max_image_dim_2d);
     }
 
     // Conversion pass.
@@ -235,14 +235,13 @@ struct pyroclient {
     bool create_fuse_color();
     void destroy_fuse_color();
     bool create_slot(Slot &s);
+    void destroy_slot(Slot &s);
     bool record_and_submit(Slot &s, pyroclient_frame_info *info, int *ready_fd = nullptr, bool defer_finish = false);
     bool finish_pending(pyroclient_frame_info *info);
     void destroy();
 };
 
-static_assert(pyroclient::packed_width(11008, true, false) == 16512);
-static_assert(pyroclient::packed_width(10304, true, false) == 15456);
-static_assert(pyroclient::packed_width(11008, false, true) == 8256);
+static_assert(q3pw::packed_width(11008, false, true) == 8256);
 
 bool pyroclient::create_device() {
     app_info = { VK_STRUCTURE_TYPE_APPLICATION_INFO };
@@ -297,6 +296,7 @@ bool pyroclient::create_device() {
 
     // Facts the Adreno tuning work needs from the device, logged once per decoder. No GPU work.
     std::vector<LpacFamily> lpac_families(fc);
+    uint32_t subgroup_size = 0;
     {
         VkPhysicalDeviceVulkan13Properties p13 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES };
         VkPhysicalDeviceVulkan12Properties p12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES };
@@ -306,6 +306,7 @@ bool pyroclient::create_device() {
         if (props.apiVersion >= VK_API_VERSION_1_2) p11.pNext = &p12;
         if (props.apiVersion >= VK_API_VERSION_1_3) p12.pNext = &p13;
         vkGetPhysicalDeviceProperties2(gpu, &p2);
+        subgroup_size = p11.subgroupSize;
         // Adreno's driverInfo spans several lines; keep the tagged line whole for log filters.
         for (char &ch : p12.driverInfo) if (ch == '\n' || ch == '\r') ch = ' ';
         LOGI("[Q3PW_GPU_CAPS] api=%u.%u driver=%s/%s subgroup=%u min=%u max=%u sized_stages=0x%x shared=%u max_image_dim_2d=%u ts_period=%.3f",
@@ -358,6 +359,8 @@ bool pyroclient::create_device() {
     f2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
     f2.pNext = &f11; f11.pNext = &f12; f12.pNext = &f13;
     vkGetPhysicalDeviceFeatures2(gpu, &f2);   // enable exactly what the driver has
+    swan_fast_path = pico_space_pro && props.vendorID == 0x5143
+        && props.apiVersion >= VK_API_VERSION_1_3 && subgroup_size >= 64 && f12.shaderFloat16;
     device_info = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
     device_info.pNext = &f2;
     device_info.queueCreateInfoCount = lpac ? 2 : 1;
@@ -390,7 +393,8 @@ bool pyroclient::create_device() {
     // preempt decode instead of queueing behind it. With LPAC the decode queue is
     // a separate LOW compute-only queue and the unused graphics queue keeps default.
     const bool low_priority_requested = low_queue_priority;
-    const char *priority_extension = low_priority_requested || lpac ? priority_extension_available : nullptr;
+    const bool graphics_low = low_priority_requested && lpac_families[graphics_family].low_priority != 0;
+    const char *priority_extension = graphics_low || lpac ? priority_extension_available : nullptr;
     const auto apply_graphics_priority = [&](bool low) {
         if (low) {
             queue_global_priority = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR };
@@ -398,7 +402,7 @@ bool pyroclient::create_device() {
         }
         queue_info.pNext = low ? &queue_global_priority : nullptr;
     };
-    apply_graphics_priority(priority_extension && low_priority_requested && !lpac);
+    apply_graphics_priority(priority_extension && graphics_low && !lpac);
     if (priority_extension) device_extensions.push_back(priority_extension);
     device_info.enabledExtensionCount = uint32_t(device_extensions.size());
     device_info.ppEnabledExtensionNames = device_extensions.data();
@@ -407,7 +411,7 @@ bool pyroclient::create_device() {
         LOGE("[Q3PW_LPAC] LOW compute-only queue rejected (%d); existing queue", created);
         lpac = false;
         device_info.queueCreateInfoCount = 1;
-        if (!low_priority_requested) {
+        if (!graphics_low) {
             device_extensions.pop_back();
             device_info.enabledExtensionCount = uint32_t(device_extensions.size());
             device_info.ppEnabledExtensionNames = device_extensions.data();
@@ -565,8 +569,8 @@ bool pyroclient::create_planes() {
         if (pyrowave_decoder_set_haar32(decoder, mode) == PYROWAVE_SUCCESS) haar32_mode = mode;
     cdf53v2_mode = 0;
     // 4:4:4 asks for mode 7 instead of 5-6 (which the decoder refuses for 4:4:4) and falls to mode 3.
-    const int cdf53v2_max = cdf53v2_requested >= 5 && (!full_range || chroma_filter) ? 4
-                          : cdf53v2_requested >= 5 && chroma444 ? 7 : cdf53v2_requested;
+    const int cdf53v2_max = q3pw::cdf53v2_mode_limit(cdf53v2_requested, chroma444, full_range,
+                                                    chroma_filter, width, height, max_image_dim_2d);
     for (int mode = legall53 ? cdf53v2_max : 0; mode > 0 && !cdf53v2_mode; mode--)
         if (pyrowave_decoder_set_cdf53v2(decoder, mode) == PYROWAVE_SUCCESS) cdf53v2_mode = mode;
     packed_luma = haar32_mode >= 3 || cdf53v2_mode >= 2;
@@ -1264,6 +1268,17 @@ bool pyroclient::finish_pending(pyroclient_frame_info *info) {
     return true;
 }
 
+void pyroclient::destroy_slot(Slot &s) {
+    if (s.release_registered) release_registry.remove(s.ahb);
+    if (s.released) vkDestroySemaphore(device, s.released, nullptr);
+    if (s.framebuffer) vkDestroyFramebuffer(device, s.framebuffer, nullptr);
+    if (s.view) vkDestroyImageView(device, s.view, nullptr);
+    if (s.image) vkDestroyImage(device, s.image, nullptr);
+    if (s.memory) vkFreeMemory(device, s.memory, nullptr);
+    if (s.ahb) AHardwareBuffer_release(s.ahb);
+    s = Slot{};
+}
+
 void pyroclient::destroy() {
     if (device) vkDeviceWaitIdle(device);
     // B has never been submitted. Reset its borrowed command before Granite can
@@ -1274,15 +1289,7 @@ void pyroclient::destroy() {
     }
     if (ready_semaphore) vkDestroySemaphore(device, ready_semaphore, nullptr);
     if (decoder) pyrowave_decoder_destroy(decoder);
-    for (Slot &s : ring) {
-        if (s.release_registered) release_registry.remove(s.ahb);
-        if (s.released) vkDestroySemaphore(device, s.released, nullptr);
-        if (s.framebuffer) vkDestroyFramebuffer(device, s.framebuffer, nullptr);
-        if (s.view) vkDestroyImageView(device, s.view, nullptr);
-        if (s.image) vkDestroyImage(device, s.image, nullptr);
-        if (s.memory) vkFreeMemory(device, s.memory, nullptr);
-        if (s.ahb) AHardwareBuffer_release(s.ahb);
-    }
+    for (Slot &s : ring) destroy_slot(s);
     auto killPlane = [&](Plane &p) {
         if (p.view) vkDestroyImageView(device, p.view, nullptr);
         if (p.image) vkDestroyImage(device, p.image, nullptr);
@@ -1355,7 +1362,14 @@ extern "C" pyroclient *pyroclient_create_prioritized(uint32_t width, uint32_t he
     char vendor[PROP_VALUE_MAX] = {};
     __system_property_get("ro.product.manufacturer", vendor);
     c->pico_baseline = strcasecmp(vendor, "pico") == 0;
-    c->low_queue_priority = !c->pico_baseline && low_queue_priority != 0;
+    if (c->pico_baseline) {
+        for (const char *property : {"ro.product.model", "ro.product.device", "ro.product.name"}) {
+            char value[PROP_VALUE_MAX] = {};
+            __system_property_get(property, value);
+            c->pico_space_pro |= !strcasecmp(value, "swan") || !strcasecmp(value, "b3110");
+        }
+    }
+    c->low_queue_priority = low_queue_priority != 0;
     char lpac_prop[PROP_VALUE_MAX] = {};
     c->lpac_requested = !c->pico_baseline && __system_property_get("debug.q3pw.lpac", lpac_prop) > 0 && !strcmp(lpac_prop, "1");
     char stage_prop[PROP_VALUE_MAX] = {};
@@ -1368,6 +1382,7 @@ extern "C" pyroclient *pyroclient_create_prioritized(uint32_t width, uint32_t he
     LOGI("[Q3PW_CHROMA_FILTER] requested=%s applied=%d", chroma_prop[0] ? chroma_prop : "unset", c->chroma_filter);
     char fuse_prop[PROP_VALUE_MAX] = {};
     __system_property_get("debug.q3pw.fuse_color", fuse_prop);
+    int cdf53v2_override = -1;
     {
         // Multilevel Haar (docs/HAAR32.md), default mode 6 since .118 (paired chroma,
         // docs/PRESENT-YCBCR.md), which steps down to mode 4 where it cannot apply; "0" to "8" selects
@@ -1384,7 +1399,7 @@ extern "C" pyroclient *pyroclient_create_prioritized(uint32_t width, uint32_t he
         char v2_prop[PROP_VALUE_MAX] = {};
         const bool explicit_v2 = __system_property_get("debug.q3pw.cdf53v2", v2_prop) > 0 &&
                                  v2_prop[0] >= '0' && v2_prop[0] <= '7' && !v2_prop[1];
-        c->cdf53v2_requested = explicit_v2 ? v2_prop[0] - '0' : 6;
+        if (explicit_v2) cdf53v2_override = v2_prop[0] - '0';
         // A/B only: debug.q3pw.packed_levels "2" keeps the quad-packed layout to levels 0-1 (default
         // levels 0-3) for haar32 mode 2-3 and Decoder V2 mode 3.
         char packed_prop[PROP_VALUE_MAX] = {};
@@ -1399,14 +1414,16 @@ extern "C" pyroclient *pyroclient_create_prioritized(uint32_t width, uint32_t he
         LOGI("[Q3PW_PACKED_LEVELS] %s", packed_prop[0] ? packed_prop : "default");
     }
     if (c->pico_baseline) {
-        // Start with the generic compute decoder, RGBA presentation and synchronous completion.
-        // A matching SoC name does not establish Quest subgroup/queue behaviour on this runtime.
-        c->haar32_requested = c->cdf53v2_requested = 0;
+        // Keep a three-slot ring and CPU-verified decode. No vendor native
+        // sync_fds, LPAC or experimental Haar paths on PICO.
+        c->haar32_requested = 0;
         ring_size = 3;
-        LOGI("[P4PW_FRAME] native_baseline=generic ring=3 lpac=off ready_fd=off release_fd=off");
+        LOGI("[P4PW_FRAME] native_swan=%d ring=3 lpac=off ready_fd=off release_fd=off", c->pico_space_pro);
     }
     c->ring.resize(ring_size < 2 ? 2 : ring_size);
-    if (!c->create_device() || !c->create_planes() || !c->create_convert()) { c->destroy(); delete c; return nullptr; }
+    if (!c->create_device()) { c->destroy(); delete c; return nullptr; }
+    c->cdf53v2_requested = q3pw::cdf53v2_request(cdf53v2_override, c->pico_baseline, c->swan_fast_path);
+    if (!c->create_planes() || !c->create_convert()) { c->destroy(); delete c; return nullptr; }
 
     // Does this driver take STORAGE usage on an imported AHB image? Ask before creating the ring.
     {
@@ -1494,14 +1511,15 @@ extern "C" pyroclient *pyroclient_create_prioritized(uint32_t width, uint32_t he
             LOGI("[Q3PW_DEQUANT_HAAR] requested=1 active=%d (%s)", !strcmp(result, "applied") ? 1 : 0, result);
         }
     }
+    bool packed_ring = false;
     if (c->haar32_mode >= 5 || c->cdf53v2_mode >= 5) {
         const bool packed444 = c->haar32_mode >= 7 || c->cdf53v2_mode == 7;
         const bool pairs = c->haar32_mode == 6 || c->haar32_mode == 8 || c->cdf53v2_mode == 6;
-        const uint32_t pw = c->packed_width(width, packed444, pairs), ph = height / 2;
+        const uint32_t pw = q3pw::packed_width(width, packed444, pairs), ph = height / 2;
         // An allowed SBS image can still exceed the limit when 4:4:4 is packed:
         // 11008x5504 -> 16512x2752 on a device whose maximum is 16384.
         const char *reason = !c->fits_image(pw, ph) ? "packed extent exceeds Vulkan limit"
-            : !c->storage_on_ahb ? "no storage on AHB" : c->fuse_color ? "fused colour" : nullptr;
+            : c->fuse_color ? "fused colour" : nullptr;
         if (!reason) {
             VkPhysicalDeviceExternalImageFormatInfo ext = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO };
             ext.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
@@ -1519,6 +1537,19 @@ extern "C" pyroclient *pyroclient_create_prioritized(uint32_t width, uint32_t he
                 reason = "packed extent/usage not importable";
             }
         }
+        if (!reason) {
+            c->present_ycbcr = true;
+            c->chroma_pairs = pairs;
+            c->present_444 = packed444;
+            packed_ring = std::all_of(c->ring.begin(), c->ring.end(), [&](Slot &s) { return c->create_slot(s); });
+            if (!packed_ring) {
+                // An extent can fit the advertised format but fail actual
+                // gralloc/Vulkan import. Nothing has been submitted or shared yet.
+                for (Slot &s : c->ring) c->destroy_slot(s);
+                c->present_ycbcr = c->chroma_pairs = c->present_444 = false;
+                reason = "packed ring allocation/import failed";
+            }
+        }
         if (reason) {
             // Likewise allocated planes: mode 3 for 444 and mode 4 for 420. Renegotiate
             // the per-decoder output before allocating any AHB.
@@ -1530,15 +1561,11 @@ extern "C" pyroclient *pyroclient_create_prioritized(uint32_t width, uint32_t he
             (haar ? c->haar32_mode : c->cdf53v2_mode) = fallback;
             LOGI("[Q3PW_PRESENT_YCBCR] packed=%ux%u limit=%u fallback_rgba=%ux%u (%s)",
                 pw, ph, c->max_image_dim_2d, width, height, reason);
-        } else {
-            c->present_ycbcr = true;
-            c->chroma_pairs = pairs;
-            c->present_444 = packed444;
         }
         LOGI("[Q3PW_PRESENT_YCBCR] active=%d chroma_pairs=%d chroma444=%d (%s)", c->present_ycbcr ? 1 : 0,
              c->chroma_pairs ? 1 : 0, c->present_444 ? 1 : 0, reason ? reason : "applied");
     }
-    if (!c->storage_on_ahb) {
+    if (!packed_ring && !c->storage_on_ahb) {
         if (!create_plain_image(c->gpu, c->device, VK_FORMAT_R8G8B8A8_UNORM, width, height,
                                 VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, c->scratch)) { c->destroy(); delete c; return nullptr; }
         VkDescriptorSetAllocateInfo sa = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
@@ -1546,8 +1573,9 @@ extern "C" pyroclient *pyroclient_create_prioritized(uint32_t width, uint32_t he
         if (vkAllocateDescriptorSets(c->device, &sa, &c->scratch_set) != VK_SUCCESS) { c->destroy(); delete c; return nullptr; }
         write_set(c->device, c->sampler, c->planes, c->scratch.view, c->scratch_set);
     }
-    for (Slot &s : c->ring)
-        if (!c->create_slot(s)) { c->destroy(); delete c; return nullptr; }
+    if (!packed_ring)
+        for (Slot &s : c->ring)
+            if (!c->create_slot(s)) { c->destroy(); delete c; return nullptr; }
     LOGI("ready: %ux%u %s %s range, ring %zu", width, height, chroma444 ? "4:4:4" : "4:2:0", full_range ? "full" : "limited", c->ring.size());
     return c;
 }

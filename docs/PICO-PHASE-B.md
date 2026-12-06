@@ -7,13 +7,65 @@ OpenXR runtime, panel, access point or human observer.
 | Mode (90 Hz requested) | Transport | Gaze / image |
 |---|---|---|
 | Static 700 / 600 Mbps | Legacy Wi-Fi UDP; target codec rate | No gaze, 4:4:4 / 4:2:0 |
-| DFE 100–4000 Mbps fixed; 500 / 650 / 800 shortcuts | PWS2, **IP wire cap** | Full BT.709 4:4:4, CDF 5/3, Light; 2048 × 2048 expanded per eye in the baseline presets |
+| DFE 100–4000 Mbps fixed; 500 / 650 / 800 shortcuts | PWS2, **IP wire cap** | Full BT.709 4:4:4, CDF 5/3; Light by default, Balanced/Strong optional |
 
 A fresh install still defaults to static 700. On the same trusted private LAN, pair the two ends
 and explicitly apply a DFE profile in the **headset** settings menu. Choosing the server preset
 alone is not consent to gaze transmission. No eye extension, unsupported hardware, permission
 denial/revocation or a background session must not prevent video. Reselecting a preset never
 loops the permission dialog. After denial, permission can be granted in Android's app settings.
+
+## Plan B: binocular correction and lower-overhead presentation
+
+On `064bad4`, the owner got video at 3840 per eye / Light / 800 Mbps without PWS2 drops
+or fence stops, but reported off-centre double vision. The decoder could be at geometry
+ID 2 while both eyes still applied the zero-shift inverse from handshake ID 1. The
+client now validates PDF1 against the acknowledged epoch/ID **before** replacing the
+AHB lease, then updates both eyes' inverse and the staging uniform from that frame.
+The right eye mirrors X once in each direction; GLES inverts Y at the draw. Both paths
+keep the coded extent independent of the output swapchain clamp, and only read valid texels.
+The packed path uses the same coordinates for bilinear luma and full-resolution nearest
+Cb/Cr, with no cross-eye or padding taps. A clamped swapchain needs just one packed draw
+per eye instead of repeated scissors with identical filters.
+
+The PC combines IPD and validated, normalized VIEW-space eye rotations into SteamVR's
+eye-to-head transforms and keeps the FOVs from the same locate. The Windows compositor
+does not reapply cant to a game image already rendered in that eye's basis. With identity
+rotations the previous transform remains. No PDF1/PWS2 wire fields were added.
+
+On Space Pro, full-range CDF 5/3 4:4:4 with the supported Adreno capabilities defaults to
+Decoder V2 layout 7. The three packed AHBs are 75% of the size of the RGBA8 ring at equal
+dimensions, before driver alignment, and the Vulkan RGBA conversion pass is skipped.
+If the extent, format usage or actual allocation/import is rejected, the decoder can
+use mode 3 plus RGBA8 instead. EGL image caching and GL fence + flush eye copy default
+on; decode still waits on its CPU-visible Vulkan fence before publishing. The GL fence
+must complete before the next lease is taken; decoder replacement and teardown drain it.
+LOW graphics-queue priority is requested and falls back to default if unavailable.
+Native `ready_fd` and `release_fd` stay disabled on PICO.
+
+For A/B tests, change one property and reconnect: `debug.q3pw.cdf53v2=0` (generic
+decoder), `debug.q3pw.image_cache=0`, `debug.q3pw.async_eye_copy=0`, or
+`debug.q3pw.decode_priority=default`. A return from `xrRequestDisplayRefreshRateFB`
+is not proof of 90 Hz. The client re-requests a runtime-listed negotiated 90 Hz on
+stream start/reconnect and focus return. Use `[P4PW_XR] predictedDisplayPeriod_ns` to
+distinguish ~11,111,111 ns (90 Hz) from ~13,888,889 ns (72 Hz).
+
+### Select a DFE profile
+
+Keep **Light** for the default. Select **Settings → Peripheral encoding profile** for
+**Balanced** or **Strong**, then restart SteamVR and reconnect. Both axes follow the
+gaze grid; a missing sample still falls back to the straight-ahead projection. Presets
+continue to select Light. These are coded sizes, not measured image quality or FPS.
+
+| Profile | Nominal centre / edge, both axes | Coded per eye (3840 × 3840 expanded) | Fewer coded pixels |
+|---|---|---:|---:|
+| Light | 80% / 1.50× | 3584 × 3584 | 12.9% |
+| Balanced | 68% / 1.75× | 3328 × 3328 | 24.9% |
+| Strong | 60% / 2.00× | 3072 × 3072 | 36.0% |
+
+All coded axes align to 32. Balanced rounds its shift grid up to an even step count so
+the valid extent is a whole pixel (three pixels saved per two steps). The D3D11 encoder
+and handshake derive the same extents; the client uses that grid without re-snapping.
 
 ### Set a custom DFE bitrate
 
@@ -156,9 +208,10 @@ size-dependent reduction of the configured wire cap is required to negotiate the
   viewport, and staging uses the coded eye extent. Valid texel centres exclude padding and
   the other eye. A runtime allocation rejection returns to the lobby.
 * On a device with a 16384-pixel Vulkan limit, the packed 4:4:4 output of 11008 × 5504 would be
-  16512 × 2752. The bridge checks that extent before AHB allocation and uses ordinary RGBA8
-  (11008 × 5504) instead. PICO's generic RGBA path remains the default. The checks do not
-  promise the device has enough memory for every supported extent.
+  16512 × 2752. The bridge checks that extent before AHB allocation and uses mode 3 with
+  RGBA8 (11008 × 5504) instead. 7168 × 3584, 7680 × 3840, and 10304 × 5152 use packed
+  extents of 10752 × 1792, 11520 × 1920, and 15456 × 2576 respectively if usage/import
+  is supported. The checks do not promise enough device memory for every extent.
 * 11008 and 10304 fit both D3D11's 2D limit and the 14-bit PyroWave sequence width. The old
   GPU RDO packed a block index into 16 bits; it now derives the full index from its bucket
   slot. The rate-control prefix scan also omitted the stride at 256 groups of four
@@ -209,9 +262,20 @@ stale queued frames are separate rejections. PDF1/PWS2 and the existing Phase B 
 
 The old send loop also discarded its next-batch timestamp and aborted at the first transient
 socket error. It now waits at each 32-datagram boundary, charges actual IP bytes and checks the
-22.222 ms deadline from enqueue. It yields and uses a short spin tail rather than a sub-ms
-Windows sleep. `WouldBlock` and `Interrupted` retry the same datagram only until the deadline;
-short writes and other socket errors are counted separately.
+22.222 ms deadline from enqueue. On Windows, waits above 700 µs use a thread-local
+[high-resolution waitable timer](https://learn.microsoft.com/windows/win32/api/synchapi/nf-synchapi-createwaitabletimerexw)
+leaving a 350 µs tail; shorter waits and timer failures still yield/spin. It does not
+change global timer resolution. The sender rechecks admission after a late wake instead
+of sending a catch-up burst. A full batch at 800 Mbps / IPv4 / MTU 1500 is only ~492 µs
+before send work, so this change does not by itself remove the busy tail at that cap.
+`WouldBlock` and `Interrupted` retry the same datagram only until the deadline; short
+writes and other socket errors are counted separately.
+
+An offline Windows A/B/B/A wait-loop probe (1200 waits per arm, no sockets) used about
+0.52 million thread cycles per 1.2 ms wait with the timer vs 5.57–5.63 million with
+yield/spin. Timer wake overshoot was 322–324 µs at p95; one wait timed out and the
+next wait still armed. At 492 µs the timer did not arm and cycle counts were unchanged.
+These numbers are not a live sender CPU or packet-pacing measurement.
 
 `[P4PW_PWS2] first_frame_sent=true` fires once per connection after the socket accepts all
 datagrams in a frame. It does not prove headset delivery. One-second `[P4PW_FRAME]` reports
@@ -219,8 +283,11 @@ include plan rejections, stale/unconfigured geometry, deadline drops, retry and 
 counts, and the active geometry ID. Repeated drops with no completed send get a warning at
 most every two seconds. These logs include no peer addresses or eye/pose samples. The offline
 regression covers geometry 1 → 2 → 3, byte-exact CRC-32C reassembly with the original handshake,
-and injected pacing, backpressure and failures. Next live check: repeat the same 800 Mbps run
-on the existing APK and verify complete decode and genuinely fresh presentation.
+and injected pacing, backpressure and failures. Next live check on the paired build:
+repeat the 800 Mbps run at Light, check near and far binocular alignment while wearing
+the headset and confirm layout 7, display period, genuine fresh presentation, copy/fence
+times, GPU clocks/temperature and sender CPU. Compare the kill switches and stronger
+profiles separately. A build or short screen cannot establish sustained play or optical latency.
 
 ### Reproduce the high-resolution host check
 

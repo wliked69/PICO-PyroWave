@@ -12,10 +12,10 @@ SERVER = Path("alvr/server_openvr/cpp/platform/win32")
 SOURCE = Path(__file__).with_name("pico_fence_wait_test.cpp").resolve()
 
 
-def compile_command(include, binary):
+def compile_command(include, binary, source=SOURCE):
     if os.name == "nt":
         flags = ["cl.exe", "/nologo", "/std:c++17", "/EHsc", "/W4", "/WX",
-                 f"/I{include}", str(SOURCE), f"/Fe:{binary}"]
+                 f"/I{include}", str(source), f"/Fe:{binary}"]
         if shutil.which("cl.exe") and os.getenv("VCToolsInstallDir"):
             return flags
         vs = Path(os.getenv("P4PW_VS") or REPO.parent / "tools/VS2022BuildTools")
@@ -25,7 +25,7 @@ def compile_command(include, binary):
     cxx = shutil.which("c++") or shutil.which("clang++")
     if not cxx:
         pytest.skip("C++17 compiler not available (on Windows, use an MSVC developer prompt)")
-    return [cxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", include, SOURCE, "-o", binary]
+    return [cxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", include, source, "-o", binary]
 
 
 def test_pico_fence_wait_policy(tmp_path):

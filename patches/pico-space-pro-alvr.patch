@@ -9,7 +9,7 @@ index 7b7713162e92869749ee1c3e9f508e091e9c7070..691fec151a17092e007ce673e560244b
 +[target.aarch64-linux-android]
 +rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]
 diff --git a/Cargo.lock b/Cargo.lock
-index 7c26ce58cc9d7fae942cad38a7e7361b4ffcd901..819a3c87e4d4ee0e40b362b957238e567453096f 100644
+index 7c26ce58cc9d7fae942cad38a7e7361b4ffcd901..3387a5eed26c5bf94e4c54ca28df810751503530 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -336,6 +336,7 @@ name = "alvr_graphics"
@@ -20,6 +20,14 @@ index 7c26ce58cc9d7fae942cad38a7e7361b4ffcd901..819a3c87e4d4ee0e40b362b957238e56
   "alvr_session",
   "glow",
   "glyph_brush_layout",
+@@ -420,6 +421,7 @@ dependencies = [
+  "tokio",
+  "tokio-tungstenite",
+  "tokio-util",
++ "windows-sys 0.59.0",
+ ]
+ 
+ [[package]]
 diff --git a/alvr/adb/src/lib.rs b/alvr/adb/src/lib.rs
 index 4e4d289e7b4e56c91b78924782b6e46eac6e7e6e..debd0a547adee6caa0a93c6769e7a53a216864c6 100644
 --- a/alvr/adb/src/lib.rs
@@ -247,7 +255,7 @@ index bcdaee48f2f4317a8f6d162dc41e918a873765f1..b30fdfc580b20974694cb636c7d5872f
          ctx.end_stream();
  
 diff --git a/alvr/client_core/src/lib.rs b/alvr/client_core/src/lib.rs
-index 948d681c56be82ebb8d31198b88e7308f8405a43..2a0e256cdd496cda5a656ee43beaf3b68cb62b09 100644
+index 948d681c56be82ebb8d31198b88e7308f8405a43..ef8ed0c62206502c09c109e13d7866c3241ee83b 100644
 --- a/alvr/client_core/src/lib.rs
 +++ b/alvr/client_core/src/lib.rs
 @@ -79,23 +79,6 @@ pub struct ClientCapabilities {
@@ -285,7 +293,7 @@ index 948d681c56be82ebb8d31198b88e7308f8405a43..2a0e256cdd496cda5a656ee43beaf3b6
          if let Some(sender) = &mut *self.connection_context.control_sender.lock() {
              sender
                  .send(&alvr_packets::encode_reserved_client_control_packet(
-@@ -315,12 +302,31 @@ impl ClientCoreContext {
+@@ -315,12 +302,58 @@ impl ClientCoreContext {
          }
      }
  
@@ -295,15 +303,42 @@ index 948d681c56be82ebb8d31198b88e7308f8405a43..2a0e256cdd496cda5a656ee43beaf3b6
 +    }
 +    pub fn invalidate_dfe_views(&self){self.connection_context.acknowledged.store(0,std::sync::atomic::Ordering::Release);}
 +    pub fn dfe_view_id(&self)->u32{self.connection_context.acknowledged.load(std::sync::atomic::Ordering::Acquire)}
-+    pub fn dfe_views(&self,fov:[alvr_common::Fov;2],rot:[[f32;4];2])->Option<u32>{
++    pub fn dfe_views(&self, views: [ViewParams; 2]) -> Option<u32> {
 +        use std::sync::atomic::Ordering;
-+        let ctx=&self.connection_context;let s=(*ctx.dfe_stream.lock())?;
-+        let mut sender=ctx.control_sender.lock();let tx=sender.as_mut()?;
-+        let id=ctx.geometry.fetch_add(1,Ordering::AcqRel).wrapping_add(1);
-+        if id==0{return None}
-+        ctx.acknowledged.store(0,Ordering::Release);
-+        tx.send(&ClientControlPacket::ViewsConfigV2{epoch:s.epoch,views:alvr_packets::dfe::ViewsConfigV2{
-+            geometry_id:id,space_epoch:id,fov,head_from_eye_rot:rot}}).ok()?;Some(id)
++        let fov = views.map(|view| view.fov);
++        let ipd_m = views[0].pose.position.distance(views[1].pose.position);
++        let mut optics = alvr_packets::dfe::ViewsConfigV2 {
++            geometry_id: 0,
++            space_epoch: 0,
++            fov,
++            head_from_eye_rot: views.map(|view| view.pose.orientation.to_array()),
++        };
++        // Do not invalidate an acknowledged grid for an invalid runtime locate.
++        let rotations = optics.orientations()?;
++        optics.project(alvr_common::glam::Vec3::NEG_Z)?;
++        if !(0.001..=0.15).contains(&ipd_m) {
++            return None;
++        }
++        let views = std::array::from_fn(|i| ViewParams {
++            pose: Pose { orientation: rotations[i], ..views[i].pose },
++            fov: views[i].fov,
++        });
++        let ctx = &self.connection_context;
++        let s = (*ctx.dfe_stream.lock())?;
++        let mut sender = ctx.control_sender.lock();
++        let tx = sender.as_mut()?;
++        let id = ctx.geometry.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
++        if id == 0 { return None; }
++        optics.geometry_id = id;
++        optics.space_epoch = id;
++        optics.head_from_eye_rot = rotations.map(|q| q.to_array());
++        ctx.acknowledged.store(0, Ordering::Release);
++        *ctx.view_params.write() = views;
++        // Keep the reliable wire formats unchanged. Stage the IPD immediately
++        // before the V2 optics, from the same VIEW-space locate.
++        tx.send(&ClientControlPacket::ViewsConfig(ViewsConfig { fov, ipd_m })).ok()?;
++        tx.send(&ClientControlPacket::ViewsConfigV2 { epoch: s.epoch, views: optics }).ok()?;
++        Some(id)
 +    }
 +    pub fn send_tracking(&self, poll_timestamp:Duration,device_motions:Vec<(u64,DeviceMotion)>,hand_skeletons:[Option<[Pose;26]>;2],face_data:FaceData){
 +        self.send_tracking_v2(poll_timestamp,device_motions,hand_skeletons,face_data,None)
@@ -318,7 +353,7 @@ index 948d681c56be82ebb8d31198b88e7308f8405a43..2a0e256cdd496cda5a656ee43beaf3b6
      ) {
          dbg_client_core!("send_tracking");
  
-@@ -397,6 +403,7 @@ impl ClientCoreContext {
+@@ -397,6 +430,7 @@ impl ClientCoreContext {
          if let Some(sender) = &mut *self.connection_context.tracking_sender.lock() {
              sender
                  .send_header(&Tracking {
@@ -326,7 +361,7 @@ index 948d681c56be82ebb8d31198b88e7308f8405a43..2a0e256cdd496cda5a656ee43beaf3b6
                      target_timestamp: reported_timestamp,
                      device_motions,
                      hand_skeletons,
-@@ -454,24 +461,6 @@ impl ClientCoreContext {
+@@ -454,24 +488,6 @@ impl ClientCoreContext {
          *self.connection_context.state.write() = ConnectionState::Disconnecting;
      }
  
@@ -728,7 +763,7 @@ index dde29cbc92c02e2ee02b174c33fdc6c7dabf8ef8..35352830cd58d5f8e65e85a600031066
      }
  }
 diff --git a/alvr/client_core/src/video_decoder/mod.rs b/alvr/client_core/src/video_decoder/mod.rs
-index ede26d5c01b2bb815de16606c06bbf1719bfad40..ae366c1f308a4f511bb690abb720f7459aaa7fb7 100644
+index ede26d5c01b2bb815de16606c06bbf1719bfad40..ed183d595aa6abb661acdb105acdf38651eeea64 100644
 --- a/alvr/client_core/src/video_decoder/mod.rs
 +++ b/alvr/client_core/src/video_decoder/mod.rs
 @@ -37,13 +37,13 @@ impl PyroWaveConfig {
@@ -851,17 +886,24 @@ index ede26d5c01b2bb815de16606c06bbf1719bfad40..ae366c1f308a4f511bb690abb720f745
          #[cfg(unix)]
          { state.ready_fds.replace_pending(None); }
          true
-@@ -378,7 +396,8 @@ impl FrameSlot {
+@@ -378,20 +396,25 @@ impl FrameSlot {
          state.freshness.ready_active = ready_active;
          out
      }
 -    pub fn take(&self) -> Option<(Duration, usize)> {
 +    pub fn take(&self) -> Option<(Duration, usize)> {self.take_ready().map(|f|(f.pose_ts,f.lease as usize))}
 +    fn take_ready(&self) -> Option<ReadyFrame> {
++        self.take_ready_if(|_| true)
++    }
++
++    fn take_ready_if(&self, accept: impl Fn(Option<alvr_packets::dfe::DfeFrameMetaV1>) -> bool) -> Option<ReadyFrame> {
          let mut state = self.inner.lock();
          if let Some(held) = state.held.take() {
              let age = held.published_at.elapsed();
-@@ -388,10 +407,10 @@ impl FrameSlot {
+-            if state.hold.is_some_and(|limit| age <= limit) {
++            if state.hold.is_some_and(|limit| age <= limit) && accept(held.meta.dfe) {
+                 state.freshness.taken += 1;
+                 state.freshness.margin[freshness_bucket(age)] += 1;
                  crate::frame_trace::record(b'T', held.frame.0.as_nanos() as u64, age.as_micros() as i64, 1);
                  if held.was_late { state.freshness.late_taken += 1; }
                  state.leased = held.frame.1;
@@ -874,7 +916,27 @@ index ede26d5c01b2bb815de16606c06bbf1719bfad40..ae366c1f308a4f511bb690abb720f745
              }
              crate::frame_trace::record(b'X', held.frame.0.as_nanos() as u64, 0, 1);
              state.superseded += 1;
-@@ -415,12 +434,11 @@ impl FrameSlot {
+@@ -407,6 +430,19 @@ impl FrameSlot {
+             }
+             return None;
+         };
++        if !accept(state.pending_meta.dfe) {
++            // A stale geometry must not unpin the last image's source. It is
++            // still needed on redraws, and the producer now owns this slot again.
++            state.pending_meta = FrameMeta::default();
++            state.pending_published_at = None;
++            state.freshness.superseded += 1;
++            state.superseded += 1;
++            if std::mem::take(&mut state.pending_was_late) { state.freshness.late_superseded += 1; }
++            #[cfg(unix)]
++            state.ready_fds.replace_pending(None);
++            crate::frame_trace::record(b'X', frame.0.as_nanos() as u64, 0, 0);
++            return None;
++        }
+         state.freshness.taken += 1;
+         let margin = state.pending_published_at.take().map(|published| published.elapsed());
+         if let Some(margin) = margin {
+@@ -415,12 +451,11 @@ impl FrameSlot {
          crate::frame_trace::record(b'T', frame.0.as_nanos() as u64, margin.map_or(-1, |m| m.as_micros() as i64), 0);
          if std::mem::take(&mut state.pending_was_late) { state.freshness.late_taken += 1; }
          state.leased = frame.1;
@@ -889,7 +951,7 @@ index ede26d5c01b2bb815de16606c06bbf1719bfad40..ae366c1f308a4f511bb690abb720f745
      }
      /// Exclude both possible consumer buffers before reserving a native output
      /// slot: the currently leased one and the pending one that could be taken.
-@@ -433,9 +451,13 @@ impl FrameSlot {
+@@ -433,9 +468,13 @@ impl FrameSlot {
          let state = self.inner.lock();
          [state.leased, state.pending.map_or(0, |(_, buffer)| buffer), state.held.as_ref().map_or(0, |h| h.frame.1)]
      }
@@ -904,7 +966,30 @@ index ede26d5c01b2bb815de16606c06bbf1719bfad40..ae366c1f308a4f511bb690abb720f745
      }
      #[cfg(unix)]
      pub fn take_ready_fd(&self, buffer: usize) -> Option<std::os::fd::OwnedFd> {
-@@ -524,6 +546,9 @@ enum SinkInner {
+@@ -473,6 +512,22 @@ pub fn direct_eye_copy_enabled(property: &str) -> bool {
+     property.trim() != "0"
+ }
+ 
++pub fn async_eye_copy_enabled(property: &str, pico_space_pro: bool) -> bool {
++    match property.trim() {
++        "0" => false,
++        "1" => true,
++        _ => pico_space_pro,
++    }
++}
++
++pub fn decode_priority_property(property: &str, pico_space_pro: bool) -> &str {
++    match (property.trim(), pico_space_pro) {
++        ("default" | "0", _) => "default",
++        ("low", _) | (_, true) => "low",
++        _ => property,
++    }
++}
++
+ /// Decoded pixels per second (both eyes) above which LOW decode priority drops frames: full size
+ /// (6144x3216) at 120 Hz is 2.37 G and LOW replaced 2-3 frames a second before decode, against
+ /// none at default priority (`.118`, direct eye copy). Full size at 90 Hz (1.78 G) and Quality
+@@ -524,6 +579,9 @@ enum SinkInner {
      PyroWave(pyrowave::VideoDecoderSink),
  }
  
@@ -914,7 +999,7 @@ index ede26d5c01b2bb815de16606c06bbf1719bfad40..ae366c1f308a4f511bb690abb720f745
  pub struct VideoDecoderSink {
      #[cfg(target_os = "android")]
      inner: SinkInner,
-@@ -532,12 +557,13 @@ pub struct VideoDecoderSink {
+@@ -532,12 +590,13 @@ pub struct VideoDecoderSink {
  impl VideoDecoderSink {
      // returns true if frame has been successfully enqueued
      #[allow(unused_variables)]
@@ -930,7 +1015,7 @@ index ede26d5c01b2bb815de16606c06bbf1719bfad40..ae366c1f308a4f511bb690abb720f745
              };
              alvr_common::show_err(result).unwrap_or(false)
          }
-@@ -562,6 +588,12 @@ impl VideoDecoderSource {
+@@ -562,6 +621,12 @@ impl VideoDecoderSource {
      pub fn take_ready_fd(&self, buffer: *mut std::ffi::c_void) -> Option<std::os::fd::OwnedFd> {
          if let SourceInner::PyroWave(source) = &self.inner { source.take_ready_fd(buffer) } else { None }
      }
@@ -943,22 +1028,80 @@ index ede26d5c01b2bb815de16606c06bbf1719bfad40..ae366c1f308a4f511bb690abb720f745
      /// TCP-only experimental native release-fence handoff. Zero means unsupported.
      pub fn release_token(&self, buffer: *mut std::ffi::c_void) -> u64 {
          #[cfg(target_os = "android")]
-@@ -617,11 +649,12 @@ impl VideoDecoderSource {
+@@ -617,16 +682,26 @@ impl VideoDecoderSource {
      }
  
      /// If a frame is available, return the timestamp and the AHardwareBuffer.
 -    pub fn get_frame(&mut self) -> Option<(Duration, *mut std::ffi::c_void)> {
 +    pub fn get_frame(&mut self) -> Option<(Duration, *mut std::ffi::c_void)> {self.get_ready_frame().map(|f|(f.pose_ts,f.lease))}
 +    pub fn get_ready_frame(&mut self) -> Option<ReadyFrame> {
++        self.get_ready_frame_if(|_| true)
++    }
++
++    /// Validate while the frame is still pending, before replacing the consumer lease.
++    pub fn get_ready_frame_if(
++        &mut self,
++        accept: impl Fn(Option<alvr_packets::dfe::DfeFrameMetaV1>) -> bool,
++    ) -> Option<ReadyFrame> {
          #[cfg(target_os = "android")]
          {
              match &mut self.inner {
 -                SourceInner::MediaCodec(source) => source.dequeue_frame(),
-+                SourceInner::MediaCodec(source) => source.dequeue_frame().map(|(pose_ts,lease)|ReadyFrame{pose_ts,lease,pairs_444:false,meta:None}),
-                 SourceInner::PyroWave(source) => source.dequeue_frame(),
+-                SourceInner::PyroWave(source) => source.dequeue_frame(),
++                SourceInner::MediaCodec(source) => accept(None).then(|| source.dequeue_frame())
++                    .flatten().map(|(pose_ts,lease)|ReadyFrame{pose_ts,lease,pairs_444:false,meta:None}),
++                SourceInner::PyroWave(source) => source.dequeue_frame(accept),
              }
          }
-@@ -942,6 +975,31 @@ mod tests {
+         #[cfg(not(target_os = "android"))]
+-        None
++        { let _ = accept; None }
+     }
+ }
+ 
+@@ -700,6 +775,41 @@ pub fn create_decoder(
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn a_rejected_dfe_frame_does_not_release_the_previous_eye_copy_source() {
++        let slot = FrameSlot::default();
++        assert!(slot.publish(Duration::from_millis(10), 10));
++        assert_eq!(slot.take().unwrap().1, 10);
++        let meta = alvr_packets::dfe::DfeFrameMetaV1 { geometry_id: 2, ..Default::default() };
++        let stamp = Duration::from_millis(11);
++        assert!(slot.publish_inner(stamp, 11, Some(1), FrameMeta { dfe: Some(meta), ..Default::default() }));
++        assert_eq!(slot.protected_buffers3(), [10, 11, 0]);
++        let accepted = |meta: Option<alvr_packets::dfe::DfeFrameMetaV1>| meta.is_some_and(|m| m.geometry_id == 3);
++        assert!(slot.take_ready_if(accepted).is_none());
++        assert_eq!(slot.protected_buffers3(), [10, 0, 0]);
++        let next = alvr_packets::dfe::DfeFrameMetaV1 { geometry_id: 3, ..meta };
++        assert!(slot.publish_inner(stamp, 12, Some(2), FrameMeta { dfe: Some(next), ..Default::default() }));
++        assert_eq!(slot.take_ready_if(accepted).unwrap().lease as usize, 12);
++        assert_eq!(slot.protected_buffers3(), [12, 0, 0]);
++        let counts = slot.take_freshness();
++        assert_eq!((counts.taken, counts.superseded), (2, 1));
++    }
++
++    #[test]
++    fn pico_eye_copy_and_decode_priority_have_independent_kill_switches() {
++        assert!(async_eye_copy_enabled("", true));
++        assert!(!async_eye_copy_enabled("0", true));
++        assert!(!async_eye_copy_enabled("", false));
++        assert!(async_eye_copy_enabled("1", false));
++        let policy = |value, pico| pyrowave_low_decode_priority(
++            decode_priority_property(value, pico), 90., true, 7168 * 3584,
++        );
++        assert!(policy("", true));
++        assert!(!policy("default", true));
++        assert!(!policy("0", true));
++        assert!(!policy("", false));
++    }
++
+     fn wait_until_consumer_parked(slot: &FrameSlot) {
+         let deadline = Instant::now() + Duration::from_secs(1);
+         loop {
+@@ -942,6 +1052,31 @@ mod tests {
          worker.join().unwrap();
      }
  
@@ -990,7 +1133,7 @@ index ede26d5c01b2bb815de16606c06bbf1719bfad40..ae366c1f308a4f511bb690abb720f745
      #[test]
      fn release_token_stays_with_the_lease_across_superseding() {
          let slot = FrameSlot::default();
-@@ -958,6 +1016,22 @@ mod tests {
+@@ -958,6 +1093,22 @@ mod tests {
          assert_eq!(slot.leased_release_token(0x30), 43);
      }
  
@@ -1013,7 +1156,7 @@ index ede26d5c01b2bb815de16606c06bbf1719bfad40..ae366c1f308a4f511bb690abb720f745
      #[test]
      fn config_round_trips_the_encoder_blob() {
          let mut buf = Vec::new();
-@@ -1070,7 +1144,7 @@ mod tests {
+@@ -1070,7 +1221,7 @@ mod tests {
          buf.extend_from_slice(&[0, 2]);
          assert_eq!(
              parse_pyrowave_config(&buf).unwrap().summary(),
@@ -1023,7 +1166,7 @@ index ede26d5c01b2bb815de16606c06bbf1719bfad40..ae366c1f308a4f511bb690abb720f745
          );
      }
 diff --git a/alvr/client_core/src/video_decoder/pyrowave.rs b/alvr/client_core/src/video_decoder/pyrowave.rs
-index a8b71830181099938de73c08bcdc3d29000408bd..79b8a2420d216c8ca55a336811f67d5f25a81929 100644
+index a8b71830181099938de73c08bcdc3d29000408bd..54c71d73bd8e1bab6bf0672bcaaf5c588e92abbb 100644
 --- a/alvr/client_core/src/video_decoder/pyrowave.rs
 +++ b/alvr/client_core/src/video_decoder/pyrowave.rs
 @@ -98,7 +98,7 @@ extern "C" {
@@ -1063,7 +1206,7 @@ index a8b71830181099938de73c08bcdc3d29000408bd..79b8a2420d216c8ca55a336811f67d5f
      pub fn release_token(&self, buffer: *mut c_void) -> u64 {
          self.decoded.leased_release_token(buffer as usize)
      }
-@@ -161,10 +164,8 @@ impl VideoDecoderSource {
+@@ -161,10 +164,11 @@ impl VideoDecoderSource {
          self.decoded.take_freshness()
      }
  
@@ -1071,12 +1214,15 @@ index a8b71830181099938de73c08bcdc3d29000408bd..79b8a2420d216c8ca55a336811f67d5f
 -        self.decoded
 -            .take()
 -            .map(|(ts, ptr)| (ts, ptr as *mut c_void))
-+    pub fn dequeue_frame(&mut self) -> Option<super::ReadyFrame> {
-+        self.decoded.take_ready()
++    pub fn dequeue_frame(
++        &mut self,
++        accept: impl Fn(Option<alvr_packets::dfe::DfeFrameMetaV1>) -> bool,
++    ) -> Option<super::ReadyFrame> {
++        self.decoded.take_ready_if(accept)
      }
  }
  
-@@ -199,20 +200,21 @@ pub fn video_decoder_split(
+@@ -199,20 +203,23 @@ pub fn video_decoder_split(
              property.as_mut_ptr().cast(),
          )
      };
@@ -1099,21 +1245,24 @@ index a8b71830181099938de73c08bcdc3d29000408bd..79b8a2420d216c8ca55a336811f67d5f
      let async_len = unsafe { libc::__system_property_get(c"debug.q3pw.async_eye_copy".as_ptr(), property.as_mut_ptr().cast()) };
 -    let async_requested = async_len == 1 && property[0] == b'1';
 -    let ready_requested = workers == 1 && !handoff && !release_requested && !async_requested &&
-+    let async_requested = !swan && async_len == 1 && property[0] == b'1';
++    let async_requested = super::async_eye_copy_enabled(
++        std::str::from_utf8(&property[..async_len.max(0) as usize]).unwrap_or(""), swan,
++    );
 +    let ready_requested = !swan && workers == 1 && !handoff && !release_requested && !async_requested &&
          {
              let len = unsafe { libc::__system_property_get(c"debug.q3pw.ready_fd".as_ptr(), property.as_mut_ptr().cast()) };
              len == 1 && property[0] == b'1'
-@@ -232,7 +234,7 @@ pub fn video_decoder_split(
+@@ -232,15 +239,16 @@ pub fn video_decoder_split(
          libc::__system_property_get(c"debug.q3pw.decode_priority".as_ptr(), property.as_mut_ptr().cast())
      };
      let refresh_hz = super::pyrowave_refresh_hz();
--    let low_priority = super::pyrowave_low_decode_priority(
-+    let low_priority = !swan && super::pyrowave_low_decode_priority(
-         &String::from_utf8_lossy(&property[..property_len.max(0) as usize]),
++    let priority_property = String::from_utf8_lossy(&property[..property_len.max(0) as usize]);
+     let low_priority = super::pyrowave_low_decode_priority(
+-        &String::from_utf8_lossy(&property[..property_len.max(0) as usize]),
++        super::decode_priority_property(&priority_property, swan),
          refresh_hz,
          cfg.chroma444,
-@@ -240,7 +242,7 @@ pub fn video_decoder_split(
+         cfg.width as u64 * cfg.height as u64,
      );
      super::logcat_info("PYROWAVE", &format!("[Q3PW_PRIORITY] policy refresh_hz={refresh_hz} chroma444={} low={low_priority} frame={}x{}", cfg.chroma444, cfg.width, cfg.height));
      let prerecord_len = unsafe { libc::__system_property_get(c"debug.q3pw.prerecord_mode".as_ptr(), property.as_mut_ptr().cast()) };
@@ -1122,7 +1271,7 @@ index a8b71830181099938de73c08bcdc3d29000408bd..79b8a2420d216c8ca55a336811f67d5f
      let other_mode = handoff || ready_requested || release_requested || async_requested || producer_probe ||
          [c"debug.q3pw.frame_wait_event", c"debug.q3pw.decode_stages", c"debug.q3pw.surface_probe", c"debug.q3pw.surface_chart"].iter().any(|name| {
              let n=unsafe { libc::__system_property_get(name.as_ptr(),property.as_mut_ptr().cast()) }; n==1 && property[0]==b'1'
-@@ -254,7 +256,7 @@ pub fn video_decoder_split(
+@@ -254,7 +262,7 @@ pub fn video_decoder_split(
      // Only on the plain synchronous single-decoder path; it needs a fourth output buffer.
      let hold_len = unsafe { libc::__system_property_get(c"debug.q3pw.frame_hold_us".as_ptr(), property.as_mut_ptr().cast()) };
      let hold = super::frame_hold(&String::from_utf8_lossy(&property[..hold_len.max(0) as usize]))
@@ -1131,7 +1280,7 @@ index a8b71830181099938de73c08bcdc3d29000408bd..79b8a2420d216c8ca55a336811f67d5f
      decoded.set_hold(hold);
      super::logcat_info("PYROWAVE", &format!("[Q3PW_FRAME_HOLD] hold_us={} ring={}",
          hold.map_or(0, |h| h.as_micros()), if hold.is_some() { 4 } else { 3 }));
-@@ -297,7 +299,10 @@ pub fn video_decoder_split(
+@@ -297,7 +305,10 @@ pub fn video_decoder_split(
                  return;
              }
              // Haar mode 8 (4:4:4 chroma pairs) shares mode 7's buffer size; tell the eye shader.
@@ -1143,7 +1292,7 @@ index a8b71830181099938de73c08bcdc3d29000408bd..79b8a2420d216c8ca55a336811f67d5f
              let _native_owner = super::producer_prerecord::NativeOwner::new(|| {
                  decoded.clear_in_flight();
                  unsafe { pyroclient_destroy(client) };
-@@ -307,6 +312,7 @@ pub fn video_decoder_split(
+@@ -307,6 +318,7 @@ pub fn video_decoder_split(
              let mut warmed = Vec::with_capacity(3);
              let mut prerecord_enabled = false;
              let mut prerecord_disabled = !prerecord_requested;
@@ -1151,7 +1300,7 @@ index a8b71830181099938de73c08bcdc3d29000408bd..79b8a2420d216c8ca55a336811f67d5f
              let mut prepared: Option<super::producer_prerecord::Prepared> = None;
              let mut prepared_count = 0u64;
              let mut prepared_submitted = 0u64;
-@@ -354,7 +360,7 @@ pub fn video_decoder_split(
+@@ -354,7 +366,7 @@ pub fn video_decoder_split(
                  }
                  let submitting_prepared=prepared.take();
                  let next = if let Some(p)=submitting_prepared {
@@ -1160,7 +1309,7 @@ index a8b71830181099938de73c08bcdc3d29000408bd..79b8a2420d216c8ca55a336811f67d5f
                  } else {
                      let mut slot = pending.frame.lock();
                      while slot.is_none() && running.load(Ordering::Relaxed) {
-@@ -364,7 +370,7 @@ pub fn video_decoder_split(
+@@ -364,7 +376,7 @@ pub fn video_decoder_split(
                      }
                      slot.take()
                  };
@@ -1169,7 +1318,7 @@ index a8b71830181099938de73c08bcdc3d29000408bd..79b8a2420d216c8ca55a336811f67d5f
                      continue;
                  };
                  // Decode gate (opt-in): start once the eye draw has had the GPU; a newer frame
-@@ -372,9 +378,9 @@ pub fn video_decoder_split(
+@@ -372,9 +384,9 @@ pub fn video_decoder_split(
                  if !prerecord_enabled {
                      if let Some(delay) = crate::phase_lock::gate_delay() {
                          thread::sleep(delay);
@@ -1181,7 +1330,7 @@ index a8b71830181099938de73c08bcdc3d29000408bd..79b8a2420d216c8ca55a336811f67d5f
                          }
                      }
                  }
-@@ -411,12 +417,12 @@ pub fn video_decoder_split(
+@@ -411,12 +423,12 @@ pub fn video_decoder_split(
                  }
                  if dump_left > 0 && !data.is_empty() {
                      dump_left -= 1;
@@ -1200,7 +1349,7 @@ index a8b71830181099938de73c08bcdc3d29000408bd..79b8a2420d216c8ca55a336811f67d5f
                  }
                  let mut out: *mut c_void = std::ptr::null_mut();
                  let mut info = FrameInfo::default();
-@@ -459,6 +465,7 @@ pub fn video_decoder_split(
+@@ -459,6 +471,7 @@ pub fn video_decoder_split(
                                  let result=unsafe { pyroclient_prerecord_prepare(client,packet.1.as_ptr(),packet.1.len(),
                                      guard[0] as *mut c_void,guard[1] as *mut c_void,&mut generation) };
                                  if result==1 {
@@ -1208,7 +1357,7 @@ index a8b71830181099938de73c08bcdc3d29000408bd..79b8a2420d216c8ca55a336811f67d5f
                                      prepared=Some(super::producer_prerecord::Prepared { timestamp:packet.0,order:packet.2,generation });
                                      prepared_count+=1;
                                  } else if matches!(result,0|-4|-7) {
-@@ -512,11 +519,12 @@ pub fn video_decoder_split(
+@@ -512,11 +525,12 @@ pub fn video_decoder_split(
                  crate::frame_trace::record(b'D', timestamp.as_nanos() as u64, (info.decode_ms * 1000.0) as i64,
                      (info.total_ms * 1000.0) as i64);
                  let token = if release_requested { unsafe { pyroclient_output_release_token(out) } } else { 0 };
@@ -2895,7 +3044,7 @@ index 1a2b8152c628566294dfb840971d5b3ed5a67ae3..82b381d60432e496fbe55a2c61716b08
          }
          gaze_diag("gaze located but orientation not tracked");
 diff --git a/alvr/client_openxr/src/lib.rs b/alvr/client_openxr/src/lib.rs
-index 912fa275be84098e38d9322b4e1ad0ae755fdde5..3e8d541ddc66e5effbd69ecf7f240eb2b33ecd00 100644
+index 912fa275be84098e38d9322b4e1ad0ae755fdde5..6f87a89333e9428445ad253243be26f32d0f5649 100644
 --- a/alvr/client_openxr/src/lib.rs
 +++ b/alvr/client_openxr/src/lib.rs
 @@ -3,6 +3,7 @@ mod cadence_probe;
@@ -2906,7 +3055,7 @@ index 912fa275be84098e38d9322b4e1ad0ae755fdde5..3e8d541ddc66e5effbd69ecf7f240eb2
  mod lobby;
  mod passthrough;
  mod performance;
-@@ -159,11 +160,45 @@ fn create_session(
+@@ -159,11 +160,63 @@ fn create_session(
      }
  }
  
@@ -2914,6 +3063,17 @@ index 912fa275be84098e38d9322b4e1ad0ae755fdde5..3e8d541ddc66e5effbd69ecf7f240eb2
 +// must not turn a profile preference into a reported 90 Hz capability.
 +fn pico_refresh_target(extension: bool, rates: &[f32]) -> Option<f32> {
 +    rates.iter().copied().find(|r| extension && (r - 90.0).abs() < 0.01)
++}
++
++fn pico_stream_refresh_target(target: Option<f32>, negotiated_hz: f32) -> Option<f32> {
++    // A reconnect negotiated at 72 Hz must not silently become 90 Hz either.
++    target.filter(|&hz| (hz - negotiated_hz).abs() < 0.01)
++}
++
++fn request_pico_refresh(session: &xr::Session<xr::OpenGlEs>, target: Option<f32>, reason: &str) -> u8 {
++    let request = target.map(|hz| session.request_display_refresh_rate(hz));
++    error!("[P4PW_XR] target_hz={target:?} reason={reason} request_result={request:?}; awaiting observed period");
++    if matches!(request, Some(Ok(()))) { 8 } else { 1 }
 +}
 +
 +fn pico_observed_rate(remaining: &mut u8, period_ns: i64) -> Option<f32> {
@@ -2941,6 +3101,13 @@ index 912fa275be84098e38d9322b4e1ad0ae755fdde5..3e8d541ddc66e5effbd69ecf7f240eb2
 +        assert_eq!(pico_observed_rate(&mut settling, 12_500_000), Some(80.0));
 +        assert_eq!(pico_observed_rate(&mut settling, 11_111_111), None);
 +    }
++    #[test]
++    fn reconnect_requests_only_the_runtime_listed_and_negotiated_mode() {
++        assert_eq!(pico_stream_refresh_target(Some(90.), 90.), Some(90.));
++        assert_eq!(pico_stream_refresh_target(Some(90.), 72.), None);
++        assert_eq!(pico_stream_refresh_target(None, 90.), None);
++        assert_eq!(pico_stream_refresh_target(Some(90.), f32::NAN), None);
++    }
 +}
 +
  pub fn entry_point() {
@@ -2953,7 +3120,7 @@ index 912fa275be84098e38d9322b4e1ad0ae755fdde5..3e8d541ddc66e5effbd69ecf7f240eb2
          && extra_extensions::perf_settings::system_property("debug.q3pw.loop_probe") == "1";
      let use_runtime_display_time = platform == Platform::Quest3
          && extra_extensions::perf_settings::system_property("debug.q3pw.runtime_display_time") == "1";
-@@ -194,6 +229,7 @@ pub fn entry_point() {
+@@ -194,6 +247,7 @@ pub fn entry_point() {
          Platform::Lynx => "_lynx",
          _ => "",
      };
@@ -2961,7 +3128,7 @@ index 912fa275be84098e38d9322b4e1ad0ae755fdde5..3e8d541ddc66e5effbd69ecf7f240eb2
      let xr_entry = unsafe {
          xr::Entry::load_from(Path::new(&format!("libopenxr_loader{loader_suffix}.so"))).unwrap()
      };
-@@ -217,6 +253,7 @@ pub fn entry_point() {
+@@ -217,6 +271,7 @@ pub fn entry_point() {
          available_extensions.khr_vulkan_enable2,
          available_extensions.khr_opengl_es_enable,
      );
@@ -2969,7 +3136,7 @@ index 912fa275be84098e38d9322b4e1ad0ae755fdde5..3e8d541ddc66e5effbd69ecf7f240eb2
      alvr_common::error!(
          "[Q3PW_SURFACE] android_surface_swapchain={} fb_surface_create={} fb_surface_update={} other={:?}",
          available_extensions.khr_android_surface_swapchain,
-@@ -231,41 +268,33 @@ pub fn entry_point() {
+@@ -231,41 +286,33 @@ pub fn entry_point() {
      let mut exts = xr::ExtensionSet::default();
      exts.bd_controller_interaction = available_extensions.bd_controller_interaction;
      exts.ext_eye_gaze_interaction = available_extensions.ext_eye_gaze_interaction;
@@ -3028,7 +3195,7 @@ index 912fa275be84098e38d9322b4e1ad0ae755fdde5..3e8d541ddc66e5effbd69ecf7f240eb2
              && available_extensions.khr_android_surface_swapchain;
      }
      exts.khr_convert_timespec_time = true;
-@@ -274,6 +303,8 @@ pub fn entry_point() {
+@@ -274,6 +321,8 @@ pub fn entry_point() {
          .other
          .into_iter()
          .filter(|ext| {
@@ -3037,7 +3204,7 @@ index 912fa275be84098e38d9322b4e1ad0ae755fdde5..3e8d541ddc66e5effbd69ecf7f240eb2
              [
                  META_BODY_TRACKING_FULL_BODY_EXTENSION_NAME,
                  META_SIMULTANEOUS_HANDS_AND_CONTROLLERS_EXTENSION_NAME,
-@@ -319,9 +350,9 @@ pub fn entry_point() {
+@@ -319,9 +368,9 @@ pub fn entry_point() {
          let (xr_session, mut xr_frame_waiter, mut xr_frame_stream) =
              create_session(&xr_instance, xr_system, &graphics_context);
          #[cfg(target_os = "android")]
@@ -3049,7 +3216,7 @@ index 912fa275be84098e38d9322b4e1ad0ae755fdde5..3e8d541ddc66e5effbd69ecf7f240eb2
              .map_err(|error| error!("[Q3PW_SURFACE_CHART] create_failed={error:?} keep_gles=true"))
              .ok().flatten();
          #[cfg(target_os = "android")]
-@@ -334,6 +365,19 @@ pub fn entry_point() {
+@@ -334,6 +383,19 @@ pub fn entry_point() {
              )
              .unwrap();
          assert_eq!(views_config.len(), 2);
@@ -3069,7 +3236,7 @@ index 912fa275be84098e38d9322b4e1ad0ae755fdde5..3e8d541ddc66e5effbd69ecf7f240eb2
  
          // error! so it reaches logcat even once connected -- see gaze_diag in interaction.rs.
          // ALVR hardcodes EnvironmentBlendMode::OPAQUE and gets passthrough from a separate
-@@ -403,6 +447,8 @@ pub fn entry_point() {
+@@ -403,6 +465,8 @@ pub fn entry_point() {
                          .map(|rate| vec![rate])
                          .unwrap_or_default()
                  })
@@ -3078,7 +3245,7 @@ index 912fa275be84098e38d9322b4e1ad0ae755fdde5..3e8d541ddc66e5effbd69ecf7f240eb2
          } else if galaxy_xr {
              vec![72.0, 90.0]
          } else {
-@@ -480,7 +526,7 @@ pub fn entry_point() {
+@@ -480,7 +544,7 @@ pub fn entry_point() {
          let capabilities = ClientCapabilities {
              default_view_resolution,
              refresh_rates: refresh_rates.clone(),
@@ -3087,18 +3254,18 @@ index 912fa275be84098e38d9322b4e1ad0ae755fdde5..3e8d541ddc66e5effbd69ecf7f240eb2
              encoder_high_profile: galaxy_xr || platform != Platform::Unknown,
              encoder_10_bits: galaxy_xr || platform != Platform::Unknown,
              encoder_av1: matches!(
-@@ -532,6 +578,10 @@ pub fn entry_point() {
+@@ -532,6 +596,10 @@ pub fn entry_point() {
              .write()
              .select_sources(&lobby_interaction_sources);
  
 +        // Advertise the effective cadence, not the result of a request. Allow a short
 +        // settling interval for runtimes that apply a refresh change asynchronously.
-+        let pico_target = pico_refresh_target(exts.fb_display_refresh_rate, &refresh_rates);
++        let mut pico_target = pico_refresh_target(exts.fb_display_refresh_rate, &refresh_rates);
 +        let mut pico_periods_to_wait = 0u8;
          let mut session_running = false;
          let mut surface_visible = false;
          let mut refresh_probe = None;
-@@ -562,7 +612,7 @@ pub fn entry_point() {
+@@ -562,7 +630,7 @@ pub fn entry_point() {
                          error!("OpenXR: lost {} events!", event.lost_event_count());
                      }
                      xr::Event::InstanceLossPending(_) => break 'session_loop,
@@ -3107,24 +3274,50 @@ index 912fa275be84098e38d9322b4e1ad0ae755fdde5..3e8d541ddc66e5effbd69ecf7f240eb2
                          xr::SessionState::READY => {
                              xr_session
                                  .begin(xr::ViewConfigurationType::PRIMARY_STEREO)
-@@ -581,6 +631,11 @@ pub fn entry_point() {
+@@ -581,6 +649,14 @@ pub fn entry_point() {
                                          ),
                                      ),
                                  ));
 +                            } else if swan {
++                                // Some runtimes only enumerate the full list after begin.
++                                if pico_target.is_none() && exts.fb_display_refresh_rate {
++                                    pico_target = xr_session.enumerate_display_refresh_rates().ok()
++                                        .and_then(|rates| pico_refresh_target(true, &rates));
++                                }
 +                                requested_refresh_rate = pico_target;
-+                                let request = pico_target.map(|hz| xr_session.request_display_refresh_rate(hz));
-+                                pico_periods_to_wait = if matches!(request, Some(Ok(()))) { 8 } else { 1 };
-+                                error!("[P4PW_XR] target_hz=90 request_result={request:?}; awaiting observed period");
++                                pico_periods_to_wait = request_pico_refresh(&xr_session, pico_target, "ready");
                              } else {
                                  core_context.resume();
                              }
-@@ -606,13 +661,14 @@ pub fn entry_point() {
+@@ -597,6 +673,7 @@ pub fn entry_point() {
+                                 surface_chart = None;
+                             } // Drain producer before xrEndSession.
+                             session_running = false;
++                            pico_periods_to_wait = 0;
+                             refresh_probe = None;
+                             cadence_probe = None;
+ 
+@@ -606,13 +683,29 @@ pub fn entry_point() {
  
                              xr_session.end().unwrap();
                          }
 -                        xr::SessionState::VISIBLE | xr::SessionState::FOCUSED => { surface_visible = true; }
-+                        xr::SessionState::VISIBLE | xr::SessionState::FOCUSED => { surface_visible = true; if swan { error!("[P4PW_XR] session_state={:?}", event.state()); } }
++                        xr::SessionState::VISIBLE | xr::SessionState::FOCUSED => {
++                            surface_visible = true;
++                            if swan {
++                                error!("[P4PW_XR] session_state={:?}", event.state());
++                                if event.state() == xr::SessionState::FOCUSED {
++                                    // The runtime may reset the mode while unfocused or
++                                    // defer the READY request until focus. Retry once per entry.
++                                    if stream_context.is_some() {
++                                        request_pico_refresh(&xr_session, requested_refresh_rate, "stream_refocus");
++                                    } else {
++                                        requested_refresh_rate = pico_target;
++                                        pico_periods_to_wait = request_pico_refresh(&xr_session, pico_target, "lobby_focus");
++                                    }
++                                }
++                            }
++                        }
                          xr::SessionState::SYNCHRONIZED => { surface_visible = false; }
                          xr::SessionState::EXITING => break 'render_loop,
                          xr::SessionState::LOSS_PENDING => break 'render_loop,
@@ -3136,7 +3329,7 @@ index 912fa275be84098e38d9322b4e1ad0ae755fdde5..3e8d541ddc66e5effbd69ecf7f240eb2
                          info!(
                              "ReferenceSpaceChangePending type: {:?}",
                              event.reference_space_type()
-@@ -636,8 +692,22 @@ pub fn entry_point() {
+@@ -636,8 +729,22 @@ pub fn entry_point() {
                              event.sub_domain(),
                          );
                      }
@@ -3161,7 +3354,7 @@ index 912fa275be84098e38d9322b4e1ad0ae755fdde5..3e8d541ddc66e5effbd69ecf7f240eb2
                      }
                      xr::Event::PassthroughStateChangedFB(_) => {
                          // todo
-@@ -661,11 +731,11 @@ pub fn entry_point() {
+@@ -661,11 +768,14 @@ pub fn entry_point() {
                          if cadence_probe.take().is_some() {
                              error!("[Q3PW_CADENCE] aborted=stream_started");
                          }
@@ -3171,11 +3364,14 @@ index 912fa275be84098e38d9322b4e1ad0ae755fdde5..3e8d541ddc66e5effbd69ecf7f240eb2
                          // The runtime may reject a previously confirmed mode after OS/thermal changes.
                          // Abort this connection, keep the lobby usable and require a new selection/relaunch.
 -                        if exts.fb_display_refresh_rate {
-+                        if !swan && exts.fb_display_refresh_rate {
++                        if swan {
++                            requested_refresh_rate = pico_stream_refresh_target(pico_target, config.refresh_rate_hint);
++                            request_pico_refresh(&xr_session, requested_refresh_rate, "stream_start");
++                        } else if exts.fb_display_refresh_rate {
                              if let Err(err) =
                                  xr_session.request_display_refresh_rate(config.refresh_rate_hint)
                              {
-@@ -685,22 +755,27 @@ pub fn entry_point() {
+@@ -685,22 +795,27 @@ pub fn entry_point() {
                                  continue;
                                  }
                              }
@@ -3212,12 +3408,25 @@ index 912fa275be84098e38d9322b4e1ad0ae755fdde5..3e8d541ddc66e5effbd69ecf7f240eb2
  
                          if !context.uses_passthrough() {
                              passthrough_layer = None;
-@@ -824,6 +899,20 @@ pub fn entry_point() {
+@@ -720,6 +835,10 @@ pub fn entry_point() {
+                             .select_sources(&lobby_interaction_sources);
+ 
+                         stream_context = None;
++                        if swan && session_running {
++                            requested_refresh_rate = pico_target;
++                            pico_periods_to_wait = request_pico_refresh(&xr_session, pico_target, "stream_stop");
++                        }
+                     }
+                     ClientCoreEvent::Haptics {
+                         device_id,
+@@ -824,6 +943,22 @@ pub fn entry_point() {
              let frame_interval =
                  Duration::from_nanos(frame_state.predicted_display_period.as_nanos() as _);
              poll_interval = frame_interval;
 +            if swan {
-+                if let Some(hz) = pico_observed_rate(&mut pico_periods_to_wait, frame_state.predicted_display_period.as_nanos()) {
++                if let Some(hz) = surface_visible.then(||
++                    pico_observed_rate(&mut pico_periods_to_wait, frame_state.predicted_display_period.as_nanos())
++                ).flatten() {
 +                    refresh_rates = vec![hz];
 +                    core_context.set_refresh_rates(refresh_rates.clone());
 +                    core_context.resume();
@@ -3233,7 +3442,7 @@ index 912fa275be84098e38d9322b4e1ad0ae755fdde5..3e8d541ddc66e5effbd69ecf7f240eb2
              if let Some(probe) = &mut cadence_probe {
                  if let Some(line) = probe.observe(
                      cadence_epoch.elapsed().as_nanos() as u64,
-@@ -1109,7 +1198,10 @@ fn android_main(app: android_activity::AndroidApp) {
+@@ -1109,7 +1244,10 @@ fn android_main(app: android_activity::AndroidApp) {
      let mut should_quit = false;
      while !should_quit {
          app.poll_events(Some(Duration::from_millis(100)), |event| match event {
@@ -3521,7 +3730,7 @@ index 0000000000000000000000000000000000000000..44fe5fcd468d81b1b45fc44b324d0cf2
 +    }
 +}
 diff --git a/alvr/client_openxr/src/stream.rs b/alvr/client_openxr/src/stream.rs
-index e17ba7a41382a82f4a8c56287b173e297dd8dfa1..e27cfb104c919cbb88e11372d4f987a57cfe2405 100644
+index e17ba7a41382a82f4a8c56287b173e297dd8dfa1..b77cfeb8a68add09caaf190e14b0085aa7db8647 100644
 --- a/alvr/client_openxr/src/stream.rs
 +++ b/alvr/client_openxr/src/stream.rs
 @@ -37,6 +37,7 @@ use std::{
@@ -3540,19 +3749,24 @@ index e17ba7a41382a82f4a8c56287b173e297dd8dfa1..e27cfb104c919cbb88e11372d4f987a5
              view_resolution: config.negotiated_config.view_resolution,
              refresh_rate_hint: config.negotiated_config.refresh_rate_hint,
              use_full_range: config.negotiated_config.use_full_range,
-@@ -66,9 +68,9 @@ impl ParsedStreamConfig {
+@@ -66,9 +68,13 @@ impl ParsedStreamConfig {
              passthrough: config.settings.video.passthrough.as_option().cloned(),
              // Reconstruct only the fixed profile explicitly negotiated by our
              // matching server. Never revive arbitrary stale generic FFE settings.
 -            foveated_encoding_config: (config.negotiated_config.enable_foveated_encoding
-+            foveated_encoding_config: if let Some(s)=config.negotiated_config.pws2{Some(FoveatedEncodingConfig{center_shift_x:0.,center_shift_y:0.,edge_ratio_x:s.geometry.edge_ratio[0],edge_ratio_y:s.geometry.edge_ratio[1],..alvr_session::pyrowave_light_foveation()})}else{(config.negotiated_config.enable_foveated_encoding
-                 && config.settings.video.pyrowave.light_foveated_encoding)
+-                && config.settings.video.pyrowave.light_foveated_encoding)
 -                .then(|| alvr_session::pyrowave_foveation(config.settings.video.pyrowave.foveation_profile)),
-+                .then(|| alvr_session::pyrowave_foveation(config.settings.video.pyrowave.foveation_profile))},
++            foveated_encoding_config: if let Some(s) = config.negotiated_config.pws2 {
++                Some(s.geometry.foveation_config())
++            } else {
++                (config.negotiated_config.enable_foveated_encoding
++                    && config.settings.video.pyrowave.light_foveated_encoding)
++                    .then(|| alvr_session::pyrowave_foveation(config.settings.video.pyrowave.foveation_profile))
++            },
              clientside_foveation_config: config.settings.video.clientside_foveation.as_option().cloned(),
              upscaling: config.settings.video.upscaling.as_option().cloned(),
              // With the PC location the server sharpens before encoding; never sharpen twice.
-@@ -89,14 +91,18 @@ impl ParsedStreamConfig {
+@@ -89,14 +95,18 @@ impl ParsedStreamConfig {
      }
  }
  
@@ -3572,7 +3786,7 @@ index e17ba7a41382a82f4a8c56287b173e297dd8dfa1..e27cfb104c919cbb88e11372d4f987a5
      released_eye_images_valid: bool,
      reuse_released_eye_images: bool,
      input_thread: Option<JoinHandle<()>>,
-@@ -108,7 +114,7 @@ pub struct StreamContext {
+@@ -108,7 +118,7 @@ pub struct StreamContext {
      /// A decoded frame selected before xrWaitFrame. Legacy decoders may block while
      /// selecting; the opt-in Quest3 PyroWave pre-wait poll only takes a ready frame.
      /// Its existing native-buffer lease remains protected until the eye copy is ready.
@@ -3581,7 +3795,7 @@ index e17ba7a41382a82f4a8c56287b173e297dd8dfa1..e27cfb104c919cbb88e11372d4f987a5
      frame_wait_budget: Duration,
      frame_wait_event: bool,
      event_wait_stats: [u64; 4], // eligible calls, condvar calls, pending seen, fallback calls
-@@ -147,7 +153,8 @@ impl StreamContext {
+@@ -147,7 +157,8 @@ impl StreamContext {
          interaction_ctx: Arc<RwLock<InteractionContext>>,
          platform: Platform,
          config: ParsedStreamConfig,
@@ -3591,7 +3805,7 @@ index e17ba7a41382a82f4a8c56287b173e297dd8dfa1..e27cfb104c919cbb88e11372d4f987a5
          interaction_ctx
              .write()
              .select_sources(&config.interaction_sources);
-@@ -217,60 +224,76 @@ impl StreamContext {
+@@ -217,60 +228,76 @@ impl StreamContext {
                      target_view_resolution.x, target_view_resolution.y);
              }
          }
@@ -3695,7 +3909,7 @@ index e17ba7a41382a82f4a8c56287b173e297dd8dfa1..e27cfb104c919cbb88e11372d4f987a5
  
          let input_thread_running = Arc::new(RelaxedAtomic::new(false));
  
-@@ -284,13 +307,14 @@ impl StreamContext {
+@@ -284,13 +311,14 @@ impl StreamContext {
          ));
  
          let mut this = StreamContext {
@@ -3711,7 +3925,7 @@ index e17ba7a41382a82f4a8c56287b173e297dd8dfa1..e27cfb104c919cbb88e11372d4f987a5
              released_eye_images_valid: false,
              reuse_released_eye_images: crate::extra_extensions::perf_settings::system_property(
                  "debug.q3pw.repeat_render",
-@@ -303,7 +327,7 @@ impl StreamContext {
+@@ -303,7 +331,7 @@ impl StreamContext {
              decoder: None,
              pending_frame: None,
              frame_wait_budget: frame_wait_budget_property(),
@@ -3720,7 +3934,7 @@ index e17ba7a41382a82f4a8c56287b173e297dd8dfa1..e27cfb104c919cbb88e11372d4f987a5
                  crate::extra_extensions::perf_settings::system_property("debug.q3pw.frame_wait_event") == "1",
              event_wait_stats: [0; 4],
              packet_grace_budget: latest_wait::packet_grace(&crate::extra_extensions::perf_settings::system_property("debug.q3pw.packet_grace_us")),
-@@ -316,14 +340,14 @@ impl StreamContext {
+@@ -316,14 +344,14 @@ impl StreamContext {
              pending_frame_selected_at: None,
              pre_wait_stats: [0; 5],
              pre_wait_last_log: Instant::now(),
@@ -3738,7 +3952,7 @@ index e17ba7a41382a82f4a8c56287b173e297dd8dfa1..e27cfb104c919cbb88e11372d4f987a5
              && crate::extra_extensions::perf_settings::system_property("debug.q3pw.frame_trace") == "1");
          alvr_client_core::phase_lock::start(
              platform == Platform::Quest3
-@@ -348,7 +372,7 @@ impl StreamContext {
+@@ -348,7 +376,7 @@ impl StreamContext {
          ));
          this.update_reference_space();
  
@@ -3747,7 +3961,7 @@ index e17ba7a41382a82f4a8c56287b173e297dd8dfa1..e27cfb104c919cbb88e11372d4f987a5
      }
  
      pub fn uses_passthrough(&self) -> bool {
-@@ -387,6 +411,7 @@ impl StreamContext {
+@@ -387,6 +415,7 @@ impl StreamContext {
              let stage_reference_space = Arc::clone(&self.stage_reference_space);
              let view_reference_space = Arc::clone(&self.view_reference_space);
              let refresh_rate = self.config.refresh_rate_hint;
@@ -3755,7 +3969,7 @@ index e17ba7a41382a82f4a8c56287b173e297dd8dfa1..e27cfb104c919cbb88e11372d4f987a5
              let running = Arc::clone(&self.input_thread_running);
              move || {
                  alvr_client_core::thread_hints::publish_current(
-@@ -400,6 +425,7 @@ impl StreamContext {
+@@ -400,6 +429,7 @@ impl StreamContext {
                      &stage_reference_space,
                      &view_reference_space,
                      refresh_rate,
@@ -3763,7 +3977,7 @@ index e17ba7a41382a82f4a8c56287b173e297dd8dfa1..e27cfb104c919cbb88e11372d4f987a5
                      running,
                  )
              }
-@@ -423,7 +449,9 @@ impl StreamContext {
+@@ -423,7 +453,9 @@ impl StreamContext {
          };
  
          if let Some(config) = maybe_config {
@@ -3773,7 +3987,7 @@ index e17ba7a41382a82f4a8c56287b173e297dd8dfa1..e27cfb104c919cbb88e11372d4f987a5
              self.pending_frame_selected_at = None;
              self.selection_stats = [0; 8];
              self.pre_wait_stats = [0; 5];
-@@ -431,15 +459,16 @@ impl StreamContext {
+@@ -431,15 +463,23 @@ impl StreamContext {
              self.released_eye_images_valid = false;
              self.renderer.set_import_copy_sync(codec == CodecType::PyroWave);
              self.renderer.set_direct_eye_copy(
@@ -3783,16 +3997,24 @@ index e17ba7a41382a82f4a8c56287b173e297dd8dfa1..e27cfb104c919cbb88e11372d4f987a5
                          &crate::extra_extensions::perf_settings::system_property("debug.q3pw.direct_eye_copy")),
                  crate::extra_extensions::perf_settings::system_property("debug.q3pw.direct_flip_y") != "0",
 -                crate::extra_extensions::perf_settings::system_property("debug.q3pw.async_eye_copy") == "1",
-+                self.platform != Platform::PicoSpacePro && crate::extra_extensions::perf_settings::system_property("debug.q3pw.async_eye_copy") == "1",
++                video_decoder::async_eye_copy_enabled(
++                    &crate::extra_extensions::perf_settings::system_property("debug.q3pw.async_eye_copy"),
++                    self.platform == Platform::PicoSpacePro,
++                ),
                  crate::extra_extensions::perf_settings::system_property("debug.q3pw.copy_wait_us")
                      .parse::<i32>().unwrap_or(0).clamp(0, 2000),
                  crate::extra_extensions::perf_settings::system_property("debug.q3pw.raw_srgb_copy") != "0",
-                 crate::extra_extensions::perf_settings::system_property("debug.q3pw.image_cache") == "1",
+-                crate::extra_extensions::perf_settings::system_property("debug.q3pw.image_cache") == "1",
++                match crate::extra_extensions::perf_settings::system_property("debug.q3pw.image_cache").as_str() {
++                    "0" => false,
++                    "1" => true,
++                    _ => self.platform == Platform::PicoSpacePro,
++                },
 +                self.platform != Platform::PicoSpacePro,
              );
              video_decoder::set_pyrowave_refresh_hz(self.config.refresh_rate_hint);
              let (mut sink, source) = video_decoder::create_decoder(
-@@ -459,7 +488,7 @@ impl StreamContext {
+@@ -459,7 +499,7 @@ impl StreamContext {
              self.decoder = Some((config, source));
  
              self.core_context.set_decoder_input_callback(Box::new(
@@ -3801,7 +4023,7 @@ index e17ba7a41382a82f4a8c56287b173e297dd8dfa1..e27cfb104c919cbb88e11372d4f987a5
              ));
          }
      }
-@@ -471,7 +500,7 @@ impl StreamContext {
+@@ -471,7 +511,7 @@ impl StreamContext {
      /// slot further out than necessary (vsync_queue 35-39 ms, ~2.7 periods). Polling before
      /// xrWaitFrame is the reorder that lets the prediction be made with the frame in hand.
      pub fn uses_latest_frame_polling(&self) -> bool {
@@ -3810,7 +4032,15 @@ index e17ba7a41382a82f4a8c56287b173e297dd8dfa1..e27cfb104c919cbb88e11372d4f987a5
              && self
                  .decoder
                  .as_ref()
-@@ -490,7 +519,7 @@ impl StreamContext {
+@@ -483,14 +523,14 @@ impl StreamContext {
+     /// also hold an older frame through the runtime wait, so latency needs live comparison.
+     /// Never enable the blocking producer handoff to emulate this selection policy.
+     pub fn poll_latest_before_wait(&mut self) {
+-        if !self.pre_wait_poll || !self.uses_latest_frame_polling()
++        if self.config.pws2.is_some() || !self.pre_wait_poll || !self.uses_latest_frame_polling()
+             || self.pending_frame.is_some() || !self.poll_eye_copy()
+         {
+             return;
          }
          self.pre_wait_stats[0] += 1;
          if let Some((_, source)) = &mut self.decoder {
@@ -3819,7 +4049,16 @@ index e17ba7a41382a82f4a8c56287b173e297dd8dfa1..e27cfb104c919cbb88e11372d4f987a5
                  self.pending_frame = Some(frame);
                  self.pending_frame_selected_at = Some(Instant::now());
                  self.pre_wait_stats[1] += 1;
-@@ -508,7 +537,7 @@ impl StreamContext {
+@@ -499,7 +539,7 @@ impl StreamContext {
+     }
+ 
+     pub fn poll_frame(&mut self, frame_interval: Duration) {
+-        if self.pending_frame.is_some() || !self.poll_eye_copy() {
++        if self.config.pws2.is_some() || self.pending_frame.is_some() || !self.poll_eye_copy() {
+             return;
+         }
+         let deadline = Instant::now()
+@@ -508,7 +548,7 @@ impl StreamContext {
              );
          if let Some((_, source)) = &mut self.decoder {
              while Instant::now() < deadline {
@@ -3828,7 +4067,7 @@ index e17ba7a41382a82f4a8c56287b173e297dd8dfa1..e27cfb104c919cbb88e11372d4f987a5
                      self.pending_frame = Some(frame);
                      return;
                  }
-@@ -586,6 +615,10 @@ impl StreamContext {
+@@ -586,6 +626,10 @@ impl StreamContext {
              if let Some(f) = self.decoder.as_ref().filter(|_| self.fresh_probe)
                  .and_then(|(_, source)| source.take_freshness())
              {
@@ -3839,34 +4078,44 @@ index e17ba7a41382a82f4a8c56287b173e297dd8dfa1..e27cfb104c919cbb88e11372d4f987a5
                  alvr_graphics::log_quest_experiment(format!(
                      "[Q3PW_FRESH] wait_us={} ready={} packet_grace_us={} taken={} empty={} late_taken={} late_superseded={} \
                       superseded={} margin={:?} late={:?} edges_us={:?}",
-@@ -598,7 +631,7 @@ impl StreamContext {
+@@ -596,9 +640,17 @@ impl StreamContext {
+         }
+         let latest_wait_budget = latest_wait::selection_wait_budget(self.frame_wait_budget, frame_interval);
          let mut latest_wait_observed = None;
++        let pws2 = self.config.pws2;
++        let core = &self.core_context;
++        // Check before dequeuing: changing the lease here would unpin the last
++        // renderable AHB even if the new frame belonged to a stale geometry.
++        let accept = |meta: Option<alvr_packets::dfe::DfeFrameMetaV1>| pws2.is_none_or(|s|
++            meta.is_some_and(|m| m.stream_epoch == s.epoch
++                && m.geometry_id == core.dfe_view_id()
++                && s.geometry.valid_steps(m.shift_step)));
          if let Some((_, source)) = &mut self.decoder {
              if copy_ready && frame_result.is_none() {
 -                frame_result = source.get_frame();
-+                frame_result = source.get_ready_frame();
++                frame_result = source.get_ready_frame_if(accept);
                  immediate_ready = frame_result.is_some();
              }
              // An optimized decoder can finish just after the nonblocking poll.
-@@ -614,25 +647,25 @@ impl StreamContext {
+@@ -614,25 +666,25 @@ impl StreamContext {
                      self.event_wait_stats[0] += 1;
                      self.event_wait_stats[1] += waited.condvar_calls;
                      self.event_wait_stats[2] += waited.pending as u64;
 -                    frame_result = source.get_frame();
-+                    frame_result = source.get_ready_frame();
++                    frame_result = source.get_ready_frame_if(accept);
                  } else {
                      if self.frame_wait_event { self.event_wait_stats[3] += 1; }
                      while frame_result.is_none() && latest_wait::continue_wait(
                          started.elapsed(), latest_wait_budget, self.packet_grace_budget, source.decode_in_flight()) {
                          thread::sleep(Duration::from_micros(50));
 -                        frame_result = source.get_frame();
-+                        frame_result = source.get_ready_frame();
++                        frame_result = source.get_ready_frame_if(accept);
                      }
                  }
                  // Publication clears the in-flight flag; take a frame published after the last poll.
                  if frame_result.is_none() {
 -                    frame_result = source.get_frame();
-+                    frame_result = source.get_ready_frame();
++                    frame_result = source.get_ready_frame_if(accept);
                  }
                  let still_decoding = frame_result.is_none() && source.decode_in_flight();
                  latest_wait_observed = Some((started.elapsed().as_micros() as u64, frame_result.is_some(), still_decoding));
@@ -3874,19 +4123,11 @@ index e17ba7a41382a82f4a8c56287b173e297dd8dfa1..e27cfb104c919cbb88e11372d4f987a5
              while copy_ready && !latest_only && frame_result.is_none() && Instant::now() < frame_poll_deadline {
                  thread::sleep(Duration::from_micros(500));
 -                frame_result = source.get_frame();
-+                frame_result = source.get_ready_frame();
++                frame_result = source.get_ready_frame_if(accept);
              }
          }
  
-@@ -680,11 +713,16 @@ impl StreamContext {
-             }
-         }
- 
-+        if let Some(s)=self.config.pws2{
-+            frame_result=frame_result.filter(|f|f.meta.is_some_and(|m|
-+                m.stream_epoch==s.epoch && m.geometry_id==self.core_context.dfe_view_id() && s.geometry.valid_steps(m.shift_step)));
-+        }
-         // A ready FD orders the GPU read; it does not claim CPU completion.
+@@ -684,7 +736,8 @@ impl StreamContext {
          // Reject before changing poses or acquiring eyes, preserving the last
          // released image and its matching poses on a failed checked wait.
          #[cfg(target_os = "android")]
@@ -3896,7 +4137,7 @@ index e17ba7a41382a82f4a8c56287b173e297dd8dfa1..e27cfb104c919cbb88e11372d4f987a5
              if let Some(fd) = self.decoder.as_ref().and_then(|(_, source)| source.take_ready_fd(buffer)) {
                  if !self.renderer.wait_source_ready(fd) {
                      alvr_graphics::log_quest_experiment("[Q3PW_READY_FD] rejected_read preserve_previous_layer=true".into());
-@@ -694,30 +732,24 @@ impl StreamContext {
+@@ -694,30 +747,24 @@ impl StreamContext {
          }
  
          let (timestamp, view_params, buffer_ptr) =
@@ -3934,7 +4175,7 @@ index e17ba7a41382a82f4a8c56287b173e297dd8dfa1..e27cfb104c919cbb88e11372d4f987a5
          // OpenXR xrEndFrame samples the most recently released image. On a Quest
          // PyroWave repeat, preserve that image and its original view poses rather
          // than redrawing both eyes from the same staging textures. Initialize once
-@@ -861,6 +893,7 @@ impl Drop for StreamContext {
+@@ -861,6 +908,7 @@ impl Drop for StreamContext {
          self.renderer.drain_import_copy();
          self.input_thread_running.set(false);
          self.input_thread.take().unwrap().join().ok();
@@ -3942,7 +4183,7 @@ index e17ba7a41382a82f4a8c56287b173e297dd8dfa1..e27cfb104c919cbb88e11372d4f987a5
      }
  }
  
-@@ -871,10 +904,15 @@ fn stream_input_loop(
+@@ -871,10 +919,15 @@ fn stream_input_loop(
      stage_reference_space: &xr::Space,
      view_reference_space: &xr::Space,
      refresh_rate: f32,
@@ -3958,7 +4199,18 @@ index e17ba7a41382a82f4a8c56287b173e297dd8dfa1..e27cfb104c919cbb88e11372d4f987a5
      let mut last_controller_poses = [Pose::default(); 2];
      let mut menu_captured = false;
      let mut last_palm_poses = [Pose::default(); 2];
-@@ -960,13 +998,45 @@ fn stream_input_loop(
+@@ -918,7 +971,9 @@ fn stream_input_loop(
+         };
+ 
+         if let Some(views) = local_views {
+-            core_ctx.send_view_params(views);
++            if !dfe {
++                core_ctx.send_view_params(views);
++            }
+             last_view_params = views;
+         }
+ 
+@@ -960,13 +1015,49 @@ fn stream_input_loop(
              }
          }
  
@@ -3968,12 +4220,16 @@ index e17ba7a41382a82f4a8c56287b173e297dd8dfa1..e27cfb104c919cbb88e11372d4f987a5
 +            let reset=crate::pico_eye::GENERATION.load(std::sync::atomic::Ordering::Acquire);
 +            if reset!=generation{last_views=None;view_id=0;generation=reset;}
 +            if let Ok((flags,v))=xr_session.locate_views(xr::ViewConfigurationType::PRIMARY_STEREO,crate::to_xr_time(now),view_reference_space){
-+                if flags.contains(xr::ViewStateFlags::ORIENTATION_VALID) && v.len()==2{
++                if flags.contains(xr::ViewStateFlags::ORIENTATION_VALID | xr::ViewStateFlags::POSITION_VALID) && v.len() == 2 {
 +                    let f=[crate::from_xr_fov(v[0].fov),crate::from_xr_fov(v[1].fov)];
 +                    let r=[crate::from_xr_quat(v[0].pose.orientation),crate::from_xr_quat(v[1].pose.orientation)];
 +                    let ipd=crate::from_xr_vec3(v[0].pose.position).distance(crate::from_xr_vec3(v[1].pose.position));
 +                    if !last_views.is_some_and(|(f0,r0,i)|(0..2).all(|e|{let (a,b)=(f0[e],f[e]);[a.left-b.left,a.right-b.right,a.up-b.up,a.down-b.down].iter().all(|v|v.abs()<0.0001)}) && (i-ipd).abs()<0.0001 && (0..2).all(|e|r0[e].dot(r[e]).abs()>0.999999)){
-+                        if let Some(id)=core_ctx.dfe_views(f,r.map(|q|q.to_array())){
++                        let views = [0, 1].map(|i| ViewParams {
++                            pose: crate::from_xr_pose(v[i].pose),
++                            fov: f[i],
++                        });
++                        if let Some(id) = core_ctx.dfe_views(views) {
 +                            view_id=id;last_views=Some((f,r,ipd));
 +                        }
 +                    }
@@ -4006,7 +4262,7 @@ index e17ba7a41382a82f4a8c56287b173e297dd8dfa1..e27cfb104c919cbb88e11372d4f987a5
              fb_face_expression: interaction::get_fb_face_expression(&int_ctx.face_sources, now).or(
                  interaction::get_pico_face_expression(&int_ctx.face_sources, now),
              ),
-@@ -995,11 +1065,12 @@ fn stream_input_loop(
+@@ -995,11 +1086,12 @@ fn stream_input_loop(
              device_motions.append(&mut interaction::get_bd_motion_trackers(now, tracker));
          }
  
@@ -4535,10 +4791,40 @@ index 36a035503d4b843ff02d165f5e27f6f032492add..9d28cd06fcf7c96f5be29098578c92fd
  
  glow = "0.16"
 diff --git a/alvr/graphics/resources/present_ycbcr.glsl b/alvr/graphics/resources/present_ycbcr.glsl
-index c0a04d8a1ee2a028abd4419b7be1dccea4ea241b..89ae12ecaa9592943b343594beb4e7d6e506b461 100644
+index c0a04d8a1ee2a028abd4419b7be1dccea4ea241b..ba8339e68637e9dbb9eb0991c22b8f1880c6347e 100644
 --- a/alvr/graphics/resources/present_ycbcr.glsl
 +++ b/alvr/graphics/resources/present_ycbcr.glsl
-@@ -51,8 +51,17 @@ vec3 q3pw_present_sample(highp vec2 uv) {
+@@ -14,8 +14,17 @@ uniform highp vec2 q3pw_frame_size;
+ uniform bool q3pw_444_pairs;
+ highp vec2 q3pw_tex_size;
+ 
++vec4 q3pw_quad(highp ivec2 q) {
++#ifdef P4PW_DFE_GRID
++    // Integer fetch keeps adjacent planes/quads out of the filter footprint.
++    return texelFetch(tex, q, 0);
++#else
++    return texture(tex, (vec2(q) + 0.5) / q3pw_tex_size);
++#endif
++}
++
+ float q3pw_luma(highp ivec2 p) {
+-    vec4 quad = texture(tex, (vec2(p >> 1) + 0.5) / q3pw_tex_size);
++    vec4 quad = q3pw_quad(p >> 1);
+     int i = (p.x & 1) | ((p.y & 1) << 1);
+     return i == 0 ? quad.r : i == 1 ? quad.g : i == 2 ? quad.b : quad.a;
+ }
+@@ -36,8 +45,8 @@ vec3 q3pw_present_sample(highp vec2 uv) {
+     highp ivec2 last = ivec2(q3pw_frame_size) - 1;
+     q3pw_tex_size = vec2(textureSize(tex, 0));
+ #ifdef Q3PW_FFE
+-    // Filter luma bilinearly like the RGBA path's sampler, but only along axes in a compressed
+-    // band: the centre maps 1:1 onto decoded pixels, so there the nearest pixel is exact. Each
++    // Filter luma bilinearly like the RGBA path's sampler. Skip axes only where the
++    // centre has a 1:1 integer translation onto decoded pixel centres. Each
+     // packed luma read is a texture fetch, and filtering everywhere cost about 2 ms per frame.
+     // The renderer draws each band with a scissor and a program compiled for it
+     // (Q3PW_FFE_FILTER_X/Y); with run-time branches the drivers fetched all four pixels anyway.
+@@ -51,8 +60,17 @@ vec3 q3pw_present_sample(highp vec2 uv) {
      base.y = floor(p.y);
  #endif
      vec2 f = p - base;
@@ -4558,6 +4844,42 @@ index c0a04d8a1ee2a028abd4419b7be1dccea4ea241b..89ae12ecaa9592943b343594beb4e7d6
      float Y = q3pw_luma(i0);
  #ifdef Q3PW_FFE_FILTER_X
      Y = mix(Y, q3pw_luma(ivec2(i1.x, i0.y)), f.x);
+@@ -120,6 +138,13 @@ vec3 q3pw_present_sample(highp vec2 uv) {
+     highp vec2 half_size = q3pw_frame_size * 0.5;
+     highp vec2 c = clamp(pos * 0.5, vec2(0.5), half_size - 0.5);
+     highp float v = c.y / half_size.y;
++#ifdef P4PW_DFE_GRID
++    // Both luma and full-resolution chroma use the same inverse position and
++    // valid coded rect. The right eye is flush RIGHT, with padding at the seam.
++    highp ivec2 chroma_pixel = clamp(ivec2(pos), low, high);
++#else
++    highp ivec2 chroma_pixel = clamp(ivec2(pos), ivec2(0), last);
++#endif
+     vec2 chroma;
+ #if defined(Q3PW_EYE_PROBE) && Q3PW_EYE_PROBE == 3
+     // Diagnostic: luma reads only.
+@@ -129,16 +154,16 @@ vec3 q3pw_present_sample(highp vec2 uv) {
+ #endif
+     if (q3pw_tex_size.x > q3pw_frame_size.x && q3pw_444_pairs) {
+         // Mode 8: (Cb, Cr) of the pixel pair in RG (left pixel) and BA (right pixel).
+-        highp ivec2 p = clamp(ivec2(pos), ivec2(0), last);
++        highp ivec2 p = chroma_pixel;
+         highp vec2 t = vec2(float(p.x >> 1) + (1.0 + float(p.y & 1)) * half_size.x, float(p.y >> 1)) + 0.5;
+         vec4 pair = texture(tex, t / q3pw_tex_size);
+         chroma = ((p.x & 1) == 1 ? pair.ba : pair.rg) - 0.5;
+     } else if (q3pw_tex_size.x > q3pw_frame_size.x) {
+         // Mode 7: full-resolution Cb and Cr, the same quad texel and channel as the luma pixel.
+-        highp ivec2 p = clamp(ivec2(pos), ivec2(0), last);
+-        highp vec2 t = vec2(p >> 1) + 0.5;
+-        vec4 cb = texture(tex, (t + vec2(half_size.x, 0.0)) / q3pw_tex_size);
+-        vec4 cr = texture(tex, (t + vec2(q3pw_frame_size.x, 0.0)) / q3pw_tex_size);
++        highp ivec2 p = chroma_pixel;
++        highp ivec2 q = p >> 1;
++        vec4 cb = q3pw_quad(q + ivec2(int(half_size.x), 0));
++        vec4 cr = q3pw_quad(q + ivec2(int(q3pw_frame_size.x), 0));
+         bool ox = (p.x & 1) == 1;
+         bool oy = (p.y & 1) == 1;
+         chroma = (ox ? (oy ? vec2(cb.a, cr.a) : vec2(cb.g, cr.g)) : (oy ? vec2(cb.b, cr.b) : vec2(cb.r, cr.r))) - 0.5;
 diff --git a/alvr/graphics/resources/staging_fragment.glsl b/alvr/graphics/resources/staging_fragment.glsl
 index 7236535dfbd7196f77a29c1e5f9dbc279e211dae..f82448df6946c633883158e22ac2e0355f1b0440 100644
 --- a/alvr/graphics/resources/staging_fragment.glsl
@@ -4612,9 +4934,17 @@ index c602c2f8381f28fb97ac89c4c5f169309faabcf1..81dd7274ffdcedaa6b26e09c64718dde
          if pc.view_idx == 1 {
              corrected_uv.x = 1.0 - corrected_uv.x;
 diff --git a/alvr/graphics/src/direct_eye.rs b/alvr/graphics/src/direct_eye.rs
-index 8758d7da57125fdf303d716deaa4421660685e27..8f149d636a619f84e967a96e66e79f2d8e88c26b 100644
+index 8758d7da57125fdf303d716deaa4421660685e27..a2e37716a20b440a8ab75af4b7faf276b3ff5b2d 100644
 --- a/alvr/graphics/src/direct_eye.rs
 +++ b/alvr/graphics/src/direct_eye.rs
+@@ -1,6 +1,6 @@
+ //! Opt-in SDR, unwarped PyroWave AHB -> acquired OpenXR eye-image copy.
+ //! Vulkan decoding retains its consumer lease until BOTH eyes finish sampling.
+-//! An opt-in GL fence allows CPU overlap; the default remains synchronous.
++//! A GL fence allows CPU overlap without returning the decoder's source lease early.
+ use super::{egl, GraphicsContext, GL_TEXTURE_EXTERNAL_OES};
+ use alvr_common::glam::UVec2;
+ use glow::{self as gl, HasContext};
 @@ -41,14 +41,6 @@ pub(super) fn present_ycbcr_layout(buffer: *const c_void, eye: UVec2) -> bool {
      { let _ = (buffer, eye); false }
  }
@@ -4638,25 +4968,74 @@ index 8758d7da57125fdf303d716deaa4421660685e27..8f149d636a619f84e967a96e66e79f2d
      pub srgb_correction: bool,
      pub srgb_target: bool,
      pub fix_limited_range: bool,
-@@ -214,6 +207,8 @@ pub struct DirectEyeRenderer {
+@@ -213,7 +206,8 @@ pub struct DirectEyeRenderer {
+     // for each luma filter (bit 0 along x, bit 1 along y; only filter 0 without light foveation) ...
      present: Option<Vec<(gl::Program, gl::UniformLocation, gl::UniformLocation, Option<gl::UniformLocation>)>>,
      // ... drawn per eye as these scissored regions of the eye image.
-     regions: [Vec<(usize, [i32; 4])>; 2],
-+    prepared:[Option<(u32,[i16;2],[f32;16])>;2],
+-    regions: [Vec<(usize, [i32; 4])>; 2],
++    eye_grid: DirectEyeGrid,
 +    dynamic_uniforms:std::collections::HashMap<gl::Program,gl::UniformLocation>,
      flip: bool,
      asynchronous: Cell<bool>,
      copy_wait_ns: i32,
-@@ -257,7 +252,7 @@ pub(super) fn foveation_regions(size: UVec2, params: Option<&[f32; 16]>, eye: us
+@@ -257,7 +251,55 @@ pub(super) fn foveation_regions(size: UVec2, params: Option<&[f32; 16]>, eye: us
      regions
  }
  
 -unsafe fn compile_program(gl: &gl::Context, foveation: bool, present: bool, filter: usize, probe: i32, sharpen: i32, scaled: bool) -> Result<gl::Program, String> {
++// CPU state shared by the live GL renderer and its geometry tests.
++pub(super) struct DirectEyeGrid {
++    pub(super) prepared: [Option<(u32, [i16; 2], [f32; 16])>; 2],
++    pub(super) regions: [Vec<(usize, [i32; 4])>; 2],
++    resolution: UVec2,
++    expanded: UVec2,
++    flip: bool,
++}
++
++impl DirectEyeGrid {
++    pub(super) fn new(resolution: UVec2, expanded: UVec2, flip: bool, params: Option<&[f32; 16]>) -> Self {
++        Self {
++            prepared: [None; 2],
++            regions: std::array::from_fn(|eye| {
++                // A smaller viewport needs bilinear luma in both axes even in
++                // the centre. It needs just one program/draw, not nine copies.
++                let params = if resolution == expanded { params } else { None };
++                foveation_regions(resolution, params, eye, flip)
++            }),
++            resolution,
++            expanded,
++            flip,
++        }
++    }
++
++    pub(super) fn prepare_eye(&mut self, id: u32, eye: usize, steps: [i16; 2], params: [f32; 16]) {
++        if self.prepared[eye].is_some_and(|(old, step, _)| old == id && step == steps) {
++            return;
++        }
++        if self.resolution == self.expanded {
++            // In the centre, coded pixel x = expanded pixel x - c1 * width
++            // (same for y). Light/Balanced may put the grid on a fractional
++            // texel even at full size. Select the bilinear program on that axis.
++            let offset = [params[0] * self.expanded.x as f32, params[1] * self.expanded.y as f32];
++            let fractional = offset.map(|v| (v - v.round()).abs() > 0.01);
++            let mask = usize::from(fractional[0]) | (usize::from(fractional[1]) << 1);
++            self.regions[eye] = foveation_regions(self.resolution, Some(&params), eye, self.flip);
++            for (filter, _) in &mut self.regions[eye] {
++                *filter |= mask;
++            }
++            if mask == 3 {
++                self.regions[eye] = vec![(3, [0, 0, self.resolution.x as i32, self.resolution.y as i32])];
++            }
++        }
++        self.prepared[eye] = Some((id, steps, params));
++    }
++}
++
 +unsafe fn compile_program(gl: &gl::Context, foveation: bool, present: bool, filter: usize, probe: i32, sharpen: i32, scaled: bool, dfe: bool) -> Result<gl::Program, String> {
      let program = gl.create_program()?;
      let mut shaders = Vec::new();
      let result = (|| {
-@@ -268,7 +263,11 @@ unsafe fn compile_program(gl: &gl::Context, foveation: bool, present: bool, filt
+@@ -268,7 +310,11 @@ unsafe fn compile_program(gl: &gl::Context, foveation: bool, present: bool, filt
              let shader = gl.create_shader(kind)?;
              shaders.push(shader);
              let source = if kind == gl::FRAGMENT_SHADER && foveation {
@@ -4669,7 +5048,7 @@ index 8758d7da57125fdf303d716deaa4421660685e27..8f149d636a619f84e967a96e66e79f2d
                      .replace("// Q3PW_FOVEATION_FUNCTION", include_str!("../resources/light_foveation.glsl"))
              } else { source.to_owned() };
              let source = if kind == gl::FRAGMENT_SHADER { present_ycbcr_source(&source, present) } else { source };
-@@ -315,7 +314,7 @@ unsafe fn compile_program(gl: &gl::Context, foveation: bool, present: bool, filt
+@@ -315,7 +361,7 @@ unsafe fn compile_program(gl: &gl::Context, foveation: bool, present: bool, filt
  impl DirectEyeRenderer {
      /// Any compile/import-target failure leaves the existing renderer usable.
      pub fn new(context: Rc<GraphicsContext>, config: &DirectEyeConfig,
@@ -4678,7 +5057,7 @@ index 8758d7da57125fdf303d716deaa4421660685e27..8f149d636a619f84e967a96e66e79f2d
          context.make_current();
          let gl = &context.gl_context;
          unsafe {
-@@ -334,7 +333,7 @@ impl DirectEyeRenderer {
+@@ -334,7 +380,7 @@ impl DirectEyeRenderer {
              if ablate > 1 { import_diagnostic(4, format!("[Q3PW_EYE_ABLATE] fraction=1/{ablate} image_incorrect=true")); }
              let probe = eye_probe_requested();
              if probe != 0 { import_diagnostic(4, format!("[Q3PW_EYE_PROBE] mode={probe} image_incorrect=true")); }
@@ -4687,7 +5066,7 @@ index 8758d7da57125fdf303d716deaa4421660685e27..8f149d636a619f84e967a96e66e79f2d
              let sharpen = match sharpen_requested() {
                  _ if config.foveation.is_some() || scaled => 0,
                  -1 => config.sharpening.min(100) as i32,
-@@ -345,15 +344,20 @@ impl DirectEyeRenderer {
+@@ -345,15 +391,20 @@ impl DirectEyeRenderer {
                  let kernel = if sharpen_cas_requested() { "cas" } else { "linear" };
                  import_diagnostic(4, format!("[Q3PW_SHARPEN] sharpness={sharpen} area={sharpen_area} kernel={kernel}"));
              }
@@ -4696,7 +5075,8 @@ index 8758d7da57125fdf303d716deaa4421660685e27..8f149d636a619f84e967a96e66e79f2d
              // Compiled up front so the first mode-5 frame does not stall; without them such frames
              // take the staging path (can_render), which converts them too. With foveation they are
              // the four filter combinations; with sharpening, plain (0) and sharpened (1).
-             let filters = if config.foveation.is_some() { 4 } else if sharpen != 0 { 2 } else { 1 };
+-            let filters = if config.foveation.is_some() { 4 } else if sharpen != 0 { 2 } else { 1 };
++            let filters = if config.foveation.is_some() && !scaled { 4 } else if sharpen != 0 { 2 } else { 1 };
              let mut present_programs = Some(Vec::new());
              for filter in 0..filters {
 -                let (ffe_filter, sharpen) = if config.foveation.is_some() { (filter, 0) } else { (0, sharpen * filter as i32) };
@@ -4711,7 +5091,7 @@ index 8758d7da57125fdf303d716deaa4421660685e27..8f149d636a619f84e967a96e66e79f2d
                      Ok(program) => present_programs.as_mut().unwrap().push(program),
                      Err(error) => {
                          import_diagnostic(5, format!("[Q3PW_PRESENT_YCBCR] direct program {filter} failed: {error}"));
-@@ -402,7 +406,7 @@ impl DirectEyeRenderer {
+@@ -402,7 +453,7 @@ impl DirectEyeRenderer {
                      gl.uniform_4_f32_slice(Some(&location("ffe_p[0]")?), params);
                      gl.uniform_2_f32(Some(&location("ffe_half_texel")?), 0.25 / encoded.x as f32, 0.5 / encoded.y as f32);
                      import_diagnostic(4, format!("[Q3PW_LIGHT_FFE] direct=true expanded_eye={}x{} encoded_eye={}x{} edge={:.2}x{:.2} fixed=true",
@@ -4720,7 +5100,24 @@ index 8758d7da57125fdf303d716deaa4421660685e27..8f149d636a619f84e967a96e66e79f2d
                  }
                  Ok((view_idx, flip_y))
              };
-@@ -447,10 +451,11 @@ impl DirectEyeRenderer {
+@@ -415,11 +466,11 @@ impl DirectEyeRenderer {
+                     for &present in &programs { gl.delete_program(present); }
+                 }).ok()
+             });
+-            let regions = [0, 1].map(|eye| if sharpen != 0 {
+-                sharpen_regions(config.resolution, sharpen_area, eye)
+-            } else {
+-                foveation_regions(config.resolution, config.foveation.as_ref().map(|(_, params, _)| params), eye, flip)
+-            });
++            let mut eye_grid = DirectEyeGrid::new(config.resolution, config.decoded, flip,
++                config.foveation.as_ref().map(|(_, params, _)| params));
++            if sharpen != 0 {
++                eye_grid.regions = [0, 1].map(|eye| sharpen_regions(config.resolution, sharpen_area, eye));
++            }
+             import_diagnostic(4, format!("[Q3PW_PRESENT_YCBCR] direct program ready={}", present.is_some()));
+             let setup = (|| {
+                 let (view_idx, flip_y) = init_program(program, false)?;
+@@ -447,10 +498,11 @@ impl DirectEyeRenderer {
              match setup {
                  Ok((view_idx, flip_y)) => {
                      let timer = RefCell::new(super::eye_timer::EyeTimer::new(&context));
@@ -4731,23 +5128,20 @@ index 8758d7da57125fdf303d716deaa4421660685e27..8f149d636a619f84e967a96e66e79f2d
                      vertex_array, framebuffers, resolution: config.resolution, decoded, layout_logged: Cell::new(false),
 -                    view_idx, flip_y, present, regions, flip, asynchronous: Cell::new(asynchronous),
 +                    dynamic_uniforms:std::iter::once(program).chain(present.iter().flatten().map(|p|p.0)).filter_map(|p|gl.get_uniform_location(p,"ffe_p[0]").map(|l|(p,l))).collect(),
-+                    prepared:[None;2],view_idx, flip_y, present, regions, flip, asynchronous: Cell::new(asynchronous),
++                    view_idx, flip_y, present, eye_grid, flip, asynchronous: Cell::new(asynchronous),
                      image_cache_enabled: Cell::new(image_cache_requested && cfg!(target_os = "android")),
                      timer,
                      native_release, release_active: Cell::new(true), source_release_token: Cell::new(0),
-@@ -627,7 +632,18 @@ impl DirectEyeRenderer {
+@@ -627,7 +679,15 @@ impl DirectEyeRenderer {
      /// The caller has acquired/waited both indices and retains the PyroWave
      /// source lease until poll_copy completes. These textures are borrowed;
      /// this object owns ONLY its FBOs/program/external texture/VAO.
 -    pub unsafe fn render(&self, buffer: *mut c_void, indices: [u32; 2]) {
-+    pub fn prepare_eye(&mut self,id:u32,eye:usize,k:[i16;2],params:[f32;16]){
-+        if !self.prepared[eye].is_some_and(|(old,step,_)|old==id && step==k){
-+            self.regions[eye]=foveation_regions(self.resolution,Some(&params),eye,self.flip);
-+            self.prepared[eye]=Some((id,k,params));
-+        }
++    pub fn prepare_eye(&mut self, id: u32, eye: usize, k: [i16; 2], params: [f32; 16]) {
++        self.eye_grid.prepare_eye(id, eye, k, params);
 +    }
 +    unsafe fn apply_eye(&self,eye:usize,p:gl::Program){
-+        if let (Some((_,_,params)),Some(loc))=(self.prepared[eye],self.dynamic_uniforms.get(&p)){
++        if let (Some((_,_,params)),Some(loc))=(self.eye_grid.prepared[eye],self.dynamic_uniforms.get(&p)){
 +            self.context.gl_context.uniform_4_f32_slice(Some(loc),&params);
 +        }
 +    }
@@ -4755,7 +5149,7 @@ index 8758d7da57125fdf303d716deaa4421660685e27..8f149d636a619f84e967a96e66e79f2d
          if self.pending.borrow().is_some() { self.drain_copy(); }
          if self.release_fd.borrow().is_some() { self.reject_release_fence(); }
          self.context.make_current();
-@@ -679,6 +695,7 @@ impl DirectEyeRenderer {
+@@ -679,17 +739,19 @@ impl DirectEyeRenderer {
                  if self.invalidate { gl.invalidate_framebuffer(gl::DRAW_FRAMEBUFFER, &[gl::COLOR_ATTACHMENT0]); }
                  let Some(programs) = present else {
                      if self.ablate > 1 { gl.scissor(0, 0, self.resolution.x as i32, self.resolution.y as i32 / self.ablate); }
@@ -4763,8 +5157,9 @@ index 8758d7da57125fdf303d716deaa4421660685e27..8f149d636a619f84e967a96e66e79f2d
                      gl.uniform_1_i32(Some(&self.view_idx), eye as i32);
                      gl.draw_arrays(gl::TRIANGLE_STRIP, 0, 4);
                      continue;
-@@ -686,10 +703,11 @@ impl DirectEyeRenderer {
-                 for &(filter, [x, y, width, height]) in &self.regions[eye] {
+                 };
+-                for &(filter, [x, y, width, height]) in &self.regions[eye] {
++                for &(filter, [x, y, width, height]) in &self.eye_grid.regions[eye] {
                      let (program, view_idx, flip_y, pairs) = &programs[filter];
                      gl.use_program(Some(*program));
 +                    self.apply_eye(eye,*program);
@@ -4876,7 +5271,7 @@ index 0b13bfbd3574acb6b64d7d51ed865c188bd68cc9..ea5abe664f0c40c34ee79061a51da9fd
              for framebuffer in &self.framebuffers {
                  ck!(gl.delete_framebuffer(*framebuffer));
 diff --git a/alvr/graphics/src/stream.rs b/alvr/graphics/src/stream.rs
-index f79f2a6bfafe4ad5928e103d86b3361e4fef814d..304edaa80a73c5508fab8ab0a67c36fb51d4f9bc 100644
+index f79f2a6bfafe4ad5928e103d86b3361e4fef814d..8847882e296875219d50c593818811dc09b9e0ee 100644
 --- a/alvr/graphics/src/stream.rs
 +++ b/alvr/graphics/src/stream.rs
 @@ -3,6 +3,7 @@ use alvr_common::{
@@ -4887,7 +5282,17 @@ index f79f2a6bfafe4ad5928e103d86b3361e4fef814d..304edaa80a73c5508fab8ab0a67c36fb
  use alvr_session::{FoveatedEncodingConfig, PassthroughMode, UpscalingConfig};
  use std::{cell::Cell, collections::HashMap, ffi::c_void, iter, mem, ptr, rc::Rc};
  use wgpu::{
-@@ -78,12 +79,29 @@ pub struct StreamRenderer {
+@@ -40,8 +41,7 @@ const FFE_PARAMS_SIZE: u64 = 32 * mem::size_of::<f32>() as u64;
+ /// padding to get wrong.
+ fn ffe_params_bytes(per_eye: [[f32; 16]; 2]) -> [u8; FFE_PARAMS_SIZE as usize] {
+     let mut bytes = [0u8; FFE_PARAMS_SIZE as usize];
+-    let flat = per_eye.concat();
+-    for (chunk, value) in bytes.chunks_exact_mut(4).zip(flat) {
++    for (chunk, value) in bytes.chunks_exact_mut(4).zip(per_eye.into_iter().flatten()) {
+         chunk.copy_from_slice(&value.to_le_bytes());
+     }
+     bytes
+@@ -78,12 +78,29 @@ pub struct StreamRenderer {
      direct_eye_config: Option<DirectEyeConfig>,
      direct_eye_renderer: Option<DirectEyeRenderer>,
      direct_eye_enabled: bool,
@@ -4917,7 +5322,7 @@ index f79f2a6bfafe4ad5928e103d86b3361e4fef814d..304edaa80a73c5508fab8ab0a67c36fb
      #[expect(clippy::too_many_arguments)]
      pub fn new(
          context: Rc<GraphicsContext>,
-@@ -92,6 +110,7 @@ impl StreamRenderer {
+@@ -92,6 +109,7 @@ impl StreamRenderer {
          swapchain_textures: [Vec<u32>; 2],
          target_format: u32,
          foveated_encoding: Option<FoveatedEncodingConfig>,
@@ -4925,7 +5330,7 @@ index f79f2a6bfafe4ad5928e103d86b3361e4fef814d..304edaa80a73c5508fab8ab0a67c36fb
          enable_srgb_correction: bool,
          fix_limited_range: bool,
          encoding_gamma: f32,
-@@ -100,10 +119,25 @@ impl StreamRenderer {
+@@ -100,10 +118,25 @@ impl StreamRenderer {
      ) -> Self {
          let device = &context.device;
  
@@ -4955,7 +5360,7 @@ index f79f2a6bfafe4ad5928e103d86b3361e4fef814d..304edaa80a73c5508fab8ab0a67c36fb
              && upscaling.is_none()
              && matches!(target_format, glow::SRGB8_ALPHA8 | glow::RGBA8))
              .then(|| DirectEyeConfig { textures: swapchain_textures.clone(),
-@@ -111,12 +145,11 @@ impl StreamRenderer {
+@@ -111,12 +144,11 @@ impl StreamRenderer {
                  srgb_target: target_format == glow::SRGB8_ALPHA8,
                  // Direct eye copy serves only PyroWave, whose buffers are already full range.
                  fix_limited_range: false, encoding_gamma, sharpening,
@@ -4971,7 +5376,7 @@ index f79f2a6bfafe4ad5928e103d86b3361e4fef814d..304edaa80a73c5508fab8ab0a67c36fb
                  }) });
  
          let target_format = super::gl_format_to_wgpu(target_format);
-@@ -174,25 +207,13 @@ impl StreamRenderer {
+@@ -174,25 +206,13 @@ impl StreamRenderer {
              ("ENCODING_GAMMA".into(), encoding_gamma.into()),
          ]);
  
@@ -5003,7 +5408,7 @@ index f79f2a6bfafe4ad5928e103d86b3361e4fef814d..304edaa80a73c5508fab8ab0a67c36fb
          } else {
              base_view_resolution
          };
-@@ -333,15 +354,21 @@ impl StreamRenderer {
+@@ -333,15 +353,24 @@ impl StreamRenderer {
              direct_eye_config,
              direct_eye_renderer: None,
              direct_eye_enabled: false,
@@ -5020,12 +5425,15 @@ index f79f2a6bfafe4ad5928e103d86b3361e4fef814d..304edaa80a73c5508fab8ab0a67c36fb
 +
      pub fn set_import_copy_sync(&mut self, enabled: bool) {
          self.drain_import_copy();
++        // Retire EGL imports while their decoder is still alive. A new ring
++        // gets new bindings even if direct copy is disabled on the next stream.
++        self.direct_eye_renderer = None;
          self.wait_for_import_copy = enabled;
 +        self.leased_444_pairs = false;
          // Called before decoder replacement: never retain a pointer into a
          // destroyed decoder's pool. Other codecs do not provide this lease.
          self.leased_pyrowave_buffer.set(ptr::null_mut());
-@@ -349,13 +376,15 @@ impl StreamRenderer {
+@@ -349,13 +378,15 @@ impl StreamRenderer {
          self.direct_eye_enabled = false;
      }
  
@@ -5043,21 +5451,13 @@ index f79f2a6bfafe4ad5928e103d86b3361e4fef814d..304edaa80a73c5508fab8ab0a67c36fb
                  self.direct_eye_renderer = Some(renderer);
                  self.direct_eye_enabled = true;
              }
-@@ -407,6 +436,27 @@ impl StreamRenderer {
+@@ -407,6 +438,19 @@ impl StreamRenderer {
      /// value: face data does not respect `target_timestamp` (see the note on `Tracking` in
      /// alvr/packets/src/lib.rs), so the client cannot reconstruct which gaze the server used.
      /// Re-deriving it here would silently drift out of step and smear the image.
 +    pub fn prepare_dfe(&mut self, id: u32, k: [[i16; 2]; 2]) {
 +        let Some(g) = self.dfe else { return };
-+        if g.geometry_id != id || self.dfe_key == Some((id, k)) {
-+            return;
-+        }
-+        self.dfe_key = Some((id, k));
-+        let params = g.shifts(k).map(|shift| params_for_grid(
-+            glam::Vec2::from_array(g.aligned_center),
-+            glam::Vec2::from_array(g.edge_ratio),
-+            glam::Vec2::from_array(shift),
-+        ));
++        let Some(params) = prepare_dfe_grid(g, &mut self.dfe_key, id, k) else { return };
 +        if let Some(r) = &mut self.direct_eye_renderer {
 +            for eye in 0..2 {
 +                r.prepare_eye(id, eye, k[eye], params[eye]);
@@ -5071,7 +5471,7 @@ index f79f2a6bfafe4ad5928e103d86b3361e4fef814d..304edaa80a73c5508fab8ab0a67c36fb
      pub fn set_foveation_center(&self, center_shift: [glam::Vec2; 2]) {
          let Some((resolution, config)) = &self.foveated_encoding else {
              return;
-@@ -443,7 +493,7 @@ impl StreamRenderer {
+@@ -443,7 +487,7 @@ impl StreamRenderer {
              && view_params.iter().all(|view| view.reprojection_rotation == Quat::IDENTITY)
          {
              if let Some(renderer) = self.direct_eye_renderer.as_ref().filter(|r| r.can_render(source)) {
@@ -5080,7 +5480,7 @@ index f79f2a6bfafe4ad5928e103d86b3361e4fef814d..304edaa80a73c5508fab8ab0a67c36fb
                  self.last_copy_direct.set(true);
                  return;
              }
-@@ -459,7 +509,7 @@ impl StreamRenderer {
+@@ -459,7 +503,7 @@ impl StreamRenderer {
          // A direct-only prior frame has no staging copy: use its protected
          // source on fallback (e.g. passthrough configuration changed on a repeat).
          if !source.is_null() {
@@ -5089,7 +5489,33 @@ index f79f2a6bfafe4ad5928e103d86b3361e4fef814d..304edaa80a73c5508fab8ab0a67c36fb
          }
  
          let mut encoder = self
-@@ -639,18 +689,12 @@ pub fn foveated_encoding_shader_constants(
+@@ -527,6 +571,25 @@ impl StreamRenderer {
+     }
+ }
+ 
++fn prepare_dfe_grid(
++    geometry: DfeGeometryV1,
++    dfe_key: &mut Option<(u32, [[i16; 2]; 2])>,
++    id: u32,
++    steps: [[i16; 2]; 2],
++) -> Option<[[f32; 16]; 2]> {
++    // The caller already checked the acknowledged epoch and view ID. The
++    // handshake geometry is the immutable shape, not the active view ID.
++    if id == 0 || *dfe_key == Some((id, steps)) {
++        return None;
++    }
++    *dfe_key = Some((id, steps));
++    Some(geometry.shifts(steps).map(|shift| params_for_grid(
++        glam::Vec2::from_array(geometry.aligned_center),
++        glam::Vec2::from_array(geometry.edge_ratio),
++        glam::Vec2::from_array(shift),
++    )))
++}
++
+ fn set_passthrough_push_constants(render_pass: &mut RenderPass, config: Option<&PassthroughMode>) {
+     const DEG_TO_NORM: f32 = 1. / 360.;
+ 
+@@ -639,18 +702,12 @@ pub fn foveated_encoding_shader_constants(
      let view_resolution = expanded_view_resolution.as_vec2();
  
      let center_size = glam::vec2(config.center_size_x, config.center_size_y);
@@ -5108,7 +5534,7 @@ index f79f2a6bfafe4ad5928e103d86b3361e4fef814d..304edaa80a73c5508fab8ab0a67c36fb
      let foveation_scale = center_size_aligned + (1. - center_size_aligned) / edge_ratio;
  
      let optimized_view_resolution = foveation_scale * view_resolution;
-@@ -660,27 +704,13 @@ pub fn foveated_encoding_shader_constants(
+@@ -660,27 +717,13 @@ pub fn foveated_encoding_shader_constants(
  
      let view_ratio_aligned = optimized_view_resolution / optimized_view_resolution_aligned;
  
@@ -5142,7 +5568,7 @@ index f79f2a6bfafe4ad5928e103d86b3361e4fef814d..304edaa80a73c5508fab8ab0a67c36fb
          ("ENABLE_FFE", 1.),
          ("VIEW_WIDTH_RATIO", view_ratio_aligned.x),
          ("VIEW_HEIGHT_RATIO", view_ratio_aligned.y),
-@@ -691,26 +721,19 @@ pub fn foveated_encoding_shader_constants(
+@@ -691,26 +734,19 @@ pub fn foveated_encoding_shader_constants(
      ]
      .iter()
      .map(|(k, v)| (k.to_string(), *v as f64))
@@ -5173,7 +5599,7 @@ index f79f2a6bfafe4ad5928e103d86b3361e4fef814d..304edaa80a73c5508fab8ab0a67c36fb
      let view_resolution = expanded_view_resolution.as_vec2();
  
      let center_size = glam::vec2(config.center_size_x, config.center_size_y);
-@@ -721,10 +744,14 @@ pub fn foveated_encoding_dynamic_params(
+@@ -721,10 +757,14 @@ pub fn foveated_encoding_dynamic_params(
          1. - (edge_size / (edge_ratio * 2.)).ceil() * (edge_ratio * 2.) / view_resolution;
  
      let edge_size_aligned = view_resolution - center_size_aligned * view_resolution;
@@ -5191,7 +5617,7 @@ index f79f2a6bfafe4ad5928e103d86b3361e4fef814d..304edaa80a73c5508fab8ab0a67c36fb
      let c0 = (1. - center_size_aligned) * 0.5;
      let c1 = (edge_ratio - 1.) * c0 * (center_shift_aligned + 1.) / edge_ratio;
      let c2 = (edge_ratio - 1.) * center_size_aligned + 1.;
-@@ -734,16 +761,23 @@ pub fn foveated_encoding_dynamic_params(
+@@ -734,16 +774,23 @@ pub fn foveated_encoding_dynamic_params(
      let lo_bound_c = c0 * (center_shift_aligned + 1.) / c2;
      let hi_bound_c = c0 * (center_shift_aligned - 1.) / c2 + 1.;
  
@@ -5221,13 +5647,176 @@ index f79f2a6bfafe4ad5928e103d86b3361e4fef814d..304edaa80a73c5508fab8ab0a67c36fb
  
      [
          c1.x, c1.y, lo_bound.x, lo_bound.y,
-@@ -753,6 +787,53 @@ pub fn foveated_encoding_dynamic_params(
+@@ -753,6 +800,216 @@ pub fn foveated_encoding_dynamic_params(
      ]
  }
  
 +#[cfg(test)]
 +mod dfe_grid_tests {
 +    use super::*;
++    use crate::direct_eye::DirectEyeGrid;
++    use alvr_packets::dfe::ViewsConfigV2;
++
++    #[test]
++    fn acknowledged_view_update_prepares_both_eyes_and_retiles_direct_draw() {
++        let g = DfeGeometryV1::light(1, [3840; 2]).unwrap();
++        let center = glam::Vec2::from_array(g.aligned_center);
++        let edge = glam::Vec2::from_array(g.edge_ratio);
++        let initial = params_for_grid(center, edge, glam::Vec2::ZERO);
++        let steps = [[64, -18], [-32, 26]];
++        for n in [3840, 3552] {
++            let mut key = None;
++            let mut direct = DirectEyeGrid::new(UVec2::splat(n), UVec2::splat(3840), true, Some(&initial));
++            let before = direct.regions.clone();
++            assert!(prepare_dfe_grid(g, &mut key, 0, steps).is_none());
++            let params = prepare_dfe_grid(g, &mut key, 2, steps).unwrap();
++            assert_eq!(key, Some((2, steps)));
++            assert_ne!(params[0], params[1]);
++            assert_ne!(params[0], initial);
++            assert_ne!(params[1], initial);
++            let uniform = ffe_params_bytes(params);
++            for i in 0..2 {
++                direct.prepare_eye(2, i, steps[i], params[i]);
++                assert_eq!(direct.prepared[i], Some((2, steps[i], params[i])));
++                assert_eq!(&uniform[i * 64..i * 64 + 4], &params[i][0].to_le_bytes());
++                if n == 3840 {
++                    assert_ne!(direct.regions[i], before[i]);
++                    let rect = direct.regions[i].iter().find(|(filter, _)| *filter == 0).unwrap().1;
++                    let x = if i == 0 { params[i][2] } else { 1.0 - params[i][4] };
++                    let y = 1.0 - params[i][5]; // OpenGL window origin is bottom-left.
++                    assert_eq!(rect[..2], [(x * n as f32).round() as i32, (y * n as f32).round() as i32]);
++                } else {
++                    assert_eq!(direct.regions[i], [(0, [0, 0, 3552, 3552])]); // compiled XY filter
++                }
++            }
++            assert!(prepare_dfe_grid(g, &mut key, 2, steps).is_none());
++            assert_eq!(prepare_dfe_grid(g, &mut key, 3, steps), Some(params));
++            let fractional = [[65, -19], [-31, 27]];
++            let changed = prepare_dfe_grid(g, &mut key, 3, fractional).unwrap();
++            for i in 0..2 {
++                direct.prepare_eye(3, i, fractional[i], changed[i]);
++                assert_eq!(direct.prepared[i], Some((3, fractional[i], changed[i])));
++                if n == 3840 {
++                    assert_eq!(direct.regions[i], [(3, [0, 0, 3840, 3840])]);
++                }
++            }
++        }
++    }
++
++    // CPU evaluation of CompressAxisAlignedPixelShader on the valid (unpadded) interval.
++    fn expand(v: f32, center: f32, ratio: f32, shift: f32) -> f32 {
++        let c0 = (1. - center) * 0.5;
++        let c1 = (ratio - 1.) * c0 * (shift + 1.) / ratio;
++        let c2 = (ratio - 1.) * center + 1.;
++        let lo = c0 * (shift + 1.) / c2;
++        let hi = c0 * (shift - 1.) / c2 + 1.;
++        let center = v * c2 / ratio + c1;
++        if v < lo {
++            let t = v / lo;
++            t * center + (1. - t) * v * c2
++        } else if v > hi {
++            let t = (1. - v) / (1. - hi);
++            t * center + (1. - t) * ((v - 1.) * c2 + 1.)
++        } else {
++            center
++        }
++    }
++
++    // Coefficient order used by light_foveation.glsl and stream.wgsl.
++    fn inverse(u: f32, p: &[f32; 16], axis: usize, center: f32, ratio: f32) -> f32 {
++        let [c1, lo, hi, al, bl, ar, br, cr] = std::array::from_fn(|i| p[i * 2 + axis]);
++        if u < lo {
++            (-bl + (bl * bl + 4. * al * u).sqrt()) / (2. * al)
++        } else if u > hi {
++            (-br + (br * br - 4. * (cr - ar * u)).sqrt()) / (2. * ar)
++        } else {
++            (u - c1) * ratio / ((ratio - 1.) * center + 1.)
++        }
++    }
++
++    #[test]
++    fn binocular_rgba_and_layout7_roundtrip_and_stay_in_each_eyes_valid_rect() {
++        let views = ViewsConfigV2 {
++            geometry_id: 2,
++            space_epoch: 2,
++            fov: [
++                Fov { left: -0.94, right: 0.68, up: 0.72, down: -0.85 },
++                Fov { left: -0.72, right: 1.02, up: 0.81, down: -0.66 },
++            ],
++            head_from_eye_rot: [Quat::from_rotation_y(0.12).to_array(), Quat::from_rotation_y(-0.09).to_array()],
++        };
++        let uv = views.project(Vec3::new(0.13, -0.08, -1.).normalize()).unwrap();
++        assert_ne!(uv[0], uv[1]);
++        let mut worst = 0.0f32;
++        for profile in DfeGeometryV1::PROFILES {
++            for (size, viewport) in [
++                ([3840; 2], [3840; 2]), ([3840; 2], [3552; 2]),
++                ([3552, 3840], [3286, 3552]), ([5504; 2], [3552; 2]),
++            ] {
++                let g = DfeGeometryV1::for_profile(1, size, profile).unwrap();
++                assert_eq!(StreamRenderer::staging_size(UVec2::from_array(size), Some(&g.foveation_config()), Some(g)),
++                    UVec2::from_array(g.eye_coded));
++                let gaze = uv.map(|eye| std::array::from_fn(|axis| g.quantize(axis, eye[axis])));
++                assert_ne!(gaze[0], gaze[1]);
++                assert!(gaze.into_iter().flatten().all(|k| k != 0));
++                for k in [gaze, [[g.kmax(0), -g.kmax(1)], [-g.kmax(0), g.kmax(1)]]] {
++                    assert!(g.valid_steps(k));
++                    let params = prepare_dfe_grid(g, &mut None, views.geometry_id, k).unwrap();
++                    let shifts = g.shifts(k);
++                    for eye in 0..2 {
++                        // Sampling a regular grid along each separable axis covers
++                        // the Cartesian [0,1]^2 grid, plus every viewport pixel centre.
++                        for axis in 0..2 {
++                            let n = viewport[axis];
++                            let extent = g.valid_extent[axis];
++                            let coded = g.eye_coded[axis] as f32;
++                            let (center, ratio, shift) = (g.aligned_center[axis], g.edge_ratio[axis], shifts[eye][axis]);
++                            let flip = axis == 1; // direct_flip_y=true
++                            let mirror = axis == 0 && eye == 1;
++                            let screen = (0..=128).map(|i| i as f32 / 128.)
++                                .chain((0..n).map(|i| (i as f32 + 0.5) / n as f32));
++                            for p in screen {
++                                let top_left = if flip { 1. - p } else { p };
++                                let u = if mirror { 1. - top_left } else { top_left };
++                                let v = inverse(u, &params[eye], axis, center, ratio);
++                                let e = (expand(v, center, ratio, shift) - u).abs() * size[axis] as f32;
++                                let e_rev = (inverse(expand(u, center, ratio, shift), &params[eye], axis, center, ratio) - u).abs() * extent;
++                                assert!(e < 0.5 && e_rev < 0.5, "{profile:?} {size:?} eye={eye} axis={axis} p={p} {e} {e_rev}");
++                                worst = worst.max(e).max(e_rev);
++
++                                let half = 0.5 / coded;
++                                let valid = (extent / coded * coded).round();
++                                // WGSL works in split staging textures; direct GL uses SBS.
++                                let split = (v * (extent / coded)).clamp(half, valid / coded - half);
++                                let split = if mirror { 1. - split } else { split };
++                                let direct = if axis == 0 { (split + eye as f32) * 0.5 } else { split };
++                                let pos = direct * (if axis == 0 { 2. * coded } else { coded });
++                                let low = if mirror { 2. * coded - extent } else { 0. };
++                                let high = low + extent - 1.;
++                                assert!(pos >= low + 0.499 && pos <= high + 0.501);
++                                // Same valid rect for the RGBA bilinear footprint,
++                                // the packed luma taps and mode 7's nearest Cb/Cr pixel.
++                                let a = (pos - 0.5).floor().clamp(low, high) as i32;
++                                let b = ((pos - 0.5).floor() + 1.).clamp(low, high) as i32;
++                                let chroma = pos.floor().clamp(low, high) as i32;
++                                for pixel in [a, b, chroma] {
++                                    assert!((low as i32..=high as i32).contains(&pixel));
++                                    if axis == 0 {
++                                        let stride = coded as i32; // 2 eyes / 2 pixels per quad
++                                        let quad = pixel >> 1;
++                                        assert!(quad >= eye as i32 * stride / 2 && quad < (eye as i32 + 1) * stride / 2);
++                                        assert!(quad + stride < 2 * stride && quad + 2 * stride < 3 * stride);
++                                    }
++                                }
++                            }
++                        }
++                    }
++                }
++            }
++        }
++        eprintln!("maximum unclamped DFE roundtrip error: {worst:.6} pixels");
++    }
++
 +    #[test]
 +    fn dfe_uses_coded_staging_size_and_partitions_the_clamped_swapchain() {
 +        for (expanded, coded, target) in [
@@ -5277,16 +5866,17 @@ index f79f2a6bfafe4ad5928e103d86b3361e4fef814d..304edaa80a73c5508fab8ab0a67c36fb
      upscaling: &Option<UpscalingConfig>,
 diff --git a/alvr/packets/src/dfe.rs b/alvr/packets/src/dfe.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..ac4a1d2d0749c647cdf60a9e6945d0cb026cb991
+index 0000000000000000000000000000000000000000..220d57f250e1a7fdd479cf9e397331ad76faa765
 --- /dev/null
 +++ b/alvr/packets/src/dfe.rs
-@@ -0,0 +1,335 @@
+@@ -0,0 +1,389 @@
 +//! Geometry travels on the reliable channel, samples on tracking, applied grid on video.
 +//! The frame key is (stream_epoch, frame_seq), never the predicted pose time.
 +use alvr_common::{
 +    glam::{Quat, Vec3},
 +    Fov,
 +};
++use alvr_session::{FoveatedEncodingConfig, PyroWaveFoveationProfile};
 +use serde::{Deserialize, Serialize};
 +use std::time::{Duration, Instant};
 +
@@ -5329,6 +5919,54 @@ index 0000000000000000000000000000000000000000..ac4a1d2d0749c647cdf60a9e6945d0cb
 +    pub sampling_layout: u8,
 +}
 +impl DfeGeometryV1 {
++    pub const PROFILES: [PyroWaveFoveationProfile; 3] = [
++        PyroWaveFoveationProfile::Light,
++        PyroWaveFoveationProfile::Balanced,
++        PyroWaveFoveationProfile::Strong,
++    ];
++
++    pub fn for_profile(id: u32, size: [u32; 2], profile: PyroWaveFoveationProfile) -> Option<Self> {
++        use PyroWaveFoveationProfile::*;
++        let mut geometry = Self::light(id, size)?;
++        if profile == Light {
++            return Some(geometry);
++        }
++        let (edge, twice_edge, n, saved) = match profile {
++            // ceil(size * (1 - 17/25) / (2 * 7/4)), snapped up to an even
++            // step so each axis has a whole valid extent (3 pixels per 2 steps).
++            Balanced => {
++                let n = size.map(|s| 2 * (8 * s).div_ceil(175));
++                (1.75, 3.5, n, n.map(|n| 3 * n / 2))
++            }
++            Strong => {
++                let n = size.map(|s| s.div_ceil(10));
++                (2.0, 4.0, n, n.map(|n| 2 * n))
++            }
++            Light => unreachable!(),
++        };
++        let valid: [u32; 2] = std::array::from_fn(|i| size[i] - saved[i]);
++        geometry.n_xy = n.map(|v| v as i16);
++        geometry.edge_ratio = [edge; 2];
++        geometry.aligned_center = std::array::from_fn(|i| 1. - twice_edge * n[i] as f32 / size[i] as f32);
++        geometry.eye_coded = valid.map(|v| v.next_multiple_of(32));
++        geometry.valid_extent = valid.map(|v| v as f32);
++        Some(geometry)
++    }
++
++    /// The renderer consumes the wire grid directly, without snapping it again.
++    pub fn foveation_config(&self) -> FoveatedEncodingConfig {
++        FoveatedEncodingConfig {
++            force_enable: false,
++            center_size_x: self.aligned_center[0],
++            center_size_y: self.aligned_center[1],
++            center_shift_x: 0.,
++            center_shift_y: 0.,
++            edge_ratio_x: self.edge_ratio[0],
++            edge_ratio_y: self.edge_ratio[1],
++            follow_gaze: false, // PDF1, not the legacy pose channel, moves the grid.
++        }
++    }
++
 +    /// DFE Light is fixed at a protected fraction 4/5 and an edge ratio 3/2.
 +    /// In pixels its grid is ceil(size/15), with one coded pixel saved per step.
 +    /// Derive the integer extents directly: float ceil at exact 32-pixel boundaries can
@@ -5421,14 +6059,19 @@ index 0000000000000000000000000000000000000000..ac4a1d2d0749c647cdf60a9e6945d0cb
 +    pub head_from_eye_rot: [[f32; 4]; 2],
 +}
 +impl ViewsConfigV2 {
++    pub fn orientations(&self) -> Option<[Quat; 2]> {
++        let [left, right] = self.head_from_eye_rot.map(Quat::from_array);
++        [left, right]
++            .iter()
++            .all(|q| q.is_finite() && (q.length_squared() - 1.).abs() <= 0.002)
++            .then(|| [left.normalize(), right.normalize()])
++    }
++
 +    pub fn project(&self, dir: Vec3) -> Option<[[f32; 2]; 2]> {
++        let orientations = self.orientations()?;
 +        let mut uv = [[0.; 2]; 2];
 +        for (i, eye) in uv.iter_mut().enumerate() {
-+            let q = Quat::from_array(self.head_from_eye_rot[i]);
-+            if !q.is_finite() || (q.length_squared() - 1.).abs() > 0.002 {
-+                return None;
-+            }
-+            let d = q.normalize().conjugate() * dir;
++            let d = orientations[i].conjugate() * dir;
 +            let f = self.fov[i];
 +            let [l, r, u, b] = [f.left, f.right, f.up, f.down].map(|x| {
 +                if x.abs() < std::f32::consts::FRAC_PI_2 {
@@ -5705,10 +6348,10 @@ index 902ef9ec66cd34877dfef7ec87a390d651f65e41..02bae62a6ce9b7224534dfa9c602e0a9
      pub timestamp_ns: u64,
 diff --git a/alvr/packets/src/pws2.rs b/alvr/packets/src/pws2.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..1284822d834ebfec67012735c01fd59b428b8f1c
+index 0000000000000000000000000000000000000000..7bf4fa78a17405e98c146a1e7c251ed9a922d287
 --- /dev/null
 +++ b/alvr/packets/src/pws2.rs
-@@ -0,0 +1,465 @@
+@@ -0,0 +1,455 @@
 +//! Standalone IP wire accounting and PWS2 framing. UDP/IP headers are charged even for parity.
 +use crate::dfe::{DfeFrameMetaV1, DfeGeometryV1};
 +use alvr_session::headset_settings::{MAX_BITRATE_MBPS, MIN_BITRATE_MBPS};
@@ -5758,20 +6401,10 @@ index 0000000000000000000000000000000000000000..1284822d834ebfec67012735c01fd59b
 +    pub fn valid(self) -> bool {
 +        self.epoch != 0
 +            && self.budget().is_some()
-+            && DfeGeometryV1::light(self.geometry.geometry_id, self.geometry.eye_expanded)
-+                .is_some_and(|expected| {
-+                    // Phase B calculated the same grid in f32. Accept subpixel rounding in a
-+                    // matched layout; never accept a different coded extent or shift grid.
-+                    expected.eye_coded == self.geometry.eye_coded
-+                        && expected.n_xy == self.geometry.n_xy
-+                        && expected.edge_ratio == self.geometry.edge_ratio
-+                        && expected.axis_convention == self.geometry.axis_convention
-+                        && expected.sampling_layout == self.geometry.sampling_layout
-+                        && (0..2).all(|i| {
-+                            (expected.valid_extent[i] - self.geometry.valid_extent[i]).abs() < 0.001
-+                                && (expected.aligned_center[i] - self.geometry.aligned_center[i]).abs() < 0.000001
-+                        })
-+                })
++            && DfeGeometryV1::PROFILES.into_iter().any(|profile| {
++                DfeGeometryV1::for_profile(self.geometry.geometry_id, self.geometry.eye_expanded, profile)
++                    == Some(self.geometry)
++            })
 +    }
 +}
 +#[derive(Clone, Copy)]
@@ -6176,10 +6809,10 @@ index 0000000000000000000000000000000000000000..1284822d834ebfec67012735c01fd59b
 +}
 diff --git a/alvr/packets/tests/phase_b.rs b/alvr/packets/tests/phase_b.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..a2d5e893de314c512be9a46c35077c1d4bdc383f
+index 0000000000000000000000000000000000000000..b6cbf476772d06a0d4ba7eaac586b72e7740933d
 --- /dev/null
 +++ b/alvr/packets/tests/phase_b.rs
-@@ -0,0 +1,410 @@
+@@ -0,0 +1,473 @@
 +mod support;
 +use alvr_common::{glam::Quat, Fov};
 +use alvr_packets::{dfe::*, pws2::*};
@@ -6193,6 +6826,69 @@ index 0000000000000000000000000000000000000000..a2d5e893de314c512be9a46c35077c1d
 +    Protection::XorK4,
 +    Protection::XorK8,
 +];
++
++#[test]
++fn all_profiles_match_the_d3d_integer_grid() {
++    // (step count, valid extent, coded extent), in matching order in
++    // tests/pico_plan_b_test.cpp, which compiles the actual FFR grid helper.
++    let cases = [
++        (2048, [(137, 1911, 1920), (188, 1766, 1792), (205, 1638, 1664)]),
++        (3072, [(205, 2867, 2880), (282, 2649, 2656), (308, 2456, 2464)]),
++        (3552, [(237, 3315, 3328), (326, 3063, 3072), (356, 2840, 2848)]),
++        (3840, [(256, 3584, 3584), (352, 3312, 3328), (384, 3072, 3072)]),
++        (4096, [(274, 3822, 3840), (376, 3532, 3552), (410, 3276, 3296)]),
++        (4608, [(308, 4300, 4320), (422, 3975, 4000), (461, 3686, 3712)]),
++        (5120, [(342, 4778, 4800), (470, 4415, 4416), (512, 4096, 4096)]),
++        (5504, [(367, 5137, 5152), (504, 4748, 4768), (551, 4402, 4416)]),
++    ];
++    for (index, profile) in DfeGeometryV1::PROFILES.into_iter().enumerate() {
++        let edge = [1.5, 1.75, 2.][index];
++        // Include non-square 4K, and check both axes independently.
++        for ((w, x), (h, y)) in cases.iter().zip(cases.iter().rev())
++            .chain(cases.iter().zip(cases.iter()))
++        {
++            let g = DfeGeometryV1::for_profile(2, [*w, *h], profile).unwrap();
++            let (nx, vx, cx) = x[index];
++            let (ny, vy, cy) = y[index];
++            assert_eq!(g.n_xy, [nx, ny]);
++            assert_eq!(g.valid_extent, [vx as f32, vy as f32]);
++            assert_eq!(g.eye_coded, [cx, cy]);
++            assert_eq!(g.aligned_center,
++                [1. - 2. * edge * nx as f32 / *w as f32, 1. - 2. * edge * ny as f32 / *h as f32]);
++            assert_eq!(g.edge_ratio, [edge; 2]);
++            assert!(StreamV2 {geometry: g, ..stream(Protection::Off)}.valid());
++            if index == 0 {
++                assert_eq!(g, DfeGeometryV1::light(2, [*w, *h]).unwrap());
++            }
++        }
++    }
++}
++
++#[test]
++fn pws2_rejects_non_profile_geometry_and_checks_the_coded_sequence_header() {
++    for profile in DfeGeometryV1::PROFILES {
++        for size in [[3840, 3840], [3552, 4096], [5504, 5504], [2048, 2048]] {
++            let geometry = DfeGeometryV1::for_profile(2, size, profile).unwrap();
++            let s = StreamV2 { geometry, ..stream(Protection::XorK4) };
++            let frame = framed_near_cap(&s, 1);
++            assert!(s.valid() && packet_plan(&frame, &s).is_some());
++            let [w, h] = geometry.eye_coded;
++            for wrong in [
++                DfeGeometryV1 { eye_coded: [w + 32, h], ..geometry },
++                DfeGeometryV1 { n_xy: [geometry.n_xy[0] + 1, geometry.n_xy[1]], ..geometry },
++                DfeGeometryV1 { aligned_center: [0.77, geometry.aligned_center[1]], ..geometry },
++                DfeGeometryV1 { valid_extent: [geometry.valid_extent[0] + 0.5, geometry.valid_extent[1]], ..geometry },
++                DfeGeometryV1 { edge_ratio: [1.875, 1.875], ..geometry },
++                DfeGeometryV1 { sampling_layout: 2, ..geometry },
++                DfeGeometryV1 { geometry_id: 0, ..geometry },
++            ] {
++                assert!(!StreamV2 { geometry: wrong, ..s }.valid());
++            }
++            assert!(critical(&frame, DfeGeometryV1 { eye_coded: [w + 32, h], ..geometry },
++                s.budget().unwrap().stride).is_none());
++        }
++    }
++}
 +
 +#[test]
 +fn pws2_budget_exhausts_all_rates_and_mtus_without_changing_presets() {
@@ -6691,6 +7387,17 @@ index 0000000000000000000000000000000000000000..48b6d0676862aa0084c501f507a32b89
 +    }));
 +    out
 +}
+diff --git a/alvr/server_core/Cargo.toml b/alvr/server_core/Cargo.toml
+index a729f4b6b3eec9e433e51a6474b27af48c761e86..d9fb34cdf4ebad31038a270212fd4d031d022a99 100644
+--- a/alvr/server_core/Cargo.toml
++++ b/alvr/server_core/Cargo.toml
+@@ -56,3 +56,6 @@ tokio-util = { version = "0.7", features = ["codec"] }
+ serde = "1"
+ serde_json = "1"
+ sysinfo = "0.33"
++
++[target.'cfg(windows)'.dependencies]
++windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
 diff --git a/alvr/server_core/src/bitrate.rs b/alvr/server_core/src/bitrate.rs
 index 38d35a685b272a6ac3d0f1aa73a9d0e62729238a..4578faf216899187b8e5d50771647ab4beda24df 100644
 --- a/alvr/server_core/src/bitrate.rs
@@ -6746,7 +7453,7 @@ index 38d35a685b272a6ac3d0f1aa73a9d0e62729238a..4578faf216899187b8e5d50771647ab4
              let timestamp = Duration::from_millis(i);
              manager.report_frame_encoded(timestamp, Duration::from_millis(1), 1_000_000);
 diff --git a/alvr/server_core/src/connection.rs b/alvr/server_core/src/connection.rs
-index 7b74fc58251b4511cd861f43bd9dc89954a52c46..1ddbfe0703c4fa1633ab59a75cc16b2a452da9e9 100644
+index 7b74fc58251b4511cd861f43bd9dc89954a52c46..0ffda0dc6aad889fdca4eb4f3309760f75578e5f 100644
 --- a/alvr/server_core/src/connection.rs
 +++ b/alvr/server_core/src/connection.rs
 @@ -2,6 +2,7 @@ use crate::{
@@ -6890,7 +7597,28 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..1ddbfe0703c4fa1633ab59a75cc16b2a
  }
  
  /// Validates a headset menu request and saves it to the session, as a dashboard edit would.
-@@ -358,9 +402,36 @@ fn stream_start_settings(session: &SessionConfig) -> serde_json::Map<String, ser
+@@ -336,6 +380,20 @@ pub fn contruct_openvr_config(session: &SessionConfig) -> OpenvrConfig {
+     openvr_config_with_env(session, &alvr_session::beta::process_env)
+ }
+ 
++fn display_views(fov: [alvr_common::Fov; 2], ipd_m: f32, orientations: [Quat; 2]) -> ViewsConfig {
++    ViewsConfig {
++        local_view_transforms: std::array::from_fn(|eye| Pose {
++            position: Vec3::new(if eye == 0 { -ipd_m / 2. } else { ipd_m / 2. }, 0., 0.),
++            orientation: orientations[eye],
++        }),
++        fov,
++    }
++}
++
++fn dfe_display_views(views: &alvr_packets::dfe::ViewsConfigV2, ipd_m: f32) -> Option<ViewsConfig> {
++    Some(display_views(views.fov, ipd_m, views.orientations()?))
++}
++
+ /// Settings read only when a stream starts: the SteamVR driver configuration and what stream
+ /// negotiation reads. Changing one while streaming takes effect by reconnecting the client; the
+ /// next connection restarts SteamVR when the driver configuration changed.
+@@ -358,9 +416,36 @@ fn stream_start_settings(session: &SessionConfig) -> serde_json::Map<String, ser
      ] {
          map.insert(format!("video.{key}"), value.unwrap_or_default());
      }
@@ -6927,7 +7655,29 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..1ddbfe0703c4fa1633ab59a75cc16b2a
  fn changed_settings(
      before: &serde_json::Map<String, serde_json::Value>,
      after: &serde_json::Map<String, serde_json::Value>,
-@@ -586,7 +657,8 @@ pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
+@@ -440,11 +525,18 @@ fn openvr_config_with_env(
+         })
+         .unwrap_or(false);
+ 
+-    // Explicit fixed light mode only; inherited force-enable and gaze overrides
+-    // cannot re-enable the old arbitrary warp or alter this profile.
++    // Only the selected fixed profile can set the encoder dimensions here.
++    // For PWS2, PDF1 later sets the per-eye shifts, not the legacy gaze override.
+     let light = alvr_session::pyrowave_light_foveation_enabled(settings.video.preferred_codec,
+         settings.video.pyrowave.light_foveated_encoding, true)
+-        .then(|| alvr_session::pyrowave_foveation(settings.video.pyrowave.foveation_profile));
++        .then(|| {
++            let pw = &settings.video.pyrowave;
++            if pw.pico_dfe {
++                alvr_session::pico_dfe_foveation(pw.foveation_profile)
++            } else {
++                alvr_session::pyrowave_foveation(pw.foveation_profile)
++            }
++        });
+     let enable_foveated_encoding = light.is_some();
+     let foveation_center_size_x = light.as_ref().map_or(0.0, |c| c.center_size_x);
+     let foveation_center_size_y = light.as_ref().map_or(0.0, |c| c.center_size_y);
+@@ -586,7 +678,8 @@ pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
          dbg_connection!("handshake_loop: Try connect to wired device");
  
          let mut wired_client_ips = HashMap::new();
@@ -6937,7 +7687,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..1ddbfe0703c4fa1633ab59a75cc16b2a
              .read()
              .client_list()
              .iter()
-@@ -779,7 +851,7 @@ pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
+@@ -779,7 +872,7 @@ pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
                          Arc::clone(&lifecycle_state),
                          [(client_ip, client_hostname.clone())].into_iter().collect(),
                      ) {
@@ -6946,7 +7696,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..1ddbfe0703c4fa1633ab59a75cc16b2a
                      }
                  }
  
-@@ -840,9 +912,9 @@ fn try_connect(
+@@ -840,9 +933,9 @@ fn try_connect(
              ) {
                  // A headset app still starting answers late; the server tries again.
                  if matches!(e, ConnectionError::TryAgain(_)) {
@@ -6958,7 +7708,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..1ddbfe0703c4fa1633ab59a75cc16b2a
                  }
              }
  
-@@ -901,13 +973,14 @@ fn connection_pipeline(
+@@ -901,13 +994,14 @@ fn connection_pipeline(
          Err(e) => return Err(e),
      };
  
@@ -6974,7 +7724,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..1ddbfe0703c4fa1633ab59a75cc16b2a
          session_manager_lock.update_client_list(
              client_hostname.clone(),
              ClientListAction::SetDisplayName(display_name),
-@@ -923,7 +996,7 @@ fn connection_pipeline(
+@@ -923,7 +1017,7 @@ fn connection_pipeline(
              return Ok(());
          }
  
@@ -6983,7 +7733,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..1ddbfe0703c4fa1633ab59a75cc16b2a
      } else {
          debug!("Found client in standby. Retrying");
          return Ok(());
-@@ -939,38 +1012,23 @@ fn connection_pipeline(
+@@ -939,38 +1033,23 @@ fn connection_pipeline(
  
      let initial_settings = session_manager_lock.settings().clone();
  
@@ -7036,7 +7786,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..1ddbfe0703c4fa1633ab59a75cc16b2a
          rate.is_finite()
              && *rate > 0.0
              && (*rate - initial_settings.video.preferred_fps).abs() < 0.01
-@@ -1132,10 +1190,73 @@ fn connection_pipeline(
+@@ -1132,10 +1211,72 @@ fn connection_pipeline(
  
      let wired = client_ip.is_loopback();
  
@@ -7063,7 +7813,6 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..1ddbfe0703c4fa1633ab59a75cc16b2a
 +            || !streaming_caps.dfe.supports(mode.bit())
 +            || !pw.chroma_444
 +            || pw.transport != alvr_session::PyroWaveTransport::Udp
-+            || pw.foveation_profile != alvr_session::PyroWaveFoveationProfile::Light
 +            || !alvr_session::beta::pyrowave_effective(
 +                &initial_settings,
 +                &alvr_session::beta::process_env,
@@ -7090,7 +7839,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..1ddbfe0703c4fa1633ab59a75cc16b2a
 +            .max(1);
 +        Some(StreamV2 {
 +            epoch,
-+            geometry: DfeGeometryV1::light(1, stream_view_resolution.to_array())
++            geometry: DfeGeometryV1::for_profile(1, stream_view_resolution.to_array(), pw.foveation_profile)
 +                .to_any()
 +                .to_con()?,
 +            mode,
@@ -7110,7 +7859,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..1ddbfe0703c4fa1633ab59a75cc16b2a
              view_resolution: stream_view_resolution,
              refresh_rate_hint: fps,
              game_audio_sample_rate,
-@@ -1215,12 +1336,24 @@ fn connection_pipeline(
+@@ -1215,12 +1356,24 @@ fn connection_pipeline(
      } else {
          None
      };
@@ -7136,7 +7885,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..1ddbfe0703c4fa1633ab59a75cc16b2a
      ctx.bitrate_manager.lock().set_quality_floor_mbps(quality_floor_mbps);
  
      let stream_protocol = if wired {
-@@ -1252,15 +1385,31 @@ fn connection_pipeline(
+@@ -1252,15 +1405,31 @@ fn connection_pipeline(
      if pyrowave.enabled {
          info!("{pyrowave}");
      }
@@ -7172,7 +7921,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..1ddbfe0703c4fa1633ab59a75cc16b2a
      }
      let wired_video_connections = initial_settings.video.pyrowave.wired_video_connections;
      let mut wired_video = (wired && pyrowave.enabled && wired_video_connections > 0)
-@@ -1280,7 +1429,8 @@ fn connection_pipeline(
+@@ -1280,7 +1449,8 @@ fn connection_pipeline(
          stream_socket.subscribe_to_stream::<ClientStatistics>(STATISTICS, MAX_UNREAD_PACKETS);
  
      let (video_channel_sender, video_channel_receiver) =
@@ -7182,7 +7931,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..1ddbfe0703c4fa1633ab59a75cc16b2a
      *ctx.video_channel_sender.lock() = Some(video_channel_sender);
      *ctx.haptics_sender.lock() = Some(haptics_sender);
  
-@@ -1288,7 +1438,7 @@ fn connection_pipeline(
+@@ -1288,7 +1458,7 @@ fn connection_pipeline(
          let client_hostname = client_hostname.clone();
          move || {
              while is_streaming(&client_hostname) {
@@ -7191,7 +7940,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..1ddbfe0703c4fa1633ab59a75cc16b2a
                      match video_channel_receiver.recv_timeout(STREAMING_RECV_TIMEOUT) {
                          Ok(packet) => packet,
                          Err(RecvTimeoutError::Timeout) => continue,
-@@ -1296,12 +1446,12 @@ fn connection_pipeline(
+@@ -1296,12 +1466,12 @@ fn connection_pipeline(
                      };
  
                  if let Some(sender) = &mut udp_video {
@@ -7206,7 +7955,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..1ddbfe0703c4fa1633ab59a75cc16b2a
                          continue;
                      }
                      error!("[PYROWAVE] wired video connection lost; back to the stream socket");
-@@ -1469,6 +1619,7 @@ fn connection_pipeline(
+@@ -1469,6 +1639,7 @@ fn connection_pipeline(
                  initial_settings,
                  streaming_caps.multimodal_protocol,
                  hand_gesture_manager,
@@ -7214,7 +7963,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..1ddbfe0703c4fa1633ab59a75cc16b2a
                  tracking_receiver,
                  || is_streaming(&client_hostname),
              );
-@@ -1525,6 +1676,7 @@ fn connection_pipeline(
+@@ -1525,6 +1696,7 @@ fn connection_pipeline(
                          &crate::bitrate::effective_bitrate_config(
                              &session_manager_lock.settings().video.bitrate,
                              codec,
@@ -7222,12 +7971,15 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..1ddbfe0703c4fa1633ab59a75cc16b2a
                          ).mode,
                          timestamp,
                          network_latency,
-@@ -1620,22 +1772,24 @@ fn connection_pipeline(
+@@ -1620,22 +1792,27 @@ fn connection_pipeline(
          move || {
              let mut disconnection_deadline = Instant::now() + KEEPALIVE_TIMEOUT;
              let mut next_settings_check = Instant::now() + SETTINGS_CHECK_INTERVAL;
 -            let mut settings_changed_since = None;
 +            let mut pending_settings = None;
++            // Old peers may send their first V2 before IPD. Start at the same
++            // default as HMD.cpp; matched peers always send IPD first.
++            let mut dfe_ipd_m = 0.063;
              while is_streaming(&client_hostname) {
                  // Dashboard edits of stream-start settings would otherwise wait for the next
                  // connection. Wait until edits settle, so a slider drag reconnects once.
@@ -7257,11 +8009,23 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..1ddbfe0703c4fa1633ab59a75cc16b2a
                      {
                          info!(
                              "[Q3PW_SETTINGS_RECONNECT] Reconnecting to apply {}",
-@@ -1702,26 +1856,13 @@ fn connection_pipeline(
+@@ -1702,41 +1879,31 @@ fn connection_pipeline(
                          }
                          ctx.events_sender.send(ServerCoreEvent::RequestIDR).ok();
                      }
--                    ClientControlPacket::ViewsConfig(config) => {
++                    ClientControlPacket::ViewsConfigV2 { epoch, views } => {
++                        if pws2.is_some_and(|s| s.epoch == epoch) {
++                            if let Some(config) = dfe_display_views(&views, dfe_ipd_m)
++                                .filter(|_| ctx.dfe.lock().configure(epoch, views))
++                            {
++                                ctx.events_sender.send(ServerCoreEvent::ViewsConfig(config)).ok();
++                                control_sender.lock().send(&ServerControlPacket::DfeGeometryAck {
++                                    epoch, geometry_id: views.geometry_id,
++                                }).ok();
++                            }
++                        }
++                    }
+                     ClientControlPacket::ViewsConfig(config) => {
 -                        // error! so it reaches crash_log.txt -- see gaze_arrival_diag in
 -                        // tracking/mod.rs for why info! is invisible during a sweep. The FOV is
 -                        // what converts a gaze angle into FoveationVars' center_shift, and it is
@@ -7279,18 +8043,38 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..1ddbfe0703c4fa1633ab59a75cc16b2a
 -                                (fov.up - fov.down).to_degrees(),
 -                                config.ipd_m * 1000.0,
 -                            );
-+                    ClientControlPacket::ViewsConfigV2 {epoch,views} => {
-+                        if pws2.is_some_and(|s| s.epoch==epoch) && ctx.dfe.lock().configure(epoch,views) {
-+                            control_sender.lock().send(&ServerControlPacket::DfeGeometryAck{epoch,geometry_id:views.geometry_id}).ok();
++                        // No raw optics, IPD or pose data in product logs.
++                        if pws2.is_some() {
++                            // Only V2 publishes the paired FOV + cant. A legacy
++                            // IPD update must never flatten the existing rotations.
++                            if (0.001..=0.15).contains(&config.ipd_m) {
++                                dfe_ipd_m = config.ipd_m;
++                            }
++                        } else {
++                            ctx.events_sender.send(ServerCoreEvent::ViewsConfig(
++                                display_views(config.fov, config.ipd_m, [Quat::IDENTITY; 2]),
++                            )).ok();
                          }
 -
-+                    }
-+                    ClientControlPacket::ViewsConfig(config) => {
-+                        // No raw optics, IPD or pose data in product logs.
+-                        ctx.events_sender
+-                            .send(ServerCoreEvent::ViewsConfig(ViewsConfig {
+-                                local_view_transforms: [
+-                                    Pose {
+-                                        position: Vec3::new(-config.ipd_m / 2., 0., 0.),
+-                                        orientation: Quat::IDENTITY,
+-                                    },
+-                                    Pose {
+-                                        position: Vec3::new(config.ipd_m / 2., 0., 0.),
+-                                        orientation: Quat::IDENTITY,
+-                                    },
+-                                ],
+-                                fov: config.fov,
+-                            }))
+-                            .ok();
+                     }
+                     ClientControlPacket::Battery(packet) => {
                          ctx.events_sender
-                             .send(ServerCoreEvent::ViewsConfig(ViewsConfig {
-                                 local_view_transforms: [
-@@ -1824,7 +1965,7 @@ fn connection_pipeline(
+@@ -1824,7 +1991,7 @@ fn connection_pipeline(
                          };
                      }
                      ClientControlPacket::Log { level, message } => {
@@ -7299,7 +8083,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..1ddbfe0703c4fa1633ab59a75cc16b2a
                      }
                      ClientControlPacket::Reserved(json_string) => {
                          let reserved: ReservedClientControlPacket =
-@@ -1963,6 +2104,10 @@ fn connection_pipeline(
+@@ -1963,6 +2130,10 @@ fn connection_pipeline(
      dbg_connection!("connection_pipeline: Begin connection shutdown");
  
      // This requests shutdown from threads
@@ -7310,10 +8094,65 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..1ddbfe0703c4fa1633ab59a75cc16b2a
      *ctx.video_channel_sender.lock() = None;
      *ctx.haptics_sender.lock() = None;
  
-@@ -2023,12 +2168,37 @@ fn connection_pipeline(
+@@ -2023,12 +2194,92 @@ fn connection_pipeline(
  mod beta_tests {
      use super::*;
  
++    #[test]
++    fn dfe_views_use_the_same_normalized_cants_for_projection_and_openvr() {
++        let fov = [
++            alvr_common::Fov { left: -0.93, right: 0.67, up: 0.70, down: -0.83 },
++            alvr_common::Fov { left: -0.73, right: 1.02, up: 0.82, down: -0.68 },
++        ];
++        let yaw = [Quat::from_rotation_y(0.14), Quat::from_rotation_y(-0.19)];
++        let mut views = alvr_packets::dfe::ViewsConfigV2 {
++            geometry_id: 2, space_epoch: 2, fov,
++            head_from_eye_rot: yaw.map(|q| q.to_array().map(|v| v * 1.0004)),
++        };
++        let optics = dfe_display_views(&views, 0.067).unwrap();
++        for (i, pose) in optics.local_view_transforms.iter().enumerate() {
++            assert!((pose.orientation.length_squared() - 1.).abs() < 1e-6);
++            assert!(pose.orientation.dot(yaw[i]) > 0.999999);
++            let uv = views.project(pose.orientation * Vec3::NEG_Z).unwrap()[i];
++            let f = optics.fov[i];
++            let x = -f.left.tan() / (f.right.tan() - f.left.tan());
++            assert!((uv[0] - if i == 0 { x } else { 1. - x }).abs() < 1e-6);
++            assert!((uv[1] - f.up.tan() / (f.up.tan() - f.down.tan())).abs() < 1e-6);
++        }
++        assert_eq!(optics.local_view_transforms[0].position.x, -0.0335);
++        assert_eq!(optics.local_view_transforms[1].position.x, 0.0335);
++        views.head_from_eye_rot = [Quat::IDENTITY.to_array(); 2];
++        assert!(dfe_display_views(&views, 0.067).unwrap().local_view_transforms
++            .iter().all(|pose| pose.orientation == Quat::IDENTITY));
++        for bad in [[0.; 4], [0., 0., 0., 2.], [f32::NAN, 0., 0., 1.]] {
++            views.head_from_eye_rot[1] = bad;
++            assert!(views.project(Vec3::NEG_Z).is_none());
++            assert!(dfe_display_views(&views, 0.067).is_none());
++        }
++    }
++
++    #[test]
++    fn openvr_settings_use_symmetric_dfe_profiles_without_changing_legacy_profiles() {
++        let mut session = SessionConfig::default();
++        session.session_settings.video.pyrowave.light_foveated_encoding = true;
++        for (name, center, edge) in [
++            (alvr_session::PyroWaveFoveationProfileDefaultVariant::Light, 0.80, 1.50),
++            (alvr_session::PyroWaveFoveationProfileDefaultVariant::Balanced, 0.68, 1.75),
++            (alvr_session::PyroWaveFoveationProfileDefaultVariant::Strong, 0.60, 2.00),
++        ] {
++            session.session_settings.video.pyrowave.foveation_profile.variant = name;
++            session.session_settings.video.pyrowave.pico_dfe = true;
++            let cfg = contruct_openvr_config(&session);
++            assert!(cfg.enable_foveated_encoding);
++            assert_eq!((cfg.foveation_center_size_x, cfg.foveation_center_size_y), (center, center));
++            assert_eq!((cfg.foveation_edge_ratio_x, cfg.foveation_edge_ratio_y), (edge, edge));
++            assert_eq!((cfg.foveation_center_shift_x, cfg.foveation_center_shift_y), (0., 0.));
++            session.session_settings.video.pyrowave.pico_dfe = false;
++            let legacy = contruct_openvr_config(&session);
++            assert_eq!(legacy.foveation_center_size_x, if edge == 1.5 { 0.80 } else { 0.77 });
++        }
++    }
++
 +    #[test]
 +    fn pico_presets_and_custom_resolutions_align_within_encoder_geometry() {
 +        use alvr_packets::dfe::DfeGeometryV1;
@@ -7349,7 +8188,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..1ddbfe0703c4fa1633ab59a75cc16b2a
          assert!(config.pyrowave_wavelet_53);
          assert_eq!(config.pyrowave_decode_path, 2, "compute");
      }
-@@ -2054,11 +2224,76 @@ mod beta_tests {
+@@ -2054,11 +2305,76 @@ mod beta_tests {
          assert!(changed_settings(&baseline, &stream_start_settings(&live)).is_empty());
  
          let mut restart = session.clone();
@@ -7806,10 +8645,10 @@ index 54e92554b18f9dd67ce3cdd5dc6fc142f9ef645f..f8c5a46e591fb3fb05dfbaf977a8fc59
  
 diff --git a/alvr/server_core/src/pws2_send.rs b/alvr/server_core/src/pws2_send.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..8cf35017f15905563011d1d2ab20804f16c02d0f
+index 0000000000000000000000000000000000000000..34de03468458cc8e8a714996662db28f7905cceb
 --- /dev/null
 +++ b/alvr/server_core/src/pws2_send.rs
-@@ -0,0 +1,701 @@
+@@ -0,0 +1,799 @@
 +//! PWS2 frame admission, datagram pacing and nonblocking socket backpressure.
 +use crate::dfe::{ActiveGeometry, QUEUE_DROPS};
 +use alvr_common::{info, warn};
@@ -7829,6 +8668,66 @@ index 0000000000000000000000000000000000000000..8cf35017f15905563011d1d2ab20804f
 +const REPORT_INTERVAL: Duration = Duration::from_secs(1);
 +const STALL_WARNING_INTERVAL: Duration = Duration::from_secs(2);
 +
++#[cfg(any(windows, test))]
++fn pacing_timer_delay(remaining: Duration) -> Option<Duration> {
++    (remaining > Duration::from_micros(700)).then(|| remaining - Duration::from_micros(350))
++}
++
++#[cfg(any(windows, test))]
++fn relative_timer_ticks(delay: Duration) -> Option<i64> {
++    let ticks = i64::try_from(delay.as_nanos().div_ceil(100)).ok()?;
++    (ticks != 0).then_some(-ticks)
++}
++
++#[cfg(windows)]
++mod waitable_timer {
++    use super::{relative_timer_ticks, Duration};
++    use std::{
++        cell::RefCell,
++        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
++        ptr,
++    };
++    use windows_sys::Win32::{
++        Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
++        System::Threading::{
++            CreateWaitableTimerExW, SetWaitableTimer, WaitForSingleObject,
++            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, SYNCHRONIZATION_SYNCHRONIZE, TIMER_MODIFY_STATE,
++        },
++    };
++
++    thread_local! {
++        static TIMER: RefCell<Option<OwnedHandle>> = RefCell::new({
++            // Private, one-shot synchronization timer; no global timer setting.
++            let raw = unsafe {
++                CreateWaitableTimerExW(ptr::null(), ptr::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
++                    SYNCHRONIZATION_SYNCHRONIZE | TIMER_MODIFY_STATE)
++            };
++            (!raw.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(raw) })
++        });
++    }
++
++    pub(super) fn wait(delay: Duration) -> bool {
++        let Some(due) = relative_timer_ticks(delay) else { return false };
++        // Bound even an unexpected unsignalled wait. The caller rechecks both
++        // the pacing time and admission deadline against its monotonic clock.
++        let timeout_ms = (delay.as_nanos().div_ceil(1_000_000) + 1).min(u32::MAX as u128 - 1) as u32;
++        TIMER.try_with(|cell| {
++            let mut timer = cell.borrow_mut();
++            let Some(timer_handle) = timer.as_ref() else { return false };
++            let handle = timer_handle.as_raw_handle();
++            let result = unsafe {
++                (SetWaitableTimer(handle, &due, 0, None, ptr::null(), 0) != 0)
++                    .then(|| WaitForSingleObject(handle, timeout_ms))
++            };
++            if !matches!(result, Some(WAIT_OBJECT_0 | WAIT_TIMEOUT)) {
++                // Permanently fall back on a broken handle, not a transient timeout.
++                *timer = None;
++            }
++            result == Some(WAIT_OBJECT_0)
++        }).unwrap_or(false)
++    }
++}
++
 +trait Clock {
 +    fn now(&self) -> Instant;
 +    fn pace_wait_step(&self, remaining: Duration);
@@ -7843,8 +8742,12 @@ index 0000000000000000000000000000000000000000..8cf35017f15905563011d1d2ab20804f
 +    }
 +
 +    fn pace_wait_step(&self, remaining: Duration) {
-+        // A short sleep can defer the thread for a full Windows scheduler tick.
-+        // No timer-resolution changes or sleeps: yield, then spin only at the tail.
++        #[cfg(windows)]
++        if pacing_timer_delay(remaining).is_some_and(waitable_timer::wait) {
++            return;
++        }
++        // Keep short gaps and the last part of a timer wait out of the
++        // scheduler tick. Also works where a high-resolution timer is unavailable.
 +        if remaining > Duration::from_micros(50) {
 +            self.yield_now();
 +        } else {
@@ -8100,6 +9003,40 @@ index 0000000000000000000000000000000000000000..8cf35017f15905563011d1d2ab20804f
 +    use super::*;
 +    use crate::dfe::Producer;
 +    use alvr_common::Fov;
++
++    #[test]
++    fn timer_leaves_a_pacing_tail_and_rounds_up_relative_ticks() {
++        assert_eq!(pacing_timer_delay(Duration::ZERO), None);
++        assert_eq!(pacing_timer_delay(Duration::from_micros(700)), None);
++        assert_eq!(pacing_timer_delay(Duration::from_micros(701)), Some(Duration::from_micros(351)));
++        assert_eq!(pacing_timer_delay(Duration::from_millis(10)), Some(Duration::from_micros(9_650)));
++        assert_eq!(relative_timer_ticks(Duration::ZERO), None);
++        assert_eq!(relative_timer_ticks(Duration::from_nanos(101)), Some(-2));
++        assert_eq!(relative_timer_ticks(Duration::from_micros(351)), Some(-3510));
++        assert_eq!(relative_timer_ticks(Duration::MAX), None);
++        assert_eq!(pacing_timer_delay(service(32 * 1500, 780_000_000)), None);
++    }
++
++    #[cfg(windows)]
++    #[test]
++    fn windows_timer_finishes_and_can_be_rearmed_on_the_same_thread() {
++        let (tx, rx) = std::sync::mpsc::channel();
++        thread::spawn(move || {
++            let mut elapsed = Vec::new();
++            for _ in 0..4 {
++                let start = Instant::now();
++                let woke = waitable_timer::wait(Duration::from_millis(3));
++                elapsed.push((woke, start.elapsed()));
++            }
++            let _ = tx.send(elapsed);
++        });
++        let samples = rx.recv_timeout(Duration::from_secs(1)).expect("waitable timer hung");
++        assert!(samples.iter().all(|&(_, elapsed)| elapsed < Duration::from_millis(50)), "{samples:?}");
++        // Allow a preempted sample but require a genuine timed wake and rearm.
++        assert!(samples.iter().filter(|&&(woke, elapsed)| woke
++            && (Duration::from_millis(2)..Duration::from_millis(10)).contains(&elapsed)).count() >= 2,
++            "{samples:?}");
++    }
 +    use alvr_packets::{
 +        dfe::{DfeGeometryV1, ViewsConfigV2},
 +        pws2::{crc32c, Protection, Slice, HEADER},
@@ -8668,7 +9605,7 @@ index 9b1a660568e5a7a31d82f5752961acc50e2f9331..5d210c932461b77621aff34519f5b758
 -    );
 -}
 diff --git a/alvr/server_openvr/cpp/alvr_server/HMD.cpp b/alvr/server_openvr/cpp/alvr_server/HMD.cpp
-index 3df9c34e4acba7617b661f1372066ce897c529db..572b519cafb75f2ca2592b94b646403e13c9d701 100644
+index 3df9c34e4acba7617b661f1372066ce897c529db..4c5c2c983792c62ed18ecdfb5139d46d72a5cf13 100644
 --- a/alvr/server_openvr/cpp/alvr_server/HMD.cpp
 +++ b/alvr/server_openvr/cpp/alvr_server/HMD.cpp
 @@ -254,7 +254,7 @@ void Hmd::StartStreaming() {
@@ -8680,6 +9617,29 @@ index 3df9c34e4acba7617b661f1372066ce897c529db..572b519cafb75f2ca2592b94b646403e
                  "Failed to initialize CEncoder:",
                  e.what()
              );
+@@ -305,10 +305,18 @@ void Hmd::SetViewsConfig(FfiViewsConfig config) {
+     // The OpenXR spec defines the HMD position as the midpoint
+     // between the eyes, so conversion to this is handled by the
+     // client.
+-    auto left_transform = MATRIX_IDENTITY;
+-    left_transform.m[0][3] = -config.ipd_m / 2.0;
+-    auto right_transform = MATRIX_IDENTITY;
+-    right_transform.m[0][3] = config.ipd_m / 2.0;
++    const auto eye_to_head = [&](int eye) {
++        auto transform = MATRIX_IDENTITY;
++        for (int row = 0; row < 3; ++row) {
++            for (int col = 0; col < 3; ++col) {
++                transform.m[row][col] = config.head_from_eye_rotation[eye][row][col];
++            }
++        }
++        transform.m[0][3] = (eye == 0 ? -0.5f : 0.5f) * config.ipd_m;
++        return transform;
++    };
++    auto left_transform = eye_to_head(0);
++    auto right_transform = eye_to_head(1);
+     vr::VRServerDriverHost()->SetDisplayEyeToHead(object_id, left_transform, right_transform);
+ 
+     auto left_proj = fov_to_projection(config.fov[0]);
 diff --git a/alvr/server_openvr/cpp/alvr_server/alvr_server.cpp b/alvr/server_openvr/cpp/alvr_server/alvr_server.cpp
 index 9a9658994b102e8d391cf117f7ec1777759894a1..55a6462e1a225a61a9aafe66507581f1aa07938e 100644
 --- a/alvr/server_openvr/cpp/alvr_server/alvr_server.cpp
@@ -8694,7 +9654,7 @@ index 9a9658994b102e8d391cf117f7ec1777759894a1..55a6462e1a225a61a9aafe66507581f1
      unsigned long long targetTimestampNs,
      unsigned char* buf,
 diff --git a/alvr/server_openvr/cpp/alvr_server/bindings.h b/alvr/server_openvr/cpp/alvr_server/bindings.h
-index cae7e4dbec7f71e0b1457f2de9f378885ae6c682..c647684e9dc06d78cbf355539924b8575f382ff7 100644
+index cae7e4dbec7f71e0b1457f2de9f378885ae6c682..a8845a56c47fe0be29da16607d99f539b903577b 100644
 --- a/alvr/server_openvr/cpp/alvr_server/bindings.h
 +++ b/alvr/server_openvr/cpp/alvr_server/bindings.h
 @@ -1,4 +1,19 @@
@@ -8717,11 +9677,30 @@ index cae7e4dbec7f71e0b1457f2de9f378885ae6c682..c647684e9dc06d78cbf355539924b857
  
  struct FfiFov {
      float left;
+@@ -63,6 +78,7 @@ struct FfiOpenvrProperty {
+ struct FfiViewsConfig {
+     FfiFov fov[2];
+     float ipd_m;
++    float head_from_eye_rotation[2][3][3]; // OpenVR row-major, eye coordinates to head coordinates.
+ };
+ 
+ enum FfiButtonType {
 diff --git a/alvr/server_openvr/cpp/alvr_server/shader/CompressAxisAlignedPixelShader.hlsl b/alvr/server_openvr/cpp/alvr_server/shader/CompressAxisAlignedPixelShader.hlsl
-index a41aea8d5cf078d8375eebfd918de4efbcb13e20..03e8e6207ba4956c8fe9fc182b4fcd41f95b0e46 100644
+index a41aea8d5cf078d8375eebfd918de4efbcb13e20..5dafa8c011d748b0c31d0460619efb1002567989 100644
 --- a/alvr/server_openvr/cpp/alvr_server/shader/CompressAxisAlignedPixelShader.hlsl
 +++ b/alvr/server_openvr/cpp/alvr_server/shader/CompressAxisAlignedPixelShader.hlsl
-@@ -32,8 +32,8 @@ float4 main(float2 uv : TEXCOORD0) : SV_Target {
+@@ -14,7 +14,9 @@ SamplerState trilinearSampler {
+ 
+ float4 main(float2 uv : TEXCOORD0) : SV_Target {
+ 	bool isRightEye = uv.x > 0.5;
+-	float2 eyeUV = TextureToEyeUV(uv, isRightEye) / eyeSizeRatio;
++	// Edge-extend the coded padding instead of extrapolating the quadratic
++	// past the eye (where it can read across the stereo seam).
++	float2 eyeUV = saturate(TextureToEyeUV(uv, isRightEye) / eyeSizeRatio);
+ 
+ 	float2 shift = CenterShiftForEye(isRightEye);
+ 
+@@ -32,13 +34,15 @@ float4 main(float2 uv : TEXCOORD0) : SV_Target {
  	float2 center = eyeUV * c2 / edgeRatio + c1;
  	float2 d2 = eyeUV * c2;
  	float2 d3 = (eyeUV - 1.) * c2 + 1.;
@@ -8732,6 +9711,14 @@ index a41aea8d5cf078d8375eebfd918de4efbcb13e20..03e8e6207ba4956c8fe9fc182b4fcd41
  
  	float2 leftEdge = g1 * center + (1. - g1) * d2;
  	float2 rightEdge = g2 * center + (1. - g2) * d3;
+ 
+ 	float2 compressedUV = underBound * leftEdge + inBound * center + overBound * rightEdge;
+ 
+-	return compositionTexture.Sample(trilinearSampler, EyeToTextureUV(compressedUV, isRightEye));
++	float2 halfTexel = 0.5 / float2(targetResolution);
++	return compositionTexture.Sample(trilinearSampler,
++		EyeToTextureUV(clamp(compressedUV, halfTexel, 1.0 - halfTexel), isRightEye));
+ }
 diff --git a/alvr/server_openvr/cpp/platform/win32/CEncoder.cpp b/alvr/server_openvr/cpp/platform/win32/CEncoder.cpp
 index 2f68f660a49913b593f84749fa254d44475a4d0c..9d7a715275b9007572ae3667acfb35729ed0cba1 100644
 --- a/alvr/server_openvr/cpp/platform/win32/CEncoder.cpp
@@ -8778,10 +9765,15 @@ index 32509edd41ea9a4798f4e74af878eaf7504d6eaa..b8697749a8ddb57490d393891c2173e6
  
      std::shared_ptr<FrameRender> m_FrameRender;
 diff --git a/alvr/server_openvr/cpp/platform/win32/FFR.cpp b/alvr/server_openvr/cpp/platform/win32/FFR.cpp
-index f6dcb9f16f748bd60698408638666d40ec4fd234..0686b7e52fc794c6a12f4c6e4f6f45c6d07a9461 100644
+index f6dcb9f16f748bd60698408638666d40ec4fd234..262eccb680187811b492385bd69ac4eda6cf99e1 100644
 --- a/alvr/server_openvr/cpp/platform/win32/FFR.cpp
 +++ b/alvr/server_openvr/cpp/platform/win32/FFR.cpp
-@@ -5,6 +5,7 @@
+@@ -1,10 +1,12 @@
+ #include "FFR.h"
++#include "PicoDfeGrid.h"
+ 
+ #include "alvr_server/Settings.h"
+ #include "alvr_server/Utils.h"
  #include "alvr_server/bindings.h"
  
  #include <algorithm>
@@ -8789,7 +9781,7 @@ index f6dcb9f16f748bd60698408638666d40ec4fd234..0686b7e52fc794c6a12f4c6e4f6f45c6
  
  using Microsoft::WRL::ComPtr;
  using namespace d3d_render_utils;
-@@ -53,28 +54,37 @@ FoveationVars CalculateFoveationVars(
+@@ -53,32 +55,46 @@ FoveationVars CalculateFoveationVars(
      float edgeSizeX = targetEyeWidth - centerSizeX * targetEyeWidth;
      float edgeSizeY = targetEyeHeight - centerSizeY * targetEyeHeight;
  
@@ -8797,17 +9789,22 @@ index f6dcb9f16f748bd60698408638666d40ec4fd234..0686b7e52fc794c6a12f4c6e4f6f45c6
 -        = 1. - ceil(edgeSizeX / (edgeRatioX * 2.)) * (edgeRatioX * 2.) / targetEyeWidth;
 -    float centerSizeYAligned
 -        = 1. - ceil(edgeSizeY / (edgeRatioY * 2.)) * (edgeRatioY * 2.) / targetEyeHeight;
-+    // The PICO Light wire geometry uses exact 4/5 and 3/2 fractions. Do not snap a
-+    // float product that may fall just over the next 32-pixel boundary (3840 -> 3584).
-+    // Both foveation shaders still consume normalized coordinates.
-+    const auto lightGrid = [](uint32_t size) { return (size + 14) / 15; };
++    // The symmetric PWS2 profiles use exact integer extents. Keep the Quest
++    // asymmetric Balanced/Strong path unchanged (only its Y matches DFE).
++    const bool balanced = centerSizeX == 0.68f && centerSizeY == 0.68f
++        && edgeRatioX == 1.75f && edgeRatioY == 1.75f;
++    const bool strong = centerSizeX == 0.60f && centerSizeY == 0.60f
++        && edgeRatioX == 2.0f && edgeRatioY == 2.0f;
 +    const bool lightX = centerSizeX == 0.8f && edgeRatioX == 1.5f;
 +    const bool lightY = centerSizeY == 0.8f && edgeRatioY == 1.5f;
-+    const auto nx = lightGrid(uint32_t(targetEyeWidth));
-+    const auto ny = lightGrid(uint32_t(targetEyeHeight));
-+    float centerSizeXAligned = lightX ? 1.0f - 3.0f * nx / targetEyeWidth
++    const auto profile = balanced ? pico_dfe::Profile::Balanced
++        : strong ? pico_dfe::Profile::Strong : pico_dfe::Profile::Light;
++    const bool exactX = lightX || balanced || strong, exactY = lightY || balanced || strong;
++    const auto gridX = pico_dfe::Grid(uint32_t(targetEyeWidth), profile);
++    const auto gridY = pico_dfe::Grid(uint32_t(targetEyeHeight), profile);
++    float centerSizeXAligned = exactX ? gridX.center
 +        : 1. - ceil(edgeSizeX / (edgeRatioX * 2.)) * (edgeRatioX * 2.) / targetEyeWidth;
-+    float centerSizeYAligned = lightY ? 1.0f - 3.0f * ny / targetEyeHeight
++    float centerSizeYAligned = exactY ? gridY.center
 +        : 1. - ceil(edgeSizeY / (edgeRatioY * 2.)) * (edgeRatioY * 2.) / targetEyeHeight;
  
      float edgeSizeXAligned = targetEyeWidth - centerSizeXAligned * targetEyeWidth;
@@ -8836,12 +9833,18 @@ index f6dcb9f16f748bd60698408638666d40ec4fd234..0686b7e52fc794c6a12f4c6e4f6f45c6
  
 -    float optimizedEyeWidth = foveationScaleX * targetEyeWidth;
 -    float optimizedEyeHeight = foveationScaleY * targetEyeHeight;
-+    float optimizedEyeWidth = lightX ? targetEyeWidth - nx : foveationScaleX * targetEyeWidth;
-+    float optimizedEyeHeight = lightY ? targetEyeHeight - ny : foveationScaleY * targetEyeHeight;
++    float optimizedEyeWidth = exactX ? float(gridX.valid) : foveationScaleX * targetEyeWidth;
++    float optimizedEyeHeight = exactY ? float(gridY.valid) : foveationScaleY * targetEyeHeight;
  
      // round the frame dimensions to a number of pixel multiple of 32 for the encoder
-     auto optimizedEyeWidthAligned = (uint32_t)ceil(optimizedEyeWidth / 32.f) * 32;
-@@ -178,18 +188,29 @@ void FFR::SetCenterShift(float leftX, float leftY, float rightX, float rightY) {
+-    auto optimizedEyeWidthAligned = (uint32_t)ceil(optimizedEyeWidth / 32.f) * 32;
+-    auto optimizedEyeHeightAligned = (uint32_t)ceil(optimizedEyeHeight / 32.f) * 32;
++    auto optimizedEyeWidthAligned = exactX ? gridX.coded : (uint32_t)ceil(optimizedEyeWidth / 32.f) * 32;
++    auto optimizedEyeHeightAligned = exactY ? gridY.coded : (uint32_t)ceil(optimizedEyeHeight / 32.f) * 32;
+ 
+     float eyeWidthRatioAligned = optimizedEyeWidth / optimizedEyeWidthAligned;
+     float eyeHeightRatioAligned = optimizedEyeHeight / optimizedEyeHeightAligned;
+@@ -178,18 +194,29 @@ void FFR::SetCenterShift(float leftX, float leftY, float rightX, float rightY) {
      mCenterShiftRightY.store(std::clamp(rightY, -1.f, 1.f), std::memory_order_relaxed);
  }
  
@@ -8873,7 +9876,7 @@ index f6dcb9f16f748bd60698408638666d40ec4fd234..0686b7e52fc794c6a12f4c6e4f6f45c6
              auto fovVars = CalculateFoveationVars(shiftX, shiftY, shiftRightX, shiftRightY);
              ComPtr<ID3D11DeviceContext> context;
              mDevice->GetImmediateContext(&context);
-@@ -202,10 +223,13 @@ void FFR::Render() {
+@@ -202,10 +229,13 @@ void FFR::Render() {
  
          // Publish every frame, not only on change: this is what the frame about to be encoded is
          // actually foveated with, and the reader has no idea when the last change happened.
@@ -8916,7 +9919,7 @@ index 8ebd9478422b5c12955b40cbbfe52515e0527026..5237cdd000123a77b20e4aaae3c3bd74
      float mAppliedCenterShiftY = 0.f;
      float mAppliedCenterShiftRightX = 0.f;
 diff --git a/alvr/server_openvr/cpp/platform/win32/FrameRender.cpp b/alvr/server_openvr/cpp/platform/win32/FrameRender.cpp
-index 92525c92c8b09894dbad53ef7e78854b5ffd75c7..2db1fca48023d1439b7572c4f66307869e83b7e4 100644
+index 92525c92c8b09894dbad53ef7e78854b5ffd75c7..5effd07a5be1ef74602598951e921d504f519be0 100644
 --- a/alvr/server_openvr/cpp/platform/win32/FrameRender.cpp
 +++ b/alvr/server_openvr/cpp/platform/win32/FrameRender.cpp
 @@ -119,6 +119,13 @@ bool FrameRender::Startup() {
@@ -8933,7 +9936,15 @@ index 92525c92c8b09894dbad53ef7e78854b5ffd75c7..2db1fca48023d1439b7572c4f6630786
      compositionTextureDesc.Format = Settings::Instance().m_enableHdr
          ? DXGI_FORMAT_R16G16B16A16_FLOAT
          : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
-@@ -873,6 +880,7 @@ void FrameRender::EndGpuTiming() {
+@@ -801,6 +808,7 @@ void FrameRender::SetViewsConfig(
+     vr::HmdRect2_t projRight,
+     vr::HmdMatrix34_t eyeToHeadRight
+ ) {
++    std::lock_guard lock(m_viewConfigMutex);
+     m_viewProj[0] = projLeft;
+     m_eyeToHead[0] = eyeToHeadLeft;
+     m_viewProj[1] = projRight;
+@@ -873,6 +881,7 @@ void FrameRender::EndGpuTiming() {
  }
  
  bool FrameRender::RenderFrame(
@@ -8941,7 +9952,152 @@ index 92525c92c8b09894dbad53ef7e78854b5ffd75c7..2db1fca48023d1439b7572c4f6630786
      ID3D11Texture2D* pTexture[][2],
      vr::VRTextureBounds_t bounds[][2],
      vr::HmdMatrix34_t poses[],
-@@ -1223,7 +1231,7 @@ bool FrameRender::RenderFrame(
+@@ -900,34 +909,42 @@ bool FrameRender::RenderFrame(
+         layerCount++;
+     }
+ 
+-    // Set up our projection, HMD, and HMD-to-eye transforms once
++    // Snapshot both eyes together. The control thread can replace FOV and
++    // cant while a game is submitting layers.
++    vr::HmdRect2_t viewProj[2];
++    vr::HmdMatrix34_t eyeToHead[2];
++    {
++        std::lock_guard lock(m_viewConfigMutex);
++        for (int eye = 0; eye < 2; ++eye) {
++            viewProj[eye] = m_viewProj[eye];
++            eyeToHead[eye] = m_eyeToHead[eye];
++        }
++    }
++
+     const auto nearZ = 0.001f;
+     const auto farZ = 1.0f;
+-    DirectX::XMMATRIX projectionMatL = DirectX::XMMatrixPerspectiveOffCenterRH(
+-        m_viewProj[0].vTopLeft.v[0] * nearZ,
+-        m_viewProj[0].vBottomRight.v[0] * nearZ,
+-        -m_viewProj[0].vTopLeft.v[1] * nearZ,
+-        -m_viewProj[0].vBottomRight.v[1] * nearZ,
+-        nearZ,
+-        farZ
+-    );
+-    DirectX::XMMATRIX projectionMatR = DirectX::XMMatrixPerspectiveOffCenterRH(
+-        m_viewProj[1].vTopLeft.v[0] * nearZ,
+-        m_viewProj[1].vBottomRight.v[0] * nearZ,
+-        -m_viewProj[1].vTopLeft.v[1] * nearZ,
+-        -m_viewProj[1].vBottomRight.v[1] * nearZ,
+-        nearZ,
+-        farZ
+-    );
+-    DirectX::XMMATRIX hmdToEyeMatL
+-        = DirectX::XMMatrixInverse(nullptr, HmdMatrix_AsDxMatPosOnly(m_eyeToHead[0]));
+-    DirectX::XMMATRIX hmdToEyeMatR
+-        = DirectX::XMMatrixInverse(nullptr, HmdMatrix_AsDxMatPosOnly(m_eyeToHead[1]));
+-    DirectX::XMMATRIX hmdPoseForTargetTs
+-        = HmdMatrix_AsDxMatOrientOnly(poses[0]); // Set to HmdMatrix_AsDxMat to debug the rendering
+-
+-    // I think the negative Y basis is a handedness thing?
+-    DirectX::XMMATRIX identityMat = DirectX::XMLoadFloat4x4(&_identityMat);
++    const auto identityMat = DirectX::XMLoadFloat4x4(&_identityMat); // Y reflection
++    DirectX::XMMATRIX projection[2], eyeToHeadMat[2], hmdToEyeMat[2];
++    bool canted[2] = {};
++    for (int eye = 0; eye < 2; ++eye) {
++        const auto& fov = viewProj[eye];
++        projection[eye] = DirectX::XMMatrixPerspectiveOffCenterRH(
++            fov.vTopLeft.v[0] * nearZ, fov.vBottomRight.v[0] * nearZ,
++            -fov.vTopLeft.v[1] * nearZ, -fov.vBottomRight.v[1] * nearZ, nearZ, farZ);
++        for (int row = 0; row < 3; ++row) {
++            for (int col = 0; col < 3; ++col) {
++                canted[eye] |= eyeToHead[eye].m[row][col] != (row == col ? 1.0f : 0.0f);
++            }
++        }
++        // HmdMatrix_AsDxMat transposes to row vectors and reflects input Y.
++        // Reflect output Y as well: the layer's source and target are Y-down.
++        eyeToHeadMat[eye] = canted[eye]
++            ? HmdMatrix_AsDxMat(eyeToHead[eye]) * identityMat
++            : HmdMatrix_AsDxMatPosOnly(eyeToHead[eye]);
++        hmdToEyeMat[eye] = DirectX::XMMatrixInverse(nullptr, eyeToHeadMat[eye]);
++    }
++    DirectX::XMMATRIX hmdPoseForTargetTs = HmdMatrix_AsDxMatOrientOnly(poses[0]);
++    const bool cantedDisplay = canted[0] || canted[1];
+ 
+     for (int i = 0; i < layerCount; i++) {
+         ID3D11Texture2D* textures[2];
+@@ -1029,8 +1046,15 @@ bool FrameRender::RenderFrame(
+         DirectX::XMMATRIX viewMatDiff
+             = DirectX::XMMatrixInverse(nullptr, hmdPoseForTargetTs * framePoseInv);
+ 
+-        DirectX::XMMATRIX transformMatL = viewMatDiff * hmdToEyeMatL * projectionMatL;
+-        DirectX::XMMATRIX transformMatR = viewMatDiff * hmdToEyeMatR * projectionMatR;
++        // SteamVR already rendered each submitted eye in its own optical
++        // basis. Move through head space only for the head-pose delta; with
++        // no delta the two eye transforms cancel, not rotate the image again.
++        const auto layerToEye = [&](int eye) {
++            auto delta = cantedDisplay ? eyeToHeadMat[eye] * viewMatDiff : viewMatDiff;
++            return delta * hmdToEyeMat[eye] * projection[eye];
++        };
++        auto transformMatL = layerToEye(0);
++        auto transformMatR = layerToEye(1);
+ 
+         if (i == recenterLayer) {
+             transformMatL = identityMat;
+@@ -1043,20 +1067,20 @@ bool FrameRender::RenderFrame(
+         DirectX::XMFLOAT4 vertsR[4];
+ 
+         DirectX::XMVECTORF32 vertsL_VF32[4]
+-            = { { { { -1.0f * -m_viewProj[0].vTopLeft.v[0] * depth * m,
+-                      1.0f * -m_viewProj[0].vTopLeft.v[1] * depth * m,
++            = { { { { -1.0f * -viewProj[0].vTopLeft.v[0] * depth * m,
++                      1.0f * -viewProj[0].vTopLeft.v[1] * depth * m,
+                       -depth,
+                       1.0f } } },
+-                { { { 1.0f * m_viewProj[0].vBottomRight.v[0] * depth * m,
+-                      -1.0f * m_viewProj[0].vBottomRight.v[1] * depth * m,
++                { { { 1.0f * viewProj[0].vBottomRight.v[0] * depth * m,
++                      -1.0f * viewProj[0].vBottomRight.v[1] * depth * m,
+                       -depth,
+                       1.0f } } },
+-                { { { 1.0f * m_viewProj[0].vBottomRight.v[0] * depth * m,
+-                      1.0f * -m_viewProj[0].vTopLeft.v[1] * depth * m,
++                { { { 1.0f * viewProj[0].vBottomRight.v[0] * depth * m,
++                      1.0f * -viewProj[0].vTopLeft.v[1] * depth * m,
+                       -depth,
+                       1.0f } } },
+-                { { { -1.0f * -m_viewProj[0].vTopLeft.v[0] * depth * m,
+-                      -1.0f * m_viewProj[0].vBottomRight.v[1] * depth * m,
++                { { { -1.0f * -viewProj[0].vTopLeft.v[0] * depth * m,
++                      -1.0f * viewProj[0].vBottomRight.v[1] * depth * m,
+                       -depth,
+                       1.0f } } } };
+ 
+@@ -1067,20 +1091,20 @@ bool FrameRender::RenderFrame(
+         }
+ 
+         DirectX::XMVECTORF32 vertsR_VF32[4]
+-            = { { { { -1.0f * -m_viewProj[1].vTopLeft.v[0] * depth * m,
+-                      1.0f * -m_viewProj[1].vTopLeft.v[1] * depth * m,
++            = { { { { -1.0f * -viewProj[1].vTopLeft.v[0] * depth * m,
++                      1.0f * -viewProj[1].vTopLeft.v[1] * depth * m,
+                       -depth,
+                       1.0f } } },
+-                { { { 1.0f * m_viewProj[1].vBottomRight.v[0] * depth * m,
+-                      -1.0f * m_viewProj[1].vBottomRight.v[1] * depth * m,
++                { { { 1.0f * viewProj[1].vBottomRight.v[0] * depth * m,
++                      -1.0f * viewProj[1].vBottomRight.v[1] * depth * m,
+                       -depth,
+                       1.0f } } },
+-                { { { 1.0f * m_viewProj[1].vBottomRight.v[0] * depth * m,
+-                      1.0f * -m_viewProj[1].vTopLeft.v[1] * depth * m,
++                { { { 1.0f * viewProj[1].vBottomRight.v[0] * depth * m,
++                      1.0f * -viewProj[1].vTopLeft.v[1] * depth * m,
+                       -depth,
+                       1.0f } } },
+-                { { { -1.0f * -m_viewProj[1].vTopLeft.v[0] * depth * m,
+-                      -1.0f * m_viewProj[1].vBottomRight.v[1] * depth * m,
++                { { { -1.0f * -viewProj[1].vTopLeft.v[0] * depth * m,
++                      -1.0f * viewProj[1].vBottomRight.v[1] * depth * m,
+                       -depth,
+                       1.0f } } } };
+ 
+@@ -1223,7 +1247,7 @@ bool FrameRender::RenderFrame(
      }
  
      if (enableFFE) {
@@ -8951,10 +10107,18 @@ index 92525c92c8b09894dbad53ef7e78854b5ffd75c7..2db1fca48023d1439b7572c4f6630786
  
      if (Settings::Instance().m_enableHdr) {
 diff --git a/alvr/server_openvr/cpp/platform/win32/FrameRender.h b/alvr/server_openvr/cpp/platform/win32/FrameRender.h
-index ae6d9c5fdb0b24ddb2f103a9ef77b592bc4739e6..f2613328f49091b7404f184744c8b56c6c1f3836 100644
+index ae6d9c5fdb0b24ddb2f103a9ef77b592bc4739e6..0a72633d27d501506a67bbe0cf2e818c68bb1e1f 100644
 --- a/alvr/server_openvr/cpp/platform/win32/FrameRender.h
 +++ b/alvr/server_openvr/cpp/platform/win32/FrameRender.h
-@@ -55,6 +55,7 @@ public:
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <memory>
++#include <mutex>
+ #include <stdint.h>
+ #include <string>
+ #include <vector>
+@@ -55,6 +56,7 @@ public:
          vr::HmdMatrix34_t eyeToHeadRight
      );
      bool RenderFrame(
@@ -8962,6 +10126,59 @@ index ae6d9c5fdb0b24ddb2f103a9ef77b592bc4739e6..f2613328f49091b7404f184744c8b56c
          ID3D11Texture2D* pTexture[][2],
          vr::VRTextureBounds_t bounds[][2],
          vr::HmdMatrix34_t poses[],
+@@ -131,6 +133,7 @@ private:
+     ComPtr<ID3D11Resource> m_messageBGTexture;
+     ComPtr<ID3D11ShaderResourceView> m_messageBGResourceView;
+ 
++    std::mutex m_viewConfigMutex;
+     vr::HmdRect2_t m_viewProj[2];
+     vr::HmdMatrix34_t m_eyeToHead[2];
+ 
+diff --git a/alvr/server_openvr/cpp/platform/win32/PicoDfeGrid.h b/alvr/server_openvr/cpp/platform/win32/PicoDfeGrid.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..8d7ce0d35cca4ea930e4aac6ef6d17697852c3d7
+--- /dev/null
++++ b/alvr/server_openvr/cpp/platform/win32/PicoDfeGrid.h
+@@ -0,0 +1,39 @@
++#pragma once
++
++#include <cstdint>
++
++// Integer counterparts of alvr_packets::dfe::DfeGeometryV1::for_profile.
++// Use a whole valid-pixel extent and only then round the allocation up to 32.
++namespace pico_dfe {
++enum class Profile { Light, Balanced, Strong };
++
++struct Axis {
++    uint32_t steps, valid, coded;
++    float center;
++};
++
++inline constexpr Axis Grid(uint32_t size, Profile profile) {
++    uint32_t n = 0, saved = 0;
++    float twiceEdge = 0.0f;
++    switch (profile) {
++    case Profile::Light:
++        n = (size + 14) / 15;
++        saved = n;
++        twiceEdge = 3.0f;
++        break;
++    case Profile::Balanced:
++        // Even n: 3 valid pixels saved per two steps; no half-texel padding.
++        n = 2 * ((8 * size + 174) / 175);
++        saved = 3 * n / 2;
++        twiceEdge = 3.5f;
++        break;
++    case Profile::Strong:
++        n = (size + 9) / 10;
++        saved = 2 * n;
++        twiceEdge = 4.0f;
++        break;
++    }
++    const uint32_t valid = size - saved;
++    return {n, valid, (valid + 31) / 32 * 32, 1.0f - twiceEdge * float(n) / float(size)};
++}
++}
 diff --git a/alvr/server_openvr/cpp/platform/win32/PyroWaveFenceWait.h b/alvr/server_openvr/cpp/platform/win32/PyroWaveFenceWait.h
 new file mode 100644
 index 0000000000000000000000000000000000000000..7e81be15ef1d055307e9fea1dd53d1cdeab3a041
@@ -9429,10 +10646,49 @@ index 6a5dfb1b35b5f684ca9ffabdb1539a32c55ff98e..0426ff26839cdd11b80e4e760a3b0ff2
      pyrowave_device m_pyroDevice = nullptr;
      pyrowave_encoder m_pyroEncoder = nullptr;
 diff --git a/alvr/server_openvr/src/lib.rs b/alvr/server_openvr/src/lib.rs
-index 41a924e4c3b3f6a8ebdb039ff83e8cb87273fe4d..7de859db732735a71a000e76d65fb6773efbfd23 100644
+index 41a924e4c3b3f6a8ebdb039ff83e8cb87273fe4d..87493e114bb341975a81825307ec06253307f1d1 100644
 --- a/alvr/server_openvr/src/lib.rs
 +++ b/alvr/server_openvr/src/lib.rs
-@@ -582,6 +582,25 @@ extern "C" fn set_video_config_nals(buffer_ptr: *const u8, len: i32, codec: i32)
+@@ -34,6 +34,26 @@ use std::{
+     time::{Duration, Instant},
+ };
+ 
++fn eye_rotation_rows(q: alvr_common::glam::Quat) -> [[f32; 3]; 3] {
++    alvr_common::glam::Mat3::from_quat(q).transpose().to_cols_array_2d()
++}
++
++#[cfg(test)]
++#[test]
++fn openvr_row_major_transform_maps_eye_to_head_not_head_to_eye() {
++    use alvr_common::glam::{Quat, Vec3};
++    assert_eq!(eye_rotation_rows(Quat::IDENTITY), [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]]);
++    let ray = Vec3::new(0.13, -0.08, -1.0);
++    for q in [
++        Quat::from_rotation_y(0.12) * Quat::from_rotation_x(0.04),
++        Quat::from_rotation_y(-0.17) * Quat::from_rotation_x(-0.02),
++    ] {
++        let got = Vec3::from_array(eye_rotation_rows(q).map(|row| Vec3::from_array(row).dot(ray)));
++        assert!(got.abs_diff_eq(q * ray, 1e-6));
++        assert!(!got.abs_diff_eq(q.conjugate() * ray, 1e-3));
++    }
++}
++
+ /// Runtime controls for gaze-driven foveation, read once.
+ ///
+ /// `ALVR_GAZE_FOVEATION=0` pins the centre to the configured static value, which is the
+@@ -305,9 +325,10 @@ extern "C" fn driver_ready_idle(set_default_chap: bool) {
+                                 down: config.fov[1].down,
+                             },
+                         ],
+-                        // todo: send full matrix to steamvr
+                         ipd_m: config.local_view_transforms[1].position.x
+                             - config.local_view_transforms[0].position.x,
++                        head_from_eye_rotation: config.local_view_transforms.map(|eye|
++                            eye_rotation_rows(eye.orientation)),
+                     });
+                 },
+                 ServerCoreEvent::Tracking { sample_timestamp } => {
+@@ -582,6 +603,25 @@ extern "C" fn set_video_config_nals(buffer_ptr: *const u8, len: i32, codec: i32)
      }
  }
  
@@ -9458,7 +10714,7 @@ index 41a924e4c3b3f6a8ebdb039ff83e8cb87273fe4d..7de859db732735a71a000e76d65fb677
  extern "C" fn send_video(
      timestamp_ns: u64,
      buffer_ptr: *mut u8,
-@@ -866,6 +885,8 @@ pub unsafe extern "C" fn HmdDriverFactory(
+@@ -866,6 +906,8 @@ pub unsafe extern "C" fn HmdDriverFactory(
              DriverReadyIdle = Some(driver_ready_idle);
              HapticsSend = Some(send_haptics);
              SetVideoConfigNals = Some(set_video_config_nals);
@@ -10117,10 +11373,10 @@ index 63ae0bd1dc5407d8262fe72bd08fa25fdf478aaf..01ac993c47faa9f9908026c9d919d6ee
  
      #[test]
 diff --git a/alvr/session/src/settings.rs b/alvr/session/src/settings.rs
-index facc771776af0117be63ba2f26c18f83ff9fdbbd..57d02917d436f19e8b62b55f9d8a48d22d5764a7 100644
+index facc771776af0117be63ba2f26c18f83ff9fdbbd..d2c14371750882c0d4426a06dacab16d752c4da8 100644
 --- a/alvr/session/src/settings.rs
 +++ b/alvr/session/src/settings.rs
-@@ -669,8 +669,25 @@ pub enum PyroWaveFoveationProfile {
+@@ -669,15 +669,32 @@ pub enum PyroWaveFoveationProfile {
      Strong = 2,
  }
  
@@ -10146,7 +11402,42 @@ index facc771776af0117be63ba2f26c18f83ff9fdbbd..57d02917d436f19e8b62b55f9d8a48d2
      #[serde(default)]
      #[schema(strings(display_name = "Light peripheral encoding (experimental)", help = "Compresses the outer edges of each eye's image and keeps the middle, which both eyes see, at full resolution. Reduces encoded pixels; reconstructed view stays full size. Quest 3 matched client required. Compare quality and pacing; restart SteamVR. Off preserves full-frame encoding."))]
      #[schema(flag = "steamvr-restart")]
-@@ -1015,17 +1032,19 @@ pub struct VideoConfig {
+     pub light_foveated_encoding: bool,
+ 
+     #[serde(default)]
+-    #[schema(strings(display_name = "Peripheral encoding profile (experimental)", help = "Used only when peripheral encoding is on. All three keep the area both eyes see (40 degrees either side of straight ahead) at full resolution and compress only the outer, one-eye edge horizontally. Vertically: Light keeps about 43 degrees up and down, Balanced 39, Strong 35. Light: about 12% fewer encoded pixels. Balanced: about 21%. Strong: about 28%. Balanced and Strong lack in-headset quality acceptance. Restart SteamVR."))]
++    #[schema(strings(display_name = "Peripheral encoding profile (experimental)", help = "Used only when peripheral encoding is on. PICO DFE follows gaze in both axes: Light keeps 80% centre (default), Balanced 68%, Strong 60%. At 3840 per eye these save about 13%, 25%, and 36% of coded pixels. Quest fixed peripheral encoding uses its own binocular profiles. Balanced and Strong lack in-headset quality acceptance. Restart SteamVR."))]
+     #[schema(flag = "steamvr-restart")]
+     pub foveation_profile: PyroWaveFoveationProfile,
+ 
+@@ -799,6 +816,26 @@ pub fn pyrowave_light_foveation() -> FoveatedEncodingConfig {
+     pyrowave_foveation(PyroWaveFoveationProfile::Light)
+ }
+ 
++/// Nominal DFE profile settings for the D3D11 encoder; both axes are symmetric.
++/// The negotiated integer equivalent is calculated in packets' DfeGeometryV1.
++pub fn pico_dfe_foveation(profile: PyroWaveFoveationProfile) -> FoveatedEncodingConfig {
++    let (center, edge) = match profile {
++        PyroWaveFoveationProfile::Light => (0.80, 1.50),
++        PyroWaveFoveationProfile::Balanced => (0.68, 1.75),
++        PyroWaveFoveationProfile::Strong => (0.60, 2.00),
++    };
++    FoveatedEncodingConfig {
++        force_enable: false,
++        center_size_x: center,
++        center_size_y: center,
++        center_shift_x: 0.,
++        center_shift_y: 0.,
++        edge_ratio_x: edge,
++        edge_ratio_y: edge,
++        follow_gaze: false,
++    }
++}
++
+ /// True only for one of the fixed profiles above, never an arbitrary FFE config.
+ pub fn is_pyrowave_foveation(config: &FoveatedEncodingConfig) -> bool {
+     [PyroWaveFoveationProfile::Light, PyroWaveFoveationProfile::Balanced, PyroWaveFoveationProfile::Strong]
+@@ -1015,17 +1052,19 @@ pub struct VideoConfig {
      pub mediacodec_extra_options: Vec<(String, MediacodecProperty)>,
  
      #[schema(strings(
@@ -10168,7 +11459,7 @@ index facc771776af0117be63ba2f26c18f83ff9fdbbd..57d02917d436f19e8b62b55f9d8a48d2
      pub emulated_headset_view_resolution: FrameSize,
  
      #[schema(strings(
-@@ -1831,9 +1850,7 @@ pub struct Settings {
+@@ -1831,9 +1870,7 @@ pub struct Settings {
  }
  
  pub fn session_settings_default() -> SettingsDefault {
@@ -10179,7 +11470,7 @@ index facc771776af0117be63ba2f26c18f83ff9fdbbd..57d02917d436f19e8b62b55f9d8a48d2
      let view_resolution = |width: u32, height: u32| FrameSizeDefault {
          variant: FrameSizeDefaultVariant::Absolute,
          Scale: 1.0,
-@@ -1910,16 +1927,16 @@ pub fn session_settings_default() -> SettingsDefault {
+@@ -1910,16 +1947,16 @@ pub fn session_settings_default() -> SettingsDefault {
                  },
              },
              adapter_index: 0,
@@ -10199,7 +11490,7 @@ index facc771776af0117be63ba2f26c18f83ff9fdbbd..57d02917d436f19e8b62b55f9d8a48d2
                      Adaptive: BitrateModeAdaptiveDefault {
                          gui_collapsed: true,
                          saturation_multiplier: 0.95,
-@@ -1967,10 +1984,13 @@ pub fn session_settings_default() -> SettingsDefault {
+@@ -1967,10 +2004,13 @@ pub fn session_settings_default() -> SettingsDefault {
              },
              pyrowave: PyroWaveConfigDefault {
                  light_foveated_encoding: false,
@@ -10214,7 +11505,7 @@ index facc771776af0117be63ba2f26c18f83ff9fdbbd..57d02917d436f19e8b62b55f9d8a48d2
                  transport: PyroWaveTransportDefault {
                      variant: PyroWaveTransportDefaultVariant::Udp,
                  },
-@@ -1984,8 +2004,8 @@ pub fn session_settings_default() -> SettingsDefault {
+@@ -1984,8 +2024,8 @@ pub fn session_settings_default() -> SettingsDefault {
                      variant: RenderDownsampleFilterDefaultVariant::Lanczos,
                  },
                  quest3_240hz_display_scaling: false,
@@ -10225,7 +11516,7 @@ index facc771776af0117be63ba2f26c18f83ff9fdbbd..57d02917d436f19e8b62b55f9d8a48d2
                  wired_video_connections: 4,
                  sharpening: 30,
                  sharpening_location: SharpeningLocationDefault {
-@@ -2014,7 +2034,7 @@ pub fn session_settings_default() -> SettingsDefault {
+@@ -2014,7 +2054,7 @@ pub fn session_settings_default() -> SettingsDefault {
                  encoding_gamma: 1.0,
                  server_overrides_encoding_gamma: false,
                  enable_hdr: false,
@@ -10234,7 +11525,7 @@ index facc771776af0117be63ba2f26c18f83ff9fdbbd..57d02917d436f19e8b62b55f9d8a48d2
                  force_hdr_srgb_correction: false,
                  clamp_hdr_extended_range: false,
                  nvenc: NvencConfigDefault {
-@@ -2373,10 +2393,10 @@ pub fn session_settings_default() -> SettingsDefault {
+@@ -2373,10 +2413,10 @@ pub fn session_settings_default() -> SettingsDefault {
                  },
              },
              wired_client_type: ClientFlavorDefault {
