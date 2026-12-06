@@ -1,18 +1,32 @@
 # PICO Space Pro — Phase B
 
-This is a matched PICO client/server pair; do not mix A and B binaries. The offline tests exercise
-the code and packet/geometry contracts, not an OpenXR runtime, panel, access point or human observer.
+Use matched PICO client/server builds. Older Phase B clients reject custom caps even though the
+wire layout is unchanged. The offline tests exercise packet and geometry contracts, not an
+OpenXR runtime, panel, access point or human observer.
 
 | Mode (90 Hz requested) | Transport | Gaze / image |
 |---|---|---|
 | Static 700 / 600 Mbps | Legacy Wi-Fi UDP; target codec rate | No gaze, 4:4:4 / 4:2:0 |
-| DFE 500 / **650** / 800 Mbps | PWS2, **IP wire cap** | Full BT.709 4:4:4, CDF 5/3, Light, 2048 × 2048 expanded per eye |
+| DFE 100–4000 Mbps fixed; 500 / 650 / 800 shortcuts | PWS2, **IP wire cap** | Full BT.709 4:4:4, CDF 5/3, Light; 2048 × 2048 expanded per eye in the baseline presets |
 
 A fresh install still defaults to static 700. On the same trusted private LAN, pair the two ends
 and explicitly apply a DFE profile in the **headset** settings menu. Choosing the server preset
 alone is not consent to gaze transmission. No eye extension, unsupported hardware, permission
 denial/revocation or a background session must not prevent video. Reselecting a preset never
 loops the permission dialog. After denial, permission can be granted in Android's app settings.
+
+### Set a custom DFE bitrate
+
+Start with **DFE 500 / 650 / 800** or **PICO 4K DFE (800 Mbps)**. In the Dashboard's
+**Settings → DFE wire cap**, select any integer from **100 to 4000 Mbps**. DFE requires
+**Constant** bitrate: turn off **Auto bitrate** if it was saved as Adaptive. Editing the cap
+reconnects the stream after the slider settles, so both ends start a fresh PWS2 epoch at the
+same cap. Bitrate alone does not restart SteamVR; static (non-DFE) bitrate edits still apply
+live. A cap is a limit, not a throughput target the Wi-Fi link is guaranteed to sustain.
+
+For IPv4/MTU 1500, the **1000 Mbps** wire cap gives **1,291,520 codec bytes/frame** with Off
+or **1,032,352** with XOR4. At **4000 Mbps** those ceilings are **5,247,392** and
+**4,197,904** bytes. The 500/650/800 budgets are unchanged.
 
 ## What travels
 
@@ -40,8 +54,14 @@ loops the permission dialog. After denial, permission can be granted in Android'
   actual shard plan; pacing is in batches of at most 32, with at most one enqueued frame in
   addition to the currently transmitted frame. A frame that cannot finish in time is abandoned.
   No claim is made about 802.11 airtime, MAC retries or other stations' traffic.
-  The receiver accepts only the negotiated peer (UDP source 9949, destination 9948), retains at
-  most 3 pending frames / 4 MiB and rejects late (~22.22 ms), conflicting, malformed or stale data.
+  The receiver accepts only the negotiated peer (UDP source 9949, destination 9948) and rejects
+  late (~22.22 ms), conflicting, malformed or stale data. The frame ceiling includes PDF1 and
+  is checked against both the negotiated cap and the 8 MiB hard limit. The pending-byte budget
+  fits at most three cap-sized frames including bitmap and XOR parity storage (4 MiB minimum,
+  24 MiB hard limit). Nonblocking send-buffer requests keep the old 128 KiB through 800 Mbps
+  and grow at higher caps without changing pacing or the queue depth. Receive buffer requests
+  range from 16 to 32 MiB with the cap. `[P4PW_UDP]` logs the requested and effective grants;
+  Android can grant less, so these requests do not establish available bandwidth.
 * The independent **chroma ROI** switch is off by default. Only the outer Cb/Cr **HH at level 0**
   is attenuated, before quantization and rate decisions. The protected/transition area, luma,
   coarser bands, seam and padding are excluded. The old GPU ABI still calls the new one with
@@ -161,6 +181,7 @@ After the ordered offline gates and paired build above, with SteamVR closed:
 
 ```powershell
 python tools/pico/roi_probe.py --large
+python tools/pico/roi_probe.py --high-rate
 ```
 
 This selects the RX 9070 XT in DXGI and matches it to Vulkan. It runs five synthetic
@@ -172,6 +193,10 @@ GPU decodes the reassembled payload to three planes and the probe compares it wi
 synthetic chart. Timings come from Vulkan timestamps around encode, separate from CPU
 packetization. There is no headset, real network throughput, live SteamVR render, or measured
 display refresh in this check.
+
+`--high-rate` compares the 4K Light 800 Mbps baseline to 1200 and 2000 Mbps, each with
+Off and XOR4. It uses the same GPU encode → PWS2 replay → GPU decode and verifies that
+the Python and Rust wire budgets agree. Neither probe starts or registers SteamVR.
 
 ### RX 9070 XT host result (December 5)
 
@@ -207,6 +232,32 @@ The host suite passed 218 Python tests (plus 109 subtests) and 235 Rust tests (t
 pre-existing skips). Package verification found five stored and 16 KiB-aligned
 arm64 libraries, 19 aligned PT_LOAD headers, unchanged signing identity through
 APK repackaging and a valid Windows bundle. Neither package was deployed.
+
+### RX 9070 XT 4K Light DFE custom caps (December 6)
+
+`--high-rate` used the same GPU for D3D11 and Vulkan, with CDF 5/3 4:4:4 and a
+synthetic 7168 × 3584 coded stereo chart (3840 × 3840 expanded per eye). Each
+case encoded five frames; medians omit the warmup. IP bytes are the IPv4/MTU 1500
+packet plan for the last frame, including all PWS2 headers and parity.
+
+| Wire cap (Mbps) | Protection | GPU encode p50 (ms) | Wall p50 (ms) | Codec B/frame / budget | PWS2 IP B/frame | First critical shard erased |
+|---:|---|---:|---:|---:|---:|---|
+| 800 | Off | 1.65 | 2.34 | 1,028,024 / 1,028,080 | 1,082,944 | No recovery (control) |
+| 800 | XOR4 | 1.63 | 2.59 | 821,600 / 821,600 | 885,000 | Recovered |
+| 1200 | Off | 1.65 | 2.53 | 1,554,756 / 1,554,960 | 1,637,796 | No recovery (control) |
+| 1200 | XOR4 | 1.65 | 2.29 | 1,244,392 / 1,244,528 | 1,333,364 | Recovered |
+| 2000 | Off | 1.67 | 2.85 | 2,610,144 / 2,610,144 | 2,749,500 | No recovery (control) |
+| 2000 | XOR4 | 1.67 | 2.78 | 2,087,488 / 2,087,536 | 2,224,452 | Recovered |
+
+All 30 encodes fit their codec budget. All six last frames reassembled and
+decoded on the RX 9070 XT and passed the chart check. In the first-critical-shard
+loss replay, all three XOR4 cases recovered byte-for-byte and none of the
+three Off controls completed. This was an offscreen host probe and in-memory
+transport replay, not a Wi-Fi throughput or headset presentation measurement.
+
+The paired build retained the previous APK signer and package ID, with 19
+16 KiB-aligned PT_LOAD headers and five stored libraries with aligned ZIP
+data offsets. Zipalign and Windows ZIP verification passed. No deployment.
 
 ## Later on-device acceptance (not executed here)
 

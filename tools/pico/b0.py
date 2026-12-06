@@ -2,9 +2,55 @@
 import json
 import math
 import struct
+from dataclasses import dataclass
 from pathlib import Path
 
 VECTORS = Path(__file__).with_name("phase_b_vectors.json")
+MIN_CAP_MBPS, MAX_CAP_MBPS = 100, 4000
+MAX_FRAME = 8 << 20
+MAX_PENDING_BYTES = 24 << 20
+RESERVE_MBPS = 20
+PROTECTION = {"Off": (0, 0), "SelectiveDuplicate": (13, 0), "XorK4": (25, 4), "XorK8": (13, 8)}
+
+
+@dataclass(frozen=True)
+class Pws2Budget:
+    wire_bytes: int
+    frame_bytes: int  # including PDF1
+    stride: int
+    overhead: int
+    xor_group: int
+
+    @property
+    def codec_bytes(self):
+        return self.frame_bytes - 48
+
+    @property
+    def pending_bytes(self):
+        shards = (self.frame_bytes + self.stride - 1) // self.stride
+        groups = (shards + self.xor_group - 1) // self.xor_group if self.xor_group else 0
+        three_frames = 3 * (self.frame_bytes + shards + groups * (self.stride + 64))
+        return min(MAX_PENDING_BYTES, max(4 << 20, three_frames))
+
+
+def pws2_budget(mbps, ipv6=False, mtu=1500, mode="Off"):
+    if not isinstance(mbps, int) or not MIN_CAP_MBPS <= mbps <= MAX_CAP_MBPS:
+        raise ValueError("PWS2 requires a fixed integer cap of 100–4000 Mbps")
+    if not isinstance(mtu, int) or not 1280 <= mtu <= 1500:
+        raise ValueError("invalid MTU")
+    if mode not in PROTECTION:
+        raise ValueError("unknown protection")
+    pct, group = PROTECTION[mode]
+    overhead = (40 if ipv6 else 20) + 8 + 48
+    stride = mtu - overhead
+    wire_bytes = (mbps - RESERVE_MBPS) * 1_000_000 // (90 * 8)
+    # Whole MTU slots estimated at (1+pct/100) times the data rate. Admission
+    # still has to charge the true per-frame data and parity/duplicate count.
+    slots = wire_bytes * 100 // ((100 + pct) * mtu)
+    frame_bytes = (slots * stride) // 4 * 4
+    if not 56 <= frame_bytes <= MAX_FRAME:
+        raise ValueError("frame exceeds PWS2 safety bounds")
+    return Pws2Budget(wire_bytes, frame_bytes, stride, overhead, group)
 
 
 def grid(size, center, edge, p):
@@ -62,7 +108,7 @@ def example_codec(size, order):
     return seq+b"".join(codec_block(index) for index in order)
 
 
-def checked_data_shard(datagram, epoch, seen):
+def checked_data_shard(datagram, epoch, seen, *, budget=None):
     """Offline oracle for golden data/copy identity. No decoder, sockets or retention of live data."""
     if len(datagram) < 48:
         raise ValueError("short shard")
@@ -71,7 +117,9 @@ def checked_data_shard(datagram, epoch, seen):
     )
     payload = datagram[48:]
     if ((magic, version, hlen, stream) != (b"PWS2", 1, 48, epoch) or kind not in (0, 1)
-            or first or count or reserved or not stride or not seq or index * stride >= total
+            or first or count or reserved or not 0 < stride <= 1424 or not seq
+            or not 56 <= total <= MAX_FRAME or index * stride >= total
+            or (budget is not None and (stride != budget.stride or total > budget.frame_bytes))
             or size != len(payload) or size != min(stride, total - index * stride)
             or crc32c(datagram[:44] + payload) != scrc):
         raise ValueError("invalid shard")
@@ -97,4 +145,9 @@ def synthetic_trajectory():
 
 if __name__ == "__main__":
     cases = synthetic_trajectory()
-    print(json.dumps({"synthetic_frames":len(cases),"geometry_matches":cases==vectors()["trajectory"]}))
+    matches = cases == vectors()["trajectory"]
+    caps = (100, 500, 650, 800, 1000, 1500, 2000, 4000)
+    print(json.dumps({"synthetic_frames": len(cases), "geometry_matches": matches,
+                      "pws2_codec_bytes_ipv4_mtu1500": {cap: pws2_budget(cap).codec_bytes for cap in caps}}))
+    if not matches:
+        raise SystemExit(1)

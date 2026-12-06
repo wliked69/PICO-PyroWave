@@ -4,6 +4,29 @@ Prepared October 4, 2026, with dated updates through October 9. Read [AGENTS.md]
 first. Machine-specific state, raw captures, signing material and rollback snapshots stay outside
 this repo.
 
+## December 6: PICO DFE fixed caps (host acceptance only)
+
+PWS2 now negotiates any integer cap from 100 to 4000 Mbps. An Adaptive setting is rejected
+with instructions to select Constant. Bitrate-only edits reconnect DFE at a new epoch without
+changing the OpenVR config; static edits still apply live. The 500/650/800 presets and their
+IP-byte calculations are unchanged. At 90 Hz, IPv4/MTU 1500, 1000 Mbps allows 1,291,520 codec
+bytes/frame with protection Off; 4000 Mbps allows 5,247,392 bytes. The receiver keeps at most
+three pending frames with a 22.22 ms deadline, a cap-aware memory budget including parity,
+and the same peer filter. The client and server log the granted UDP buffer sizes.
+
+Offline: 256 Python tests (109 additional subtests) and 248 Rust tests passed (two pre-existing
+skips). The NDK arm64 bridge syntax and Android OpenXR Rust type checks passed too. The Rust
+budget test exhausts every integer cap and MTU, both IP families and all four
+protection modes. Replays cover frames larger than 4 MiB, three pending frames with early XOR
+parity, and recovery after losing a critical shard.
+
+With SteamVR closed, the paired APK/Windows build passed signature continuity and alignment
+checks. The RX 9070 XT passed all six 4K Light DFE cells (800/1200/2000 Mbps, Off and XOR4).
+GPU encode medians were 1.63–1.67 ms. All three XOR4 replays recovered the first critical shard
+byte-for-byte; Off recovered none. Next: headset upgrade and reconnect acceptance, followed by
+live Wi-Fi throughput and fresh-frame measurement. No APK was installed and no driver
+registration changed. See the [Phase B guide](PICO-PHASE-B.md#rx-9070-xt-4k-light-dfe-custom-caps-december-6).
+
 ## December 5: PICO 4K / Max sizing (host acceptance only)
 
 The two PICO tails now expose independent stream and game-render settings up to the

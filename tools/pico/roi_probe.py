@@ -18,6 +18,7 @@ import time
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 from tools.pico import build_pico as build
+from tools.pico.b0 import pws2_budget
 
 W, H, CAP = 3840, 1920, 400000
 DLL = "libpyrowave-shared-0.dll"
@@ -40,25 +41,37 @@ def make_chart(path):
                 f.write(rows[y % 32])
 
 
+def dfe_cases(label, eye, caps):
+    # The PWS2 handshake uses a square per-eye canvas. The Light grid saves
+    # ceil(eye/15) pixels per axis; both axes align independently.
+    valid = eye - (eye + 14) // 15
+    coded = (valid + 31) // 32 * 32
+    for mbps in caps:
+        for mode in ("Off", "XorK4"):
+            name = f"{label}-light-{mode.lower()}"
+            if mbps != 800:
+                name += f"-{mbps}"
+            yield dict(name=name, size=[2 * coded, coded], expanded=[eye, eye],
+                       protection=mode, cap_mbps=mbps,
+                       cap_bytes=pws2_budget(mbps, mode=mode).codec_bytes)
+
+
 def large_cases():
     cases = []
     for label, eye in [("4k", 3840), ("max", 5504)]:
         for mbps in [800, 2000]:
             cases.append(dict(name=f"{label}-static-{mbps}", size=[2 * eye, eye], expanded=None,
                               cap_bytes=(mbps * 1_000_000 // 720) & ~3))
-        # The PWS2 handshake uses a square per-eye canvas for these inputs. The Light grid
-        # saves ceil(eye/15) pixels per axis; both axes align independently.
-        valid = eye - (eye + 14) // 15
-        coded = (valid + 31) // 32 * 32
-        for mode, percent in [("Off", 0), ("XorK4", 25)]:
-            slots = (780_000_000 // 720) * 100 // (100 + percent) // 1500
-            cases.append(dict(name=f"{label}-light-{mode.lower()}", size=[2 * coded, coded],
-                              expanded=[eye, eye], protection=mode, cap_bytes=(slots * 1424 - 48) & ~3))
+        cases.extend(dfe_cases(label, eye, (800,)))
     # Also probe the separately requested 7200x3616 as raw SBS. 3600 is not a 32-aligned
     # per-eye width and cannot be a negotiated PWS2 Light canvas.
     cases.append(dict(name="4k-extra-7200x3616", size=[7200, 3616], expanded=None,
                       cap_bytes=(800_000_000 // 720) & ~3))
     return cases
+
+
+def high_rate_cases():
+    return list(dfe_cases("4k", 3840, (800, 1200, 2000)))
 
 
 def make_large_chart(path, width, height, frames):
@@ -124,8 +137,7 @@ def largest_block(frame, size):
     return max(indices)
 
 
-def large_probe(args, work, env, run, a):
-    cases = large_cases()
+def large_probe(args, work, env, run, a, cases, label):
     (work / "cases.json").write_text(json.dumps(cases), encoding="utf-8")
     for case in cases:
         name, size, cap = (case[k] for k in ("name", "size", "cap_bytes"))
@@ -161,11 +173,11 @@ def large_probe(args, work, env, run, a):
         decode = run([work / "probe.exe", chart, recovered, "--decode"], cwd=work)
         case["decoded"] = json.loads(next(line.split(" ", 1)[1] for line in decode
                                           if line.startswith("P4PW_GPU_DECODE ")))
-    log = args.root / "logs" / time.strftime("pico-large-probe-%Y%m%dT%H%M%S.json")
+    log = args.root / "logs" / time.strftime(f"pico-{label}-probe-%Y%m%dT%H%M%S.json")
     log.parent.mkdir(exist_ok=True)
     log.write_text(json.dumps({"adapter": "AMD Radeon RX 9070 XT", "frames_per_case": args.frames,
                                "cases": cases}, indent=2) + "\n", encoding="utf-8")
-    print(f"Large-resolution encode, transport replay and GPU decode: {len(cases)}/{len(cases)}. Report: {log}")
+    print(f"{label} encode, transport replay and GPU decode: {len(cases)}/{len(cases)}. Report: {log}")
 
 
 def score(folder):
@@ -222,7 +234,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=build.DEFAULT_ROOT, help="paired build root")
     parser.add_argument("--rust-test-root", type=Path, help="already tested identical PICO source tree")
-    parser.add_argument("--large", action="store_true", help="run 4K and Max GPU/transport acceptance")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--large", action="store_true", help="run 4K and Max GPU/transport acceptance")
+    mode.add_argument("--high-rate", action="store_true", help="run 4K Light DFE 800/1200/2000 Mbps, Off and XOR4")
     parser.add_argument("--frames", type=int, default=5, help="frames per large case (first is warmup)")
     args = parser.parse_args()
     if not 2 <= args.frames <= 12:
@@ -269,7 +283,9 @@ def main():
         probe_env.update(PYROWAVE_3PLANE="1", PYROWAVE_ENCODE_TIMESTAMPS="1",
                          CARGO_TARGET_DIR=str(test_root/"rust-target-phase-b"), CARGO_NET_OFFLINE="true")
         if args.large:
-            return large_probe(args, work, probe_env, run, a)
+            return large_probe(args, work, probe_env, run, a, large_cases(), "large")
+        if args.high_rate:
+            return large_probe(args, work, probe_env, run, a, high_rate_cases(), "high-rate")
         make_chart(work / "chart.y4m")
         for mode in ("off", "on"):
             if mode == "on":

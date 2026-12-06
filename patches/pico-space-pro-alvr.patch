@@ -109,7 +109,7 @@ index 25a7cc028bed1408e151fe26d11d7c23885862ab..2394ae82b0183f6d4f70ac9be094ef19
          }));
      }
 diff --git a/alvr/client_core/src/connection.rs b/alvr/client_core/src/connection.rs
-index bcdaee48f2f4317a8f6d162dc41e918a873765f1..693baee21ad5888a4f759a27fb912a489fd83ec7 100644
+index bcdaee48f2f4317a8f6d162dc41e918a873765f1..b30fdfc580b20974694cb636c7d5872f4eeda9ad 100644
 --- a/alvr/client_core/src/connection.rs
 +++ b/alvr/client_core/src/connection.rs
 @@ -63,11 +63,15 @@ const STREAMING_RECV_TIMEOUT: Duration = Duration::from_millis(500);
@@ -162,14 +162,22 @@ index bcdaee48f2f4317a8f6d162dc41e918a873765f1..693baee21ad5888a4f759a27fb912a48
                      supports_foveated_encoding: capabilities.foveated_encoding,
                      encoder_high_profile: capabilities.encoder_high_profile,
                      encoder_10_bits: capabilities.encoder_10_bits,
-@@ -246,6 +249,16 @@ fn connection_pipeline(
+@@ -246,6 +249,24 @@ fn connection_pipeline(
      ctx.uses_multimodal_protocol
          .set(stream_config.negotiated_config.use_multimodal_protocol);
  
-+    let pws2=stream_config.negotiated_config.pws2;
-+    if let Some(s)=pws2 {
-+        if !s.valid() || !stream_config.settings.video.pyrowave.pico_dfe || !stream_config.negotiated_config.dfe.supports(s.mode.bit())
-+            || stream_config.negotiated_config.wired || s.ipv6!=server_ip.is_ipv6() || s.geometry.eye_expanded!=stream_config.negotiated_config.view_resolution.to_array(){
++    let pws2 = stream_config.negotiated_config.pws2;
++    if let Some(s) = pws2 {
++        let video = &stream_config.settings.video;
++        if !s.valid()
++            || !video.pyrowave.pico_dfe
++            || !matches!(video.bitrate.mode, alvr_session::BitrateMode::ConstantMbps(mbps)
++                if mbps == u64::from(s.cap_mbps))
++            || !stream_config.negotiated_config.dfe.supports(s.mode.bit())
++            || stream_config.negotiated_config.wired
++            || s.ipv6 != server_ip.is_ipv6()
++            || s.geometry.eye_expanded != stream_config.negotiated_config.view_resolution.to_array()
++        {
 +            alvr_common::con_bail!("Invalid PWS2 negotiation");
 +        }
 +    }
@@ -179,19 +187,19 @@ index bcdaee48f2f4317a8f6d162dc41e918a873765f1..693baee21ad5888a4f759a27fb912a48
      let streaming_start_event = ClientCoreEvent::StreamingStarted(Box::new(stream_config.clone()));
  
      let settings = stream_config.settings;
-@@ -320,9 +333,10 @@ fn connection_pipeline(
+@@ -320,9 +341,10 @@ fn connection_pipeline(
      // only to a Wi-Fi client, and only when the PyroWave transport is UDP.
      let udp_video_socket = (!negotiated_config.wired
          && settings.video.pyrowave.transport == alvr_session::PyroWaveTransport::Udp)
 -        .then(crate::wired_video::udp_listen)
-+        .then(||crate::wired_video::udp_listen(pws2.map(|_| server_ip)))
++        .then(|| crate::wired_video::udp_listen(pws2.map(|s| (server_ip, s))))
          .flatten();
  
 +    if pws2.is_some() && udp_video_socket.is_none(){alvr_common::con_bail!("PWS2 receive unavailable");}
      dbg_connection!("connection_pipeline: Send StreamReady");
      if let Err(e) = control_sender.send(&ClientControlPacket::StreamReady) {
          info!("Server disconnected. Cause: {e:?}");
-@@ -376,6 +390,7 @@ fn connection_pipeline(
+@@ -376,6 +398,7 @@ fn connection_pipeline(
                      }
                      Err(ConnectionError::Other(_)) => return,
                  };
@@ -199,7 +207,7 @@ index bcdaee48f2f4317a8f6d162dc41e918a873765f1..693baee21ad5888a4f759a27fb912a48
                  let Ok((header, nal)) = data.get() else {
                      return;
                  };
-@@ -384,7 +399,6 @@ fn connection_pipeline(
+@@ -384,7 +407,6 @@ fn connection_pipeline(
                      stats.report_video_packet_received(header.timestamp);
                  }
  
@@ -207,7 +215,7 @@ index bcdaee48f2f4317a8f6d162dc41e918a873765f1..693baee21ad5888a4f759a27fb912a48
                  crate::frame_trace::record(b'A', header.timestamp.as_nanos() as u64, nal.len() as i64, 1);
  
                  if header.is_idr {
-@@ -402,7 +416,7 @@ fn connection_pipeline(
+@@ -402,7 +424,7 @@ fn connection_pipeline(
                          .decoder_callback
                          .lock()
                          .as_mut()
@@ -216,7 +224,7 @@ index bcdaee48f2f4317a8f6d162dc41e918a873765f1..693baee21ad5888a4f759a27fb912a48
                          .unwrap_or(false);
  
                      if !submitted {
-@@ -598,6 +612,12 @@ fn connection_pipeline(
+@@ -598,6 +620,12 @@ fn connection_pipeline(
                                  config_nal: config.config_buffer,
                              });
                      }
@@ -229,7 +237,7 @@ index bcdaee48f2f4317a8f6d162dc41e918a873765f1..693baee21ad5888a4f759a27fb912a48
                      Ok(ServerControlPacket::Restarting) => {
                          info!("{SERVER_RESTART_MESSAGE}");
                          set_hud_message(&event_queue, SERVER_RESTART_MESSAGE);
-@@ -729,7 +749,7 @@ mod tests {
+@@ -729,7 +757,7 @@ mod tests {
      #[test]
      fn ending_a_stream_drops_its_decoder() {
          let ctx = ConnectionContext::default();
@@ -344,7 +352,7 @@ index 948d681c56be82ebb8d31198b88e7308f8405a43..2a0e256cdd496cda5a656ee43beaf3b6
          dbg_client_core!("report_compositor_start");
  
 diff --git a/alvr/client_core/src/performance.rs b/alvr/client_core/src/performance.rs
-index dde29cbc92c02e2ee02b174c33fdc6c7dabf8ef8..7a8cff175e9c24daa20bb3aa7e1f7e67a8c87716 100644
+index dde29cbc92c02e2ee02b174c33fdc6c7dabf8ef8..35352830cd58d5f8e65e85a600031066a0dfd247 100644
 --- a/alvr/client_core/src/performance.rs
 +++ b/alvr/client_core/src/performance.rs
 @@ -3,7 +3,7 @@
@@ -367,7 +375,7 @@ index dde29cbc92c02e2ee02b174c33fdc6c7dabf8ef8..7a8cff175e9c24daa20bb3aa7e1f7e67
      /// The streaming profile the session matches, if any
      pub profile: Option<String>,
  }
-@@ -267,8 +267,8 @@ pub struct SettingsMenu {
+@@ -267,12 +267,13 @@ pub struct SettingsMenu {
      /// Index into `profiles` the session matches, and the one the row shows
      initial_profile: Option<usize>,
      profile: Option<usize>,
@@ -378,7 +386,12 @@ index dde29cbc92c02e2ee02b174c33fdc6c7dabf8ef8..7a8cff175e9c24daa20bb3aa7e1f7e67
      initial: MenuValues,
      values: MenuValues,
      overlay: OverlayMode,
-@@ -288,8 +288,53 @@ fn step(value: u64, delta: i32, (min, max, step): (u64, u64, u64)) -> u64 {
+     pyrowave: bool,
++    pws2: bool,
+     next_request_id: u32,
+     pub pending: Option<(u32, Instant)>,
+     pub status: String,
+@@ -288,8 +289,53 @@ fn step(value: u64, delta: i32, (min, max, step): (u64, u64, u64)) -> u64 {
      snap(next.clamp(min as i64, max as i64) as u64, (min, max, step))
  }
  
@@ -434,7 +447,7 @@ index dde29cbc92c02e2ee02b174c33fdc6c7dabf8ef8..7a8cff175e9c24daa20bb3aa7e1f7e67
  }
  
  impl SettingsMenu {
-@@ -334,12 +379,6 @@ impl SettingsMenu {
+@@ -334,12 +380,6 @@ impl SettingsMenu {
              .and_then(|name| profiles.iter().position(|(n, _)| n == name));
          let mut values = current.clone();
          values.bitrate_mbps = snap(values.bitrate_mbps, BITRATE_MBPS);
@@ -447,7 +460,7 @@ index dde29cbc92c02e2ee02b174c33fdc6c7dabf8ef8..7a8cff175e9c24daa20bb3aa7e1f7e67
          let mut rows = vec![
              MenuRow::Profile,
              MenuRow::Refresh,
-@@ -358,7 +397,8 @@ impl SettingsMenu {
+@@ -358,17 +398,27 @@ impl SettingsMenu {
              profiles,
              initial_profile,
              profile: initial_profile,
@@ -457,8 +470,30 @@ index dde29cbc92c02e2ee02b174c33fdc6c7dabf8ef8..7a8cff175e9c24daa20bb3aa7e1f7e67
              initial: values.clone(),
              values,
              overlay,
-@@ -386,8 +426,8 @@ impl SettingsMenu {
+             pyrowave,
++            pws2: false,
+             next_request_id: 1,
+             pending: None,
+             status: String::new(),
+         }
+     }
+ 
++    pub fn with_pws2_cap(mut self, cap_mbps: u32) -> Self {
++        self.pws2 = true;
++        // A Dashboard value need not be on the headset menu's 50 Mbps step.
++        self.values.bitrate_mbps = cap_mbps.into();
++        self.initial.bitrate_mbps = cap_mbps.into();
++        self
++    }
++
+     pub fn selected_row(&self) -> MenuRow {
+         self.rows[self.selected]
+     }
+@@ -384,10 +434,11 @@ impl SettingsMenu {
+     pub fn needs_reconnect(&self) -> bool {
+         let (a, b) = (&self.values, &self.initial);
          self.profile_changed()
++            || (self.pws2 && a.bitrate_mbps != b.bitrate_mbps)
              || (a.refresh_hz - b.refresh_hz).abs() >= 0.01
              || a.chroma_444 != b.chroma_444
 -            || a.stream_percent != b.stream_percent
@@ -468,7 +503,7 @@ index dde29cbc92c02e2ee02b174c33fdc6c7dabf8ef8..7a8cff175e9c24daa20bb3aa7e1f7e67
      }
  
      pub fn has_changes(&self) -> bool {
-@@ -414,8 +454,8 @@ impl SettingsMenu {
+@@ -414,8 +465,8 @@ impl SettingsMenu {
              refresh_hz: ((a.refresh_hz - b.refresh_hz).abs() >= 0.01).then_some(a.refresh_hz),
              bitrate_mbps: (a.bitrate_mbps != b.bitrate_mbps).then_some(a.bitrate_mbps),
              chroma_444: (a.chroma_444 != b.chroma_444).then_some(a.chroma_444),
@@ -479,9 +514,21 @@ index dde29cbc92c02e2ee02b174c33fdc6c7dabf8ef8..7a8cff175e9c24daa20bb3aa7e1f7e67
              profile: None,
              }
          };
-@@ -472,12 +512,10 @@ impl SettingsMenu {
+@@ -470,14 +521,21 @@ impl SettingsMenu {
+                         (index + d).clamp(0, self.refresh_rates.len() as i32 - 1) as usize;
+                     v.refresh_hz = self.refresh_rates[index];
                  }
-                 MenuRow::Bitrate => v.bitrate_mbps = step(v.bitrate_mbps, d, BITRATE_MBPS),
+-                MenuRow::Bitrate => v.bitrate_mbps = step(v.bitrate_mbps, d, BITRATE_MBPS),
++                MenuRow::Bitrate => {
++                    let (min, max, stride) = BITRATE_MBPS;
++                    v.bitrate_mbps = if self.pws2 {
++                        v.bitrate_mbps
++                            .saturating_add_signed(d as i64 * stride as i64)
++                            .clamp(min, max)
++                    } else {
++                        step(v.bitrate_mbps, d, BITRATE_MBPS)
++                    };
++                }
                  MenuRow::StreamSize => {
 -                    v.stream_percent =
 -                        step(v.stream_percent as u64, d, range32(STREAM_PERCENT)) as u32
@@ -494,7 +541,15 @@ index dde29cbc92c02e2ee02b174c33fdc6c7dabf8ef8..7a8cff175e9c24daa20bb3aa7e1f7e67
                  }
                  MenuRow::Chroma => v.chroma_444 = !v.chroma_444,
                  MenuRow::Overlay => {
-@@ -547,11 +585,11 @@ impl SettingsMenu {
+@@ -544,14 +602,19 @@ impl SettingsMenu {
+             MenuRow::Refresh => "Higher is smoother with lower latency, but each frame gets fewer\n\
+                                  bits and less decode time. 120 Hz is the best balance."
+                 .into(),
++            MenuRow::Bitrate if self.pws2 => {
++                "Fixed IP wire cap, including protection. Changes reconnect\n\
++                 to sync the cap. High caps may exceed Wi-Fi capacity."
++                    .into()
++            }
              MenuRow::Bitrate => "More Mbps means fewer artifacts, mostly in motion. USB carries\n\
                                   about 2000 Mbps, Wi-Fi 6E about 1000. Applies without a reconnect."
                  .into(),
@@ -510,7 +565,19 @@ index dde29cbc92c02e2ee02b174c33fdc6c7dabf8ef8..7a8cff175e9c24daa20bb3aa7e1f7e67
                  .into(),
              MenuRow::Chroma => "4:4:4 keeps full colour detail (crisp coloured text). 4:2:0 decodes\n\
                                  faster and suits full-size streams."
-@@ -568,14 +606,6 @@ impl SettingsMenu {
+@@ -559,6 +622,11 @@ impl SettingsMenu {
+             MenuRow::Overlay => "Performance overlay: Compact, Full or Hidden. A short press of\n\
+                                  both thumbsticks also cycles it."
+                 .into(),
++            MenuRow::Apply if self.pws2 => {
++                "Saves on the PC and reconnects the stream. A profile can\n\
++                 restart SteamVR: save your game first."
++                    .into()
++            }
+             MenuRow::Apply => "Saves on the PC. Anything but bitrate reconnects the stream, and\n\
+                                a profile can restart SteamVR (up to 25 s): save your game first."
+                 .into(),
+@@ -568,14 +636,6 @@ impl SettingsMenu {
  
      pub fn lines(&self) -> Vec<MenuLine> {
          let (v, i) = (&self.values, &self.initial);
@@ -525,7 +592,7 @@ index dde29cbc92c02e2ee02b174c33fdc6c7dabf8ef8..7a8cff175e9c24daa20bb3aa7e1f7e67
          self.rows
              .iter()
              .enumerate()
-@@ -604,14 +634,14 @@ impl SettingsMenu {
+@@ -604,14 +664,14 @@ impl SettingsMenu {
                      ),
                      MenuRow::StreamSize => (
                          "Stream size /eye",
@@ -544,7 +611,7 @@ index dde29cbc92c02e2ee02b174c33fdc6c7dabf8ef8..7a8cff175e9c24daa20bb3aa7e1f7e67
                          true,
                      ),
                      MenuRow::Chroma => (
-@@ -741,8 +771,8 @@ mod tests {
+@@ -741,8 +801,8 @@ mod tests {
              refresh_hz: 120.0,
              bitrate_mbps: 1000,
              chroma_444: false,
@@ -555,7 +622,7 @@ index dde29cbc92c02e2ee02b174c33fdc6c7dabf8ef8..7a8cff175e9c24daa20bb3aa7e1f7e67
              profile: None,
          }
      }
-@@ -754,8 +784,8 @@ mod tests {
+@@ -754,8 +814,8 @@ mod tests {
                  refresh_hz: 120.0,
                  bitrate_mbps: 1000,
                  chroma_444: false,
@@ -566,7 +633,38 @@ index dde29cbc92c02e2ee02b174c33fdc6c7dabf8ef8..7a8cff175e9c24daa20bb3aa7e1f7e67
                  profile: None,
              },
              &[72.0, 90.0, 120.0, 144.0],
-@@ -817,6 +847,27 @@ mod tests {
+@@ -802,6 +862,30 @@ mod tests {
+         assert_eq!(press(&mut m, A), MenuAction::None);
+     }
+ 
++    #[test]
++    fn dfe_menu_preserves_the_custom_cap_and_marks_bitrate_edits_for_reconnect() {
++        let mut m = menu().with_pws2_cap(1234);
++        press(&mut m, DOWN);
++        assert_eq!(m.values().bitrate_mbps, 1234);
++        assert!(!m.has_changes());
++        press(&mut m, RIGHT);
++        assert_eq!(m.values().bitrate_mbps, 1284);
++        assert!(m.needs_reconnect());
++        press(&mut m, LEFT);
++        assert!(!m.has_changes());
++        press(&mut m, RIGHT);
++        press(&mut m, A);
++        assert!(
++            m.lines()
++                .iter()
++                .any(|line| line.selected && line.label == "Apply and reconnect")
++        );
++        let MenuAction::Apply(request) = press(&mut m, A) else {
++            panic!("no request")
++        };
++        assert_eq!(request.bitrate_mbps, Some(1284));
++    }
++
+     #[test]
+     fn refresh_only_offers_confirmed_rates_and_needs_reconnect() {
+         let mut m = menu();
+@@ -817,6 +901,27 @@ mod tests {
          assert_eq!(m.values().refresh_hz, 72.0);
      }
  
@@ -594,7 +692,7 @@ index dde29cbc92c02e2ee02b174c33fdc6c7dabf8ef8..7a8cff175e9c24daa20bb3aa7e1f7e67
      #[test]
      fn values_stay_inside_server_ranges() {
          let mut m = menu();
-@@ -829,12 +880,12 @@ mod tests {
+@@ -829,12 +934,12 @@ mod tests {
          for _ in 0..100 {
              press(&mut m, LEFT);
          }
@@ -609,7 +707,7 @@ index dde29cbc92c02e2ee02b174c33fdc6c7dabf8ef8..7a8cff175e9c24daa20bb3aa7e1f7e67
          let request = m.request();
          assert!(alvr_session::headset_settings::plan(
              &request,
-@@ -946,10 +997,17 @@ mod tests {
+@@ -946,10 +1051,17 @@ mod tests {
          }
          // a stream size that is no menu step (Godlike) is shown as the profile's
          let mut godlike = values();
@@ -1126,10 +1224,24 @@ index a8b71830181099938de73c08bcdc3d29000408bd..79b8a2420d216c8ca55a336811f67d5f
                      // Frame is fenced, not completed. No packet/codec/context reuse
                      // or completion counter may precede this verified CPU observation.
 diff --git a/alvr/client_core/src/wired_video.rs b/alvr/client_core/src/wired_video.rs
-index b2652edc28664c4cac6e4571be0f41bac72d5149..3b4f6bce161b1bf1fb2fd5ef56f94d6948e43b40 100644
+index b2652edc28664c4cac6e4571be0f41bac72d5149..ba2c36f64fce32144581f4803489124d859941c8 100644
 --- a/alvr/client_core/src/wired_video.rs
 +++ b/alvr/client_core/src/wired_video.rs
-@@ -18,10 +18,18 @@ use std::{
+@@ -6,22 +6,30 @@
+ use crate::connection::ConnectionContext;
+ use alvr_common::{error, parking_lot::Mutex, warn, ConnectionState};
+ use alvr_packets::{
+-    PyroWaveSliceHeader, PYROWAVE_WIRED_HEADER_LEN, PYROWAVE_WIRED_HELLO,
++    pws2::StreamV2, PyroWaveSliceHeader, PYROWAVE_WIRED_HEADER_LEN, PYROWAVE_WIRED_HELLO,
+     PYROWAVE_WIRED_MAX_CONNECTIONS, PYROWAVE_WIRED_PORT,
+ };
+ use std::{
+     collections::BTreeMap,
+     io::{ErrorKind, Read, Write},
+-    net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket},
++    net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, UdpSocket},
+     sync::Arc,
+     thread::{self, JoinHandle},
      time::{Duration, Instant},
  };
  
@@ -1224,26 +1336,45 @@ index b2652edc28664c4cac6e4571be0f41bac72d5149..3b4f6bce161b1bf1fb2fd5ef56f94d69
          if !read_full(ctx, &mut stream, &mut slice) {
              return None;
          }
-@@ -264,9 +294,9 @@ pub fn spawn_receivers(ctx: &Arc<ConnectionContext>, listeners: Vec<TcpListener>
+@@ -264,11 +294,23 @@ pub fn spawn_receivers(ctx: &Arc<ConnectionContext>, listeners: Vec<TcpListener>
  
  /// Binds PyroWave's UDP video port before the client reports StreamReady, so no datagram of the
  /// first frame is lost. None where batched receive (recvmmsg) is unavailable.
 -pub fn udp_listen() -> Option<UdpSocket> {
-+pub fn udp_listen(peer:Option<std::net::IpAddr>) -> Option<UdpSocket> {
++pub fn udp_listen(peer: Option<(IpAddr, StreamV2)>) -> Option<UdpSocket> {
      #[cfg(any(target_os = "android", target_os = "linux"))]
 -    return udp::listen();
 +    return udp::listen(peer);
      #[cfg(not(any(target_os = "android", target_os = "linux")))]
-     None
+-    None
++    {
++        let _ = peer;
++        None
++    }
++}
++
++#[cfg(any(test, target_os = "android", target_os = "linux"))]
++fn udp_recv_buffer_bytes(pws2: Option<StreamV2>) -> usize {
++    // Reserve room for up to two frames' IP bytes with an allowance for per-packet
++    // kernel overhead. This is a request, separate from the assembler's memory cap.
++    pws2.and_then(StreamV2::budget).map_or(16 << 20, |b| {
++        (6 * b.wire_per_frame()).clamp(16 << 20, 32 << 20)
++    })
  }
-@@ -293,27 +323,31 @@ mod udp {
+ 
+ pub fn spawn_udp_receiver(ctx: &Arc<ConnectionContext>, socket: Option<UdpSocket>) -> Option<JoinHandle<()>> {
+@@ -293,27 +335,36 @@ mod udp {
      use std::os::fd::AsRawFd;
  
      /// Any address: the datagrams arrive over Wi-Fi.
 -    pub fn listen() -> Option<UdpSocket> {
 -        let socket = match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, PYROWAVE_UDP_PORT)) {
-+    pub fn listen(peer:Option<std::net::IpAddr>) -> Option<UdpSocket> {
-+        let any=if peer.is_some_and(|p|p.is_ipv6()){std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)}else{Ipv4Addr::UNSPECIFIED.into()};
++    pub fn listen(peer: Option<(IpAddr, StreamV2)>) -> Option<UdpSocket> {
++        let any = if peer.is_some_and(|(ip, _)| ip.is_ipv6()) {
++            IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
++        } else {
++            Ipv4Addr::UNSPECIFIED.into()
++        };
 +        let socket = match UdpSocket::bind((any, PYROWAVE_UDP_PORT)) {
              Ok(socket) => socket,
              Err(e) => {
@@ -1253,10 +1384,7 @@ index b2652edc28664c4cac6e4571be0f41bac72d5149..3b4f6bce161b1bf1fb2fd5ef56f94d69
          };
 -        // Several frames of datagrams, so a scheduling hiccup on the receive thread costs no
 -        // frame. The kernel caps this at net.core.rmem_max.
-+        if let Some(ip)=peer{socket.connect((ip,9949)).ok()?;} // kernel source filter before allocation
-+        // Request nominal headroom for multi-MB frames. Android/Linux may clamp it;
-+        // the kernel counts datagram metadata too. Record the effective size, not just our request.
-         let size: libc::c_int = 16 << 20;
+-        let size: libc::c_int = 16 << 20;
 -        unsafe {
 -            libc::setsockopt(
 -                socket.as_raw_fd(),
@@ -1265,8 +1393,12 @@ index b2652edc28664c4cac6e4571be0f41bac72d5149..3b4f6bce161b1bf1fb2fd5ef56f94d69
 -                &size as *const _ as *const libc::c_void,
 -                std::mem::size_of_val(&size) as libc::socklen_t,
 -            );
--        }
++        if let Some((ip, _)) = peer {
++            socket.connect((ip, 9949)).ok()?; // kernel source filter before allocation
+         }
 -        socket.set_read_timeout(Some(READ_TIMEOUT)).ok()?;
++        // Android/Linux may clamp it; record the effective size, not just our request.
++        let size = udp_recv_buffer_bytes(peer.map(|(_, s)| s)) as libc::c_int;
 +        let mut actual: libc::c_int = 0;
 +        let mut len = std::mem::size_of_val(&actual) as libc::socklen_t;
 +        let (set, get) = unsafe {
@@ -1282,7 +1414,7 @@ index b2652edc28664c4cac6e4571be0f41bac72d5149..3b4f6bce161b1bf1fb2fd5ef56f94d69
          Some(socket)
      }
  
-@@ -342,6 +376,8 @@ mod udp {
+@@ -342,6 +393,8 @@ mod udp {
                  libc::mmsghdr { msg_hdr: hdr, msg_len: 0 }
              })
              .collect();
@@ -1291,18 +1423,35 @@ index b2652edc28664c4cac6e4571be0f41bac72d5149..3b4f6bce161b1bf1fb2fd5ef56f94d69
          let mut malformed = 0u64;
          while is_streaming(ctx) {
              for msg in &mut msgs {
-@@ -357,6 +393,10 @@ mod udp {
+@@ -357,6 +410,27 @@ mod udp {
                      std::ptr::null_mut(),
                  )
              };
-+            if let Some(a)=&mut v2{a.tick(Instant::now());if report.elapsed()>=Duration::from_secs(1){let c=&a.counts;
-+                alvr_common::info!("[P4PW_FRAME] complete={} expired={} invalid={}",c.complete,c.expired,c.bad);
-+                alvr_common::info!("[P4PW_FEC] recovered_frames={} recovered_shards={} duplicates={} conflicts={}",c.recovered_frames,c.recovered_shards,c.duplicates,c.conflicts);
-+                report=Instant::now();}}
++            if let Some(a) = &mut v2 {
++                a.tick(Instant::now());
++                if report.elapsed() >= Duration::from_secs(1) {
++                    let c = &a.counts;
++                    alvr_common::info!(
++                        "[P4PW_FRAME] complete={} expired={} invalid={} buffer_drops={}",
++                        c.complete,
++                        c.expired,
++                        c.bad,
++                        c.buffer_drops
++                    );
++                    alvr_common::info!(
++                        "[P4PW_FEC] recovered_frames={} recovered_shards={} duplicates={} conflicts={}",
++                        c.recovered_frames,
++                        c.recovered_shards,
++                        c.duplicates,
++                        c.conflicts
++                    );
++                    report = Instant::now();
++                }
++            }
              if count < 0 {
                  let e = std::io::Error::last_os_error();
                  if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) {
-@@ -366,7 +406,20 @@ mod udp {
+@@ -366,7 +440,20 @@ mod udp {
                  return;
              }
              for (msg, buf) in msgs.iter().zip(&bufs).take(count as usize) {
@@ -1323,10 +1472,34 @@ index b2652edc28664c4cac6e4571be0f41bac72d5149..3b4f6bce161b1bf1fb2fd5ef56f94d69
                  let header = (msg.msg_hdr.msg_flags & libc::MSG_TRUNC == 0)
                      .then(|| PyroWaveSliceHeader::from_bytes(datagram))
                      .flatten()
-@@ -390,6 +443,70 @@ mod udp {
+@@ -390,6 +477,94 @@ mod udp {
  mod tests {
      use super::*;
  
++    #[test]
++    fn udp_receive_buffer_request_preserves_legacy_and_scales_with_the_wire_cap() {
++        let geometry = alvr_packets::dfe::DfeGeometryV1::light(4, [3840; 2]).unwrap();
++        let stream = |cap_mbps| StreamV2 {
++            epoch: 1,
++            geometry,
++            mode: alvr_packets::pws2::Protection::Off,
++            cap_mbps,
++            mtu: 1500,
++            ipv6: false,
++        };
++        assert_eq!(udp_recv_buffer_bytes(None), 16 << 20);
++        let mut previous = 16 << 20;
++        for cap in [500, 650, 800, 1000, 1500, 2000, 4000] {
++            let requested = udp_recv_buffer_bytes(Some(stream(cap)));
++            assert!((previous..=32 << 20).contains(&requested));
++            if cap <= 800 {
++                assert_eq!(requested, 16 << 20);
++            }
++            previous = requested;
++        }
++        assert!(previous > 16 << 20);
++    }
++
 +    fn replay_static(input: &[u8]) -> Vec<u8> {
 +        for ipv6 in [false, true] {
 +            let stride = alvr_packets::pyrowave_udp_slice_len(ipv6);
@@ -1396,13 +1569,13 @@ index b2652edc28664c4cac6e4571be0f41bac72d5149..3b4f6bce161b1bf1fb2fd5ef56f94d69
      }
 diff --git a/alvr/client_core/src/wired_video/assembler_v2.rs b/alvr/client_core/src/wired_video/assembler_v2.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..2aa145eab9517e6dd016b8a150b784e3e38b71ec
+index 0000000000000000000000000000000000000000..023bf98ee78a484b9549de3e33bd55401a95027c
 --- /dev/null
 +++ b/alvr/client_core/src/wired_video/assembler_v2.rs
-@@ -0,0 +1,566 @@
+@@ -0,0 +1,766 @@
 +use alvr_packets::{
 +    dfe::DfeFrameMetaV1,
-+    pws2::{crc32c, critical, Slice, StreamV2, HEADER, MAX_FRAME},
++    pws2::{crc32c, critical, Slice, StreamV2, HEADER},
 +};
 +use std::{
 +    collections::BTreeMap,
@@ -1415,7 +1588,30 @@ index 0000000000000000000000000000000000000000..2aa145eab9517e6dd016b8a150b784e3
 +}
 +const DEADLINE: Duration = Duration::from_micros(22_222);
 +const MAX_PENDING: usize = 3;
-+const MAX_BYTES: usize = 4 * 1024 * 1024;
++const MIN_PENDING_BYTES: usize = 4 << 20;
++const MAX_PENDING_BYTES: usize = 24 << 20;
++
++fn parity_charge(stride: usize) -> usize {
++    stride + 64 // shard storage and allowance for the map entry
++}
++
++fn pending_byte_limit(stream: StreamV2) -> usize {
++    let Some(budget) = stream.budget() else {
++        return MIN_PENDING_BYTES;
++    };
++    let frame = budget.frame_cap();
++    let shards = frame.div_ceil(budget.stride);
++    let k = stream.mode.group();
++    // Allow one parity shard per group even if all arrive early. Otherwise
++    // valid frames can evict one another before any single frame is complete.
++    let parity = if k == 0 {
++        0
++    } else {
++        shards.div_ceil(k) * parity_charge(budget.stride)
++    };
++    (MAX_PENDING * (frame + shards + parity)).clamp(MIN_PENDING_BYTES, MAX_PENDING_BYTES)
++}
++
 +#[derive(Default)]
 +pub struct Counts {
 +    pub complete: u64,
@@ -1425,6 +1621,7 @@ index 0000000000000000000000000000000000000000..2aa145eab9517e6dd016b8a150b784e3
 +    pub bad: u64,
 +    pub conflicts: u64,
 +    pub expired: u64,
++    pub buffer_drops: u64,
 +}
 +struct Pending {
 +    first: Instant,
@@ -1437,7 +1634,9 @@ index 0000000000000000000000000000000000000000..2aa145eab9517e6dd016b8a150b784e3
 +}
 +impl Pending {
 +    fn charge(&self) -> usize {
-+        self.bytes.len() + self.have.len() + self.parity.len() * (self.h.stride as usize + 64)
++        self.bytes.len()
++            + self.have.len()
++            + self.parity.len() * parity_charge(self.h.stride as usize)
 +    }
 +    fn range(&self, index: usize) -> std::ops::Range<usize> {
 +        let s = self.h.stride as usize;
@@ -1479,6 +1678,7 @@ index 0000000000000000000000000000000000000000..2aa145eab9517e6dd016b8a150b784e3
 +}
 +pub struct FrameAssemblerV2 {
 +    stream: StreamV2,
++    byte_limit: usize,
 +    frames: BTreeMap<u64, Pending>,
 +    retired: u64,
 +    pub counts: Counts,
@@ -1487,6 +1687,7 @@ index 0000000000000000000000000000000000000000..2aa145eab9517e6dd016b8a150b784e3
 +    pub fn new(stream: StreamV2) -> Self {
 +        Self {
 +            stream,
++            byte_limit: pending_byte_limit(stream),
 +            frames: BTreeMap::new(),
 +            retired: 0,
 +            counts: Counts::default(),
@@ -1514,6 +1715,16 @@ index 0000000000000000000000000000000000000000..2aa145eab9517e6dd016b8a150b784e3
 +        }
 +    }
 +    pub fn push(&mut self, b: &[u8], now: Instant, geometry_id: u32) -> Option<EncodedFrame> {
++        self.push_with_clock(b, now, geometry_id, Instant::now)
++    }
++
++    fn push_with_clock(
++        &mut self,
++        b: &[u8],
++        now: Instant,
++        geometry_id: u32,
++        clock: impl Fn() -> Instant,
++    ) -> Option<EncodedFrame> {
 +        self.tick(now);
 +        let Some(h) = Slice::parse(b, &self.stream) else {
 +            self.counts.bad += 1;
@@ -1525,11 +1736,13 @@ index 0000000000000000000000000000000000000000..2aa145eab9517e6dd016b8a150b784e3
 +        let n = (h.total as usize).div_ceil(h.stride as usize);
 +        if !self.frames.contains_key(&h.seq) {
 +            let needed = h.total as usize + n;
-+            if h.total as usize > MAX_FRAME {
++            if needed > self.byte_limit {
++                self.counts.buffer_drops += 1;
 +                return None;
 +            }
 +            while self.frames.len() >= MAX_PENDING
-+                || self.frames.values().map(Pending::charge).sum::<usize>() + needed > MAX_BYTES
++                || self.frames.values().map(Pending::charge).sum::<usize>() + needed
++                    > self.byte_limit
 +            {
 +                let &old = self.frames.keys().next()?;
 +                if h.seq < old {
@@ -1565,9 +1778,10 @@ index 0000000000000000000000000000000000000000..2aa145eab9517e6dd016b8a150b784e3
 +                self.counts.duplicates += 1;
 +                return None;
 +            }
-+            if self.frames.values().map(Pending::charge).sum::<usize>() + data.len() + 64
-+                > MAX_BYTES
++            if self.frames.values().map(Pending::charge).sum::<usize>() + parity_charge(data.len())
++                > self.byte_limit
 +            {
++                self.counts.buffer_drops += 1;
 +                self.retire(h.seq);
 +                return None;
 +            }
@@ -1602,7 +1816,7 @@ index 0000000000000000000000000000000000000000..2aa145eab9517e6dd016b8a150b784e3
 +        if p.left != 0 {
 +            return None;
 +        }
-+        let verify_start = Instant::now();
++        let verify_start = clock();
 +        let mut p = self.frames.remove(&h.seq)?;
 +        self.retire(h.seq);
 +        let Some(m) = DfeFrameMetaV1::parse(&p.bytes) else {
@@ -1619,7 +1833,9 @@ index 0000000000000000000000000000000000000000..2aa145eab9517e6dd016b8a150b784e3
 +            self.counts.bad += 1;
 +            return None;
 +        }
-+        if now.saturating_duration_since(p.first) + verify_start.elapsed() >= DEADLINE {
++        if now.saturating_duration_since(p.first) + clock().saturating_duration_since(verify_start)
++            >= DEADLINE
++        {
 +            self.counts.expired += 1;
 +            return None;
 +        }
@@ -1645,6 +1861,154 @@ index 0000000000000000000000000000000000000000..2aa145eab9517e6dd016b8a150b784e3
 +        ));
 +    }
 +    use vectors::*;
++
++    #[test]
++    fn full_size_dfe_frames_reassemble_with_high_caps_and_critical_loss() {
++        let geometry = DfeGeometryV1::light(4, [3840; 2]).unwrap();
++        for cap_mbps in [100, 1000, 1500, 2000, 4000] {
++            for mode in [
++                Protection::Off,
++                Protection::SelectiveDuplicate,
++                Protection::XorK4,
++                Protection::XorK8,
++            ] {
++                let s = StreamV2 {
++                    cap_mbps,
++                    geometry,
++                    ..stream(mode)
++                };
++                let f = framed_near_cap(&s, 1);
++                let mut pristine = FrameAssemblerV2::new(s);
++                let mut loss = FrameAssemblerV2::new(s);
++                let (mask, wire) = packet_plan(&f, &s).unwrap();
++                let mut datagram = Vec::new();
++                let (mut clean, mut repaired, mut ip_bytes) = (None, None, 0);
++                let t = Instant::now();
++                let b = s.budget().unwrap();
++                // Model arrivals/CPU time; do not turn a debug build on a busy CI host
++                // into a live 22.22 ms decode benchmark.
++                assert!(alvr_packets::pws2::visit(&f, &s, &mask, |h, bytes| {
++                    h.write(bytes, &mut datagram);
++                    ip_bytes += bytes.len() + b.overhead;
++                    if let Some(frame) = pristine.push_with_clock(&datagram, t, 4, || t) {
++                        assert!(clean.replace(frame).is_none());
++                    }
++                    if h.kind != 0 || h.index != 0 {
++                        if let Some(frame) = loss.push_with_clock(&datagram, t, 4, || t) {
++                            assert!(repaired.replace(frame).is_none());
++                        }
++                    }
++                    true
++                }));
++                let clean = clean.expect("full-rate frame completed");
++                assert_eq!(clean.bytes, f[HEADER..]);
++                assert_eq!(ip_bytes, wire);
++                assert_eq!(pristine.counts.buffer_drops + loss.counts.buffer_drops, 0);
++                if mode == Protection::Off {
++                    assert!(repaired.is_none());
++                } else {
++                    let repaired = repaired.expect("protection repaired the first critical shard");
++                    assert_eq!(repaired.meta, clean.meta);
++                    assert_eq!(repaired.bytes, clean.bytes);
++                }
++                if cap_mbps == 4000 && mode == Protection::Off {
++                    assert!(f.len() > MIN_PENDING_BYTES);
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn three_maximum_frames_allow_all_early_parity_then_retire_normally() {
++        for ipv6 in [false, true] {
++            for mode in [
++                Protection::Off,
++                Protection::SelectiveDuplicate,
++                Protection::XorK4,
++                Protection::XorK8,
++            ] {
++                let s = StreamV2 {
++                    cap_mbps: 4000,
++                    ipv6,
++                    ..stream(mode)
++                };
++                let mut a = FrameAssemblerV2::new(s);
++                let budget = s.budget().unwrap();
++                let frame_cap = budget.frame_cap();
++                let n = frame_cap.div_ceil(budget.stride);
++                let k = mode.group();
++                let t = Instant::now();
++                let mut datagram = vec![];
++                let zeros = vec![0; budget.stride];
++                let seed = Slice {
++                    kind: 0,
++                    epoch: s.epoch,
++                    seq: 0,
++                    total: frame_cap as u32,
++                    crc: 0,
++                    stride: budget.stride as u16,
++                    index: 0,
++                    first: 0,
++                    count: 0,
++                };
++                for seq in 1..=3 {
++                    let h = Slice { seq, ..seed };
++                    h.write(&zeros, &mut datagram);
++                    assert!(a.push(&datagram, t, 4).is_none());
++                    if k != 0 {
++                        for first in (0..n).step_by(k) {
++                            let parity = Slice {
++                                kind: 2,
++                                index: u32::MAX,
++                                first: first as u32,
++                                count: k.min(n - first) as u16,
++                                ..h
++                            };
++                            parity.write(&zeros, &mut datagram);
++                            assert!(a.push(&datagram, t, 4).is_none());
++                        }
++                        assert_eq!(a.frames.get(&seq).unwrap().parity.len(), n.div_ceil(k));
++                    }
++                }
++                assert_eq!(a.frames.keys().copied().collect::<Vec<_>>(), [1, 2, 3]);
++                let charged = a.frames.values().map(Pending::charge).sum::<usize>();
++                assert!(charged > MIN_PENDING_BYTES && charged <= a.byte_limit);
++                assert!(a.byte_limit <= MAX_PENDING_BYTES);
++                assert_eq!(a.counts.expired + a.counts.buffer_drops + a.counts.bad, 0);
++
++                Slice { seq: 4, ..seed }.write(&zeros, &mut datagram);
++                assert!(a.push(&datagram, t, 4).is_none());
++                assert_eq!(a.frames.keys().copied().collect::<Vec<_>>(), [2, 3, 4]);
++                assert_eq!(a.counts.expired, 1);
++                a.tick(t + DEADLINE);
++                assert!(a.frames.is_empty());
++                assert_eq!(a.counts.expired, 4);
++                assert!(a.push(&datagram, t + DEADLINE, 4).is_none());
++                assert!(a.frames.is_empty());
++            }
++        }
++    }
++
++    #[test]
++    fn verification_time_counts_against_the_frame_deadline() {
++        let s = stream(Protection::Off);
++        let ds = packets(&s, &framed(1));
++        let mut a = FrameAssemblerV2::new(s);
++        let start = Instant::now();
++        for d in &ds[..ds.len() - 1] {
++            assert!(a.push(d, start, 4).is_none());
++        }
++        let late = start + DEADLINE - Duration::from_micros(50);
++        let clock = std::cell::Cell::new(late);
++        let received = a.push_with_clock(ds.last().unwrap(), late, 4, || {
++            let t = clock.get();
++            clock.set(t + Duration::from_micros(100));
++            t
++        });
++        assert!(received.is_none());
++        assert_eq!(a.counts.expired, 1);
++    }
++
 +    #[test]
 +    fn one_erasure_and_staggered_copies_survive_reorder() {
 +        for mode in [
@@ -1824,8 +2188,12 @@ index 0000000000000000000000000000000000000000..2aa145eab9517e6dd016b8a150b784e3
 +            let expanded: [u32; 2] = serde_json::from_value(c["expanded"].clone()).unwrap();
 +            let geometry = DfeGeometryV1::light(4, expanded).unwrap();
 +            let mode: Protection = serde_json::from_value(c["protection"].clone()).unwrap();
-+            let s = StreamV2 { geometry, ..stream(mode) };
-+            let s = StreamV2 { cap_mbps: 800, ..s };
++            let cap_mbps = serde_json::from_value(c["cap_mbps"].clone()).unwrap();
++            let s = StreamV2 {
++                geometry,
++                cap_mbps,
++                ..stream(mode)
++            };
 +            assert!(s.valid());
 +            let cap = s.budget().unwrap().encoder_cap_b_per_frame;
 +            assert_eq!(c["cap_bytes"].as_u64().unwrap() as usize, cap);
@@ -1853,19 +2221,24 @@ index 0000000000000000000000000000000000000000..2aa145eab9517e6dd016b8a150b784e3
 +            let mut datagram = Vec::new();
 +            let mut charged = 0;
 +            let t = Instant::now();
-+            assert!(alvr_packets::pws2::visit(&whole, &s, &critical, |header, data| {
-+                header.write(data, &mut datagram);
-+                charged += datagram.len() + 28;
-+                if let Some(frame) = pristine.push(&datagram, t, 4) {
-+                    assert!(clean_frame.replace(frame).is_none());
-+                }
-+                if header.kind != 0 || header.index as usize != first {
-+                    if let Some(frame) = loss.push(&datagram, t, 4) {
-+                        assert!(recovered_frame.replace(frame).is_none());
++            assert!(alvr_packets::pws2::visit(
++                &whole,
++                &s,
++                &critical,
++                |header, data| {
++                    header.write(data, &mut datagram);
++                    charged += datagram.len() + 28;
++                    if let Some(frame) = pristine.push_with_clock(&datagram, t, 4, || t) {
++                        assert!(clean_frame.replace(frame).is_none());
 +                    }
++                    if header.kind != 0 || header.index as usize != first {
++                        if let Some(frame) = loss.push_with_clock(&datagram, t, 4, || t) {
++                            assert!(recovered_frame.replace(frame).is_none());
++                        }
++                    }
++                    true
 +                }
-+                true
-+            }));
++            ));
 +            assert_eq!(charged, wire);
 +            assert!(wire <= s.budget().unwrap().wire_per_frame());
 +            let pristine = clean_frame.unwrap();
@@ -1934,7 +2307,7 @@ index 0000000000000000000000000000000000000000..2aa145eab9517e6dd016b8a150b784e3
 +            let ds = packets(&s, &framed(seq));
 +            a.push(&ds[0], t, 4);
 +            assert!(a.frames.len() <= MAX_PENDING);
-+            assert!(a.frames.values().map(Pending::charge).sum::<usize>() <= MAX_BYTES);
++            assert!(a.frames.values().map(Pending::charge).sum::<usize>() <= a.byte_limit);
 +        }
 +        let ds = packets(&s, &f);
 +        let h = Slice::parse(&ds[0], &s).unwrap();
@@ -2872,7 +3245,7 @@ index 912fa275be84098e38d9322b4e1ad0ae755fdde5..3e8d541ddc66e5effbd69ecf7f240eb2
              }
              PollEvent::Main(MainEvent::InputAvailable) => {
 diff --git a/alvr/client_openxr/src/performance.rs b/alvr/client_openxr/src/performance.rs
-index 42f885cb1c18a9a8f78b2c5097feaba096d7e5eb..733dc2aff414c5d05637f4d8a7d70cded0e0d127 100644
+index 42f885cb1c18a9a8f78b2c5097feaba096d7e5eb..339b5d63bd726861ebb68440ee7907197bd60e43 100644
 --- a/alvr/client_openxr/src/performance.rs
 +++ b/alvr/client_openxr/src/performance.rs
 @@ -20,8 +20,7 @@ use alvr_graphics::{
@@ -2885,9 +3258,11 @@ index 42f885cb1c18a9a8f78b2c5097feaba096d7e5eb..733dc2aff414c5d05637f4d8a7d70cde
      BitrateMode, CodecType,
  };
  use openxr as xr;
-@@ -120,8 +119,8 @@ struct StreamInfo {
+@@ -119,9 +118,10 @@ struct StreamInfo {
+     refresh_hz: f32,
      pyrowave: bool,
      bitrate_mbps: Option<u64>,
++    pws2_cap_mbps: Option<u32>,
      chroma_444: bool,
 -    stream_percent: u32,
 -    render_percent: u32,
@@ -2896,7 +3271,7 @@ index 42f885cb1c18a9a8f78b2c5097feaba096d7e5eb..733dc2aff414c5d05637f4d8a7d70cde
      refresh_rates: Vec<f32>,
      profile: Option<String>,
  }
-@@ -204,7 +203,7 @@ impl PerformanceOverlay {
+@@ -204,12 +204,14 @@ impl PerformanceOverlay {
          })
      }
  
@@ -2905,7 +3280,14 @@ index 42f885cb1c18a9a8f78b2c5097feaba096d7e5eb..733dc2aff414c5d05637f4d8a7d70cde
          let v = &config.settings.video;
          let n = &config.negotiated_config;
          let pyrowave = v.preferred_codec == CodecType::PyroWave;
-@@ -224,11 +223,10 @@ impl PerformanceOverlay {
+         let transport = if n.wired {
+             "USB/TCP"
++        } else if n.pws2.is_some() {
++            "Wi-Fi/PWS2 UDP"
+         } else if pyrowave {
+             if v.pyrowave.transport == alvr_session::PyroWaveTransport::Udp {
+                 "Wi-Fi/PWU2 UDP"
+@@ -224,11 +226,10 @@ impl PerformanceOverlay {
          } else {
              "4:2:0"
          };
@@ -2921,9 +3303,11 @@ index 42f885cb1c18a9a8f78b2c5097feaba096d7e5eb..733dc2aff414c5d05637f4d8a7d70cde
          self.stream = Some(StreamInfo {
              subtitle: format!(
                  "{:?} {chroma}  |  {} x {} /eye  |  {:.0} Hz  |  {transport}",
-@@ -241,9 +239,8 @@ impl PerformanceOverlay {
+@@ -240,10 +241,10 @@ impl PerformanceOverlay {
+                 BitrateMode::ConstantMbps(mbps) => Some(mbps),
                  _ => None,
              },
++            pws2_cap_mbps: n.pws2.map(|s| s.cap_mbps),
              chroma_444: pyrowave && v.pyrowave.chroma_444,
 -            stream_percent,
 -            render_percent: frame_size_percent(&v.emulated_headset_view_resolution)
@@ -2933,7 +3317,13 @@ index 42f885cb1c18a9a8f78b2c5097feaba096d7e5eb..733dc2aff414c5d05637f4d8a7d70cde
              refresh_rates: refresh_rates.to_vec(),
              profile: config.profile.map(str::to_owned),
          });
-@@ -285,8 +282,8 @@ impl PerformanceOverlay {
+@@ -280,19 +281,24 @@ impl PerformanceOverlay {
+                 .filter(|v| v.is_finite() && *v > 0.0)
+                 .map_or(1000, |v| v as u64)
+         });
+-        self.menu = Some(SettingsMenu::new(
++        let menu = SettingsMenu::new(
+             MenuValues {
                  refresh_hz: stream.refresh_hz,
                  bitrate_mbps,
                  chroma_444: stream.chroma_444,
@@ -2944,6 +3334,18 @@ index 42f885cb1c18a9a8f78b2c5097feaba096d7e5eb..733dc2aff414c5d05637f4d8a7d70cde
                  profile: stream.profile.clone(),
              },
              &stream.refresh_rates,
+             self.mode,
+             stream.pyrowave,
+-        ));
++        );
++        self.menu = Some(if let Some(cap) = stream.pws2_cap_mbps {
++            menu.with_pws2_cap(cap)
++        } else {
++            menu
++        });
+         self.menu_pose = None;
+         self.menu_dirty = true;
+         set_menu_captures_input(true);
 diff --git a/alvr/client_openxr/src/pico_eye.rs b/alvr/client_openxr/src/pico_eye.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..44fe5fcd468d81b1b45fc44b324d0cf2bc5f1e9d
@@ -3703,6 +4105,109 @@ index ce5ecd001d9552aa6d0e7467457e1d4b02045800..ccb8ae85f9bd2e1fe38bf547bb93a3a0
 -    protocol_id_u64() == hash_string(&protocol_string)
 +    protocol_id()==format!("{protocol_string}-p4pw-tracking-v2")
  }
+diff --git a/alvr/dashboard/src/dashboard/components/settings.rs b/alvr/dashboard/src/dashboard/components/settings.rs
+index 1dcf4f3eb359f44b2a3c3bbf96c1a3ae60402a5f..5e80ddeb00e7d45e9c4baf93351728975a4e9d65 100644
+--- a/alvr/dashboard/src/dashboard/components/settings.rs
++++ b/alvr/dashboard/src/dashboard/components/settings.rs
+@@ -5,7 +5,10 @@ use super::{
+ use crate::dashboard::ServerRequest;
+ use alvr_gui_common::{theme, DisplayString};
+ use alvr_packets::{AudioDevicesList, PathValuePair};
+-use alvr_session::{SessionSettings, Settings};
++use alvr_session::{
++    headset_settings::{MAX_BITRATE_MBPS, MIN_BITRATE_MBPS},
++    SessionSettings, Settings,
++};
+ use eframe::egui::{self, Align, Frame, Grid, Layout, RichText, ScrollArea, Ui};
+ #[cfg(target_arch = "wasm32")]
+ use instant::Instant;
+@@ -262,13 +265,19 @@ impl SettingsTab {
+ fn bitrate_controls(ui: &mut Ui, settings: &mut json::Value) -> Vec<PathValuePair> {
+     let mut changes = Vec::new();
+     let pyrowave = settings["video"]["preferred_codec"]["variant"] == "PyroWave";
++    let pico_dfe = settings["video"]["pyrowave"]["pico_dfe"] == true;
+     let mode = &mut settings["video"]["bitrate"]["mode"];
+     let mut automatic = mode["variant"] == "Adaptive";
+     ui.label("Auto bitrate");
++    let help = match (pico_dfe, automatic) {
++        (true, true) => "Turn off Auto bitrate for PICO DFE",
++        (true, false) => "PICO DFE requires fixed bitrate",
++        (false, _) => "Adapt to network / encoder feedback",
++    };
+     if ui
+-        .checkbox(
+-            &mut automatic,
+-            "Adapt to network / encoder feedback",
++        .add_enabled(
++            !pico_dfe || automatic, // let the user turn off an incompatible saved mode
++            egui::Checkbox::new(&mut automatic, help),
+         )
+         .changed()
+     {
+@@ -289,7 +298,7 @@ fn bitrate_controls(ui: &mut Ui, settings: &mut json::Value) -> Vec<PathValuePai
+         });
+         if automatic {
+             let ceiling = mode["ConstantMbps"].as_u64().unwrap_or(400)
+-                .clamp(5, alvr_session::headset_settings::MAX_BITRATE_MBPS);
++                .clamp(5, MAX_BITRATE_MBPS);
+             mode["Adaptive"]["max_throughput_mbps"]["enabled"] = json::json!(true);
+             mode["Adaptive"]["max_throughput_mbps"]["content"] = json::json!(ceiling);
+             // A minimum floor can prevent recovery from congestion. Leave it opt-in in Video.
+@@ -315,26 +324,30 @@ fn bitrate_controls(ui: &mut Ui, settings: &mut json::Value) -> Vec<PathValuePai
+         }
+     }
+     ui.end_row();
+-    if automatic && pyrowave {
++    if automatic && pyrowave && !pico_dfe {
+         ui.label("PyroWave Auto");
+         ui.label("Decoder latency limiter is ignored: fixed GPU cost needs lower resolution or fewer passes.");
+         ui.end_row();
+     }
+-    let mut mbps = if automatic {
++    let mut mbps = if automatic && !pico_dfe {
+         mode["Adaptive"]["max_throughput_mbps"]["content"].as_u64()
+     } else {
+         mode["ConstantMbps"].as_u64()
+     }
+     .unwrap_or(400);
+-    ui.label(if automatic {
++    ui.label(if pico_dfe {
++        "DFE wire cap"
++    } else if automatic {
+         "Auto bitrate ceiling"
+     } else {
+         "Video bitrate"
+     });
+-    if ui
+-        .add(egui::Slider::new(&mut mbps, 5..=alvr_session::headset_settings::MAX_BITRATE_MBPS).suffix(" Mbps"))
+-        .changed()
+-    {
++    let min = if pico_dfe { MIN_BITRATE_MBPS } else { 5 };
++    let mut slider = egui::Slider::new(&mut mbps, min..=MAX_BITRATE_MBPS).suffix(" Mbps");
++    if pico_dfe {
++        slider = slider.clamping(egui::SliderClamping::Edits);
++    }
++    if ui.add_enabled(!pico_dfe || !automatic, slider).changed() {
+         let mut path = vec![
+             "session_settings".into(),
+             "video".into(),
+@@ -371,6 +384,16 @@ fn bitrate_controls(ui: &mut Ui, settings: &mut json::Value) -> Vec<PathValuePai
+         });
+     }
+     ui.end_row();
++    if pico_dfe {
++        // The nominal codec ratio/Quest quality floor below do not describe a PWS2 cap.
++        ui.label("PICO DFE");
++        ui.label(format!(
++            "Fixed {MIN_BITRATE_MBPS}–{MAX_BITRATE_MBPS} Mbps; changes reconnect the stream."
++        ))
++        .on_hover_text("IP wire cap including UDP, PWS2, protection and a 20 Mbps control reserve. This is not measured Wi-Fi throughput or FPS.");
++        ui.end_row();
++        return changes;
++    }
+     ui.label("Per-frame budget");
+     let video = &settings["video"];
+     let res = &video["transcoding_view_resolution"];
 diff --git a/alvr/dashboard/src/dashboard/components/settings_controls/presets/builtin_schema.rs b/alvr/dashboard/src/dashboard/components/settings_controls/presets/builtin_schema.rs
 index 61876d18ead4227a875f14135609c02e7c1d4625..4d6cbb53c201b00d339d91aa905b374d9ce164a6 100644
 --- a/alvr/dashboard/src/dashboard/components/settings_controls/presets/builtin_schema.rs
@@ -5200,16 +5705,23 @@ index 902ef9ec66cd34877dfef7ec87a390d651f65e41..02bae62a6ce9b7224534dfa9c602e0a9
      pub timestamp_ns: u64,
 diff --git a/alvr/packets/src/pws2.rs b/alvr/packets/src/pws2.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..6734c6bb490d5009f403a4945dde156b4baf264e
+index 0000000000000000000000000000000000000000..1284822d834ebfec67012735c01fd59b428b8f1c
 --- /dev/null
 +++ b/alvr/packets/src/pws2.rs
-@@ -0,0 +1,437 @@
+@@ -0,0 +1,465 @@
 +//! Standalone IP wire accounting and PWS2 framing. UDP/IP headers are charged even for parity.
 +use crate::dfe::{DfeFrameMetaV1, DfeGeometryV1};
++use alvr_session::headset_settings::{MAX_BITRATE_MBPS, MIN_BITRATE_MBPS};
 +use serde::{Deserialize, Serialize};
 +pub const HEADER: usize = 48;
-+pub const MAX_FRAME: usize = 1_258_292;
++pub const MIN_CAP_MBPS: u32 = MIN_BITRATE_MBPS as u32;
++pub const MAX_CAP_MBPS: u32 = MAX_BITRATE_MBPS as u32;
++// Absolute safety limit including PDF1. Even 4000 Mbps at 90 Hz is <5.6 MB on
++// the wire; the much tighter negotiated cap is enforced on every slice.
++pub const MAX_FRAME: usize = 8 << 20;
 +pub const MAX_STRIDE: usize = 1424;
++const FRAME_META_BYTES: usize = 48;
++const MIN_FRAME: usize = FRAME_META_BYTES + 8;
 +#[derive(Default, Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 +pub enum Protection {
 +    #[default]
@@ -5274,7 +5786,7 @@ index 0000000000000000000000000000000000000000..6734c6bb490d5009f403a4945dde156b
 +}
 +impl Budget {
 +    pub fn new(mbps: u32, ipv6: bool, mtu: u16, mode: Protection) -> Option<Self> {
-+        if ![500, 650, 800].contains(&mbps) || !(1280..=1500).contains(&mtu) {
++        if !(MIN_CAP_MBPS..=MAX_CAP_MBPS).contains(&mbps) || !(1280..=1500).contains(&mtu) {
 +            return None;
 +        }
 +        let overhead = HEADER + 8 + if ipv6 { 40 } else { 20 };
@@ -5288,6 +5800,11 @@ index 0000000000000000000000000000000000000000..6734c6bb490d5009f403a4945dde156b
 +            Protection::XorK8 | Protection::SelectiveDuplicate => 13,
 +        };
 +        let slots = ((cap - reserve) / 720 * 100 / (100 + pct) / mtu as u64) as usize;
++        // PDF1 is word-aligned, so align the whole frame before subtracting it.
++        let frame_cap = (slots * stride) & !3;
++        if !(MIN_FRAME..=MAX_FRAME).contains(&frame_cap) {
++            return None;
++        }
 +        Some(Self {
 +            wire_cap_bps: cap,
 +            reserve_bps: reserve,
@@ -5295,8 +5812,11 @@ index 0000000000000000000000000000000000000000..6734c6bb490d5009f403a4945dde156b
 +            mtu,
 +            stride,
 +            overhead,
-+            encoder_cap_b_per_frame: (slots * stride - 48) & !3,
++            encoder_cap_b_per_frame: frame_cap - FRAME_META_BYTES,
 +        })
++    }
++    pub fn frame_cap(&self) -> usize {
++        self.encoder_cap_b_per_frame + FRAME_META_BYTES
 +    }
 +    pub fn wire_per_frame(&self) -> usize {
 +        ((self.wire_cap_bps - self.reserve_bps) / 720) as usize
@@ -5381,6 +5901,8 @@ index 0000000000000000000000000000000000000000..6734c6bb490d5009f403a4945dde156b
 +}
 +impl Slice {
 +    pub fn write(&self, data: &[u8], out: &mut Vec<u8>) {
++        // Internal sender input: visit emits at most MAX_STRIDE bytes.
++        let len = u16::try_from(data.len()).expect("PWS2 shard length fits u16");
 +        out.clear();
 +        out.extend_from_slice(&[80, 87, 83, 50, 1, self.kind, 48, 0]);
 +        out.extend(self.epoch.to_le_bytes());
@@ -5388,7 +5910,7 @@ index 0000000000000000000000000000000000000000..6734c6bb490d5009f403a4945dde156b
 +        out.extend(self.total.to_le_bytes());
 +        out.extend(self.crc.to_le_bytes());
 +        out.extend(self.stride.to_le_bytes());
-+        out.extend((data.len() as u16).to_le_bytes());
++        out.extend(len.to_le_bytes());
 +        out.extend(self.index.to_le_bytes());
 +        out.extend(self.first.to_le_bytes());
 +        out.extend(self.count.to_le_bytes());
@@ -5416,11 +5938,13 @@ index 0000000000000000000000000000000000000000..6734c6bb490d5009f403a4945dde156b
 +        let s = h.stride as usize;
 +        if h.epoch != stream.epoch
 +            || h.seq == 0
-+            || !(56..=MAX_FRAME.min(budget.encoder_cap_b_per_frame + 48)).contains(&total)
++            || !(MIN_FRAME..=budget.frame_cap()).contains(&total)
 +            || s != budget.stride
 +        {
 +            return None;
 +        }
++        // Stride is the negotiated MTU minus IP/UDP/PWS2 overhead (1184..=1424).
++        // Check index/first against n before multiplication/subtraction.
 +        let n = total.div_ceil(s);
 +        let len = b.len() - HEADER;
 +        if u16at(b, 30) as usize != len {
@@ -5479,7 +6003,7 @@ index 0000000000000000000000000000000000000000..6734c6bb490d5009f403a4945dde156b
 +/// Validate the generated codec packet list, not a presumed prefix of its first bytes.
 +/// Index ranges match WaveletBuffers::init_block_meta (level, component, band).
 +pub fn critical(frame: &[u8], geometry: DfeGeometryV1, stride: usize) -> Option<Vec<bool>> {
-+    if !(56..=MAX_FRAME).contains(&frame.len()) || !(1..=MAX_STRIDE).contains(&stride) {
++    if !(MIN_FRAME..=MAX_FRAME).contains(&frame.len()) || !(1..=MAX_STRIDE).contains(&stride) {
 +        return None;
 +    }
 +    let [w, h] = [geometry.eye_coded[0].checked_mul(2)?, geometry.eye_coded[1]];
@@ -5497,8 +6021,8 @@ index 0000000000000000000000000000000000000000..6734c6bb490d5009f403a4945dde156b
 +    let mut seen = vec![false; max];
 +    let mut spans = vec![false; frame.len().div_ceil(stride)];
 +    let mut mark = |a: usize, b: usize| spans[a / stride..=(b - 1) / stride].fill(true);
-+    mark(0, 48);
-+    let (mut at, mut advertised, mut blocks, mut seq) = (48, None, 0usize, None);
++    mark(0, FRAME_META_BYTES);
++    let (mut at, mut advertised, mut blocks, mut seq) = (FRAME_META_BYTES, None, 0usize, None);
 +    while at < frame.len() {
 +        let h8 = frame.get(at..at + 8)?;
 +        let a = u32at(h8, 0);
@@ -5543,18 +6067,19 @@ index 0000000000000000000000000000000000000000..6734c6bb490d5009f403a4945dde156b
 +    }
 +    (advertised == Some(blocks)).then_some(spans)
 +}
-+/// Produce data first, then stagger copies/parity behind the originals. The callback borrows
-+/// payloads, including a single reusable XOR scratch shard. No per-shard heap allocations.
-+pub fn packet_plan(frame: &[u8], stream: &StreamV2) -> Option<(Vec<bool>, usize)> {
++fn frame_meta(frame: &[u8], stream: &StreamV2, budget: &Budget) -> Option<DfeFrameMetaV1> {
 +    let m = DfeFrameMetaV1::parse(frame)?;
++    (m.stream_epoch == stream.epoch
++        && m.geometry_id == stream.geometry.geometry_id
++        && stream.geometry.valid_steps(m.shift_step)
++        && frame.len() <= budget.frame_cap())
++    .then_some(m)
++}
++
++/// Validate the frame and charge all data and protection against the exact IP byte limit.
++pub fn packet_plan(frame: &[u8], stream: &StreamV2) -> Option<(Vec<bool>, usize)> {
 +    let b = stream.budget()?;
-+    if m.stream_epoch != stream.epoch
-+        || m.geometry_id != stream.geometry.geometry_id
-+        || !stream.geometry.valid_steps(m.shift_step)
-+        || m.codec_bytes as usize > b.encoder_cap_b_per_frame
-+    {
-+        return None;
-+    }
++    frame_meta(frame, stream, &b)?;
 +    let c = critical(frame, stream.geometry, b.stride)?;
 +    let mut wire = frame.len() + c.len() * b.overhead;
 +    match stream.mode {
@@ -5574,18 +6099,26 @@ index 0000000000000000000000000000000000000000..6734c6bb490d5009f403a4945dde156b
 +    }
 +    (wire <= b.wire_per_frame()).then_some((c, wire))
 +}
++
++/// Produce data first, then stagger copies/parity behind the originals. Pass the critical
++/// mask from packet_plan. Payloads borrow the frame or a single reusable XOR scratch shard.
 +pub fn visit(
 +    frame: &[u8],
 +    stream: &StreamV2,
 +    critical: &[bool],
 +    mut emit: impl FnMut(Slice, &[u8]) -> bool,
 +) -> bool {
-+    let Some(m) = DfeFrameMetaV1::parse(frame) else {
-+        return false;
-+    };
 +    let Some(b) = stream.budget() else {
 +        return false;
 +    };
++    let Some(m) = frame_meta(frame, stream, &b) else {
++        return false;
++    };
++    if critical.len() != frame.len().div_ceil(b.stride) {
++        return false;
++    }
++    // MAX_FRAME fits u32. At negotiated strides there are fewer than 4700 shards
++    // even at 4000 Mbps; data indices/group starts fit u32 and group lengths <= 8.
 +    let mut h = Slice {
 +        epoch: stream.epoch,
 +        seq: m.frame_seq,
@@ -5643,15 +6176,204 @@ index 0000000000000000000000000000000000000000..6734c6bb490d5009f403a4945dde156b
 +}
 diff --git a/alvr/packets/tests/phase_b.rs b/alvr/packets/tests/phase_b.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..56b661e7bade70494faa59cb3347599cccfeb67e
+index 0000000000000000000000000000000000000000..a2d5e893de314c512be9a46c35077c1d4bdc383f
 --- /dev/null
 +++ b/alvr/packets/tests/phase_b.rs
-@@ -0,0 +1,226 @@
+@@ -0,0 +1,410 @@
 +mod support;
 +use alvr_common::{glam::Quat, Fov};
 +use alvr_packets::{dfe::*, pws2::*};
 +use std::time::{Duration, Instant};
 +use support::*;
++
++const CAPS: [u32; 8] = [100, 500, 650, 800, 1000, 1500, 2000, 4000];
++const MODES: [Protection; 4] = [
++    Protection::Off,
++    Protection::SelectiveDuplicate,
++    Protection::XorK4,
++    Protection::XorK8,
++];
++
++#[test]
++fn pws2_budget_exhausts_all_rates_and_mtus_without_changing_presets() {
++    for ipv6 in [false, true] {
++        let overhead = if ipv6 { 96 } else { 76 };
++        for mtu in 1280..=1500 {
++            for (mode, pct) in MODES.into_iter().zip([0, 13, 25, 13]) {
++                for mbps in MIN_CAP_MBPS..=MAX_CAP_MBPS {
++                    let b = Budget::new(mbps, ipv6, mtu, mode).unwrap();
++                    let wire = (u64::from(mbps) - 20) * 1_000_000 / (8 * 90);
++                    assert_eq!(b.wire_per_frame() as u64, wire);
++                    assert_eq!(b.overhead, overhead);
++                    assert_eq!(b.stride + b.overhead, mtu as usize);
++                    let len = b.frame_cap();
++                    assert!((56..=MAX_FRAME).contains(&len));
++                    assert_eq!(len % 4, 0);
++                    assert!(len + len.div_ceil(b.stride) * overhead <= wire as usize);
++                    if [500, 650, 800].contains(&mbps) {
++                        // Original three-profile formula, including rounding at odd MTUs.
++                        let old_slots = wire * 100 / (100 + pct) / u64::from(mtu);
++                        let old_codec = (old_slots as usize * (mtu as usize - overhead) - 48) & !3;
++                        assert_eq!(b.encoder_cap_b_per_frame, old_codec);
++                        assert_eq!(b.fec_fraction, pct as f32 / 100.);
++                    }
++                }
++            }
++        }
++    }
++    for (mbps, mtu) in [
++        (0, 1500),
++        (99, 1500),
++        (4001, 1500),
++        (u32::MAX, 1500),
++        (1000, 1279),
++        (1000, 1501),
++    ] {
++        for mode in MODES {
++            assert!(Budget::new(mbps, false, mtu, mode).is_none());
++        }
++    }
++}
++
++#[test]
++fn slice_boundaries_hold_at_negotiated_maximum() {
++    for cap_mbps in CAPS {
++        for mode in MODES {
++            for (ipv6, mtu) in [(false, 1500), (true, 1280), (true, 1499)] {
++                let s = StreamV2 {
++                    cap_mbps,
++                    ipv6,
++                    mtu,
++                    ..stream(mode)
++                };
++                let b = s.budget().unwrap();
++                let total = b.frame_cap();
++                let n = total.div_ceil(b.stride);
++                let mut out = vec![];
++                let data = vec![17; b.stride];
++                let last = Slice {
++                    kind: 0,
++                    epoch: s.epoch,
++                    seq: 1,
++                    total: total as u32,
++                    crc: 0,
++                    stride: b.stride as u16,
++                    index: (n - 1) as u32,
++                    first: 0,
++                    count: 0,
++                };
++                let tail = &data[..total - (n - 1) * b.stride];
++                last.write(tail, &mut out);
++                assert_eq!(Slice::parse(&out, &s), Some(last));
++                for h in [
++                    Slice {
++                        total: last.total + 4,
++                        ..last
++                    },
++                    Slice {
++                        index: n as u32,
++                        ..last
++                    },
++                    Slice {
++                        index: u32::MAX,
++                        ..last
++                    },
++                    Slice {
++                        count: u16::MAX,
++                        ..last
++                    },
++                    Slice {
++                        stride: u16::MAX,
++                        ..last
++                    },
++                ] {
++                    h.write(tail, &mut out);
++                    assert!(Slice::parse(&out, &s).is_none());
++                }
++                if mode.group() != 0 {
++                    let k = mode.group();
++                    let first = (n - 1) / k * k;
++                    let parity = Slice {
++                        kind: 2,
++                        index: u32::MAX,
++                        first: first as u32,
++                        count: (n - first) as u16,
++                        ..last
++                    };
++                    parity.write(&data, &mut out);
++                    assert_eq!(Slice::parse(&out, &s), Some(parity));
++                    for h in [
++                        Slice {
++                            first: u32::MAX,
++                            ..parity
++                        },
++                        Slice {
++                            count: parity.count + 1,
++                            ..parity
++                        },
++                        Slice { index: 0, ..parity },
++                    ] {
++                        h.write(&data, &mut out);
++                        assert!(Slice::parse(&out, &s).is_none());
++                    }
++                }
++            }
++        }
++    }
++}
++
++#[test]
++fn full_frame_plan_and_visit_at_each_cap_and_long_shard_index() {
++    let geometry = DfeGeometryV1::light(4, [3840; 2]).unwrap();
++    for (cap_mbps, mode) in CAPS
++        .into_iter()
++        .zip(MODES.into_iter().cycle())
++        .chain(MODES.into_iter().map(|mode| (4000, mode)))
++    {
++        let s = StreamV2 {
++            cap_mbps,
++            geometry,
++            mtu: 1280,
++            ipv6: true,
++            ..stream(mode)
++        };
++        let f = framed_near_cap(&s, 1);
++        let b = s.budget().unwrap();
++        let (critical, wire) = packet_plan(&f, &s).unwrap();
++        let mut out = vec![];
++        let mut ip_bytes = 0;
++        let mut index = 0;
++        assert!(visit(&f, &s, &critical, |h, data| {
++            h.write(data, &mut out);
++            assert_eq!(Slice::parse(&out, &s), Some(h));
++            assert_eq!(h.total as usize, f.len());
++            assert!(data.len() + b.overhead <= s.mtu as usize);
++            if h.kind == 0 {
++                assert_eq!(h.index as usize, index);
++                index += 1;
++            }
++            ip_bytes += data.len() + b.overhead;
++            true
++        }));
++        assert_eq!(index, f.len().div_ceil(b.stride));
++        assert_eq!(ip_bytes, wire);
++        if cap_mbps == 4000 && mode == Protection::Off {
++            assert!(index > 4096 && f.len() > 4 << 20);
++            let old = StreamV2 { cap_mbps: 800, ..s };
++            assert!(packet_plan(&f, &old).is_none());
++            assert!(!visit(&f, &old, &critical, |_, _| panic!(
++                "old epoch cap exceeded"
++            )));
++        }
++        assert!(!visit(&f, &s, &critical[1..], |_, _| panic!(
++            "truncated mask"
++        )));
++        let mut overlong = critical;
++        overlong.push(true);
++        assert!(!visit(&f, &s, &overlong, |_, _| panic!("oversized mask")));
++    }
++}
++
 +#[test]
 +fn pdf1_pws2_golden_le_and_castagnoli() {
 +    let v = fixture();
@@ -5711,15 +6433,10 @@ index 0000000000000000000000000000000000000000..56b661e7bade70494faa59cb3347599c
 +        .filter_map(|(i, v)| v.then_some(i))
 +        .collect();
 +    assert_eq!(serde_json::json!(indices), f["critical"]);
-+    for cap in [500, 650, 800] {
++    for cap in CAPS {
 +        for ipv6 in [true, false] {
 +            for mtu in [1280, 1500] {
-+                for mode in [
-+                    Protection::Off,
-+                    Protection::SelectiveDuplicate,
-+                    Protection::XorK4,
-+                    Protection::XorK8,
-+                ] {
++                for mode in MODES {
 +                    let s = StreamV2 {
 +                        cap_mbps: cap,
 +                        ipv6,
@@ -5875,10 +6592,10 @@ index 0000000000000000000000000000000000000000..56b661e7bade70494faa59cb3347599c
 +}
 diff --git a/alvr/packets/tests/support/mod.rs b/alvr/packets/tests/support/mod.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..52635091ee1e5cb851b76c42424b45a6c39edb11
+index 0000000000000000000000000000000000000000..48b6d0676862aa0084c501f507a32b89bdcae4ce
 --- /dev/null
 +++ b/alvr/packets/tests/support/mod.rs
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,95 @@
 +use alvr_packets::{
 +    dfe::{DfeFrameMetaV1, DfeGeometryV1},
 +    pws2::*,
@@ -5928,6 +6645,41 @@ index 0000000000000000000000000000000000000000..52635091ee1e5cb851b76c42424b45a6
 +    all.extend(codec);
 +    all
 +}
++
++/// Word-aligned synthetic CDF 5/3 444 at most one full block below the codec cap.
++/// Only the first block is LL4, so every protection mode has room on the wire.
++pub fn framed_near_cap(s: &StreamV2, seq: u64) -> Vec<u8> {
++    let cap = s.budget().unwrap().encoder_cap_b_per_frame;
++    let [w, h] = s.geometry.eye_coded;
++    let w = 2 * w;
++    let first_hf = 12 * w.div_ceil(1024) * h.div_ceil(1024);
++    const BLOCK_BYTES: usize = 1208;
++    let blocks = (cap - 8) / BLOCK_BYTES;
++    let m = DfeFrameMetaV1 {
++        stream_epoch: s.epoch,
++        geometry_id: s.geometry.geometry_id,
++        frame_seq: seq,
++        codec_bytes: (8 + blocks * BLOCK_BYTES) as u32,
++        ..Default::default()
++    };
++    let mut frame = Vec::with_capacity(48 + m.codec_bytes as usize);
++    frame.extend(m.bytes());
++    frame.extend(((1u32 << 31) | ((h - 1) << 14) | (w - 1)).to_le_bytes());
++    frame.extend(((5u32 << 24) | blocks as u32).to_le_bytes());
++
++    let mut block = [0; BLOCK_BYTES];
++    block[..2].copy_from_slice(&0xffffu16.to_le_bytes());
++    block[2..4].copy_from_slice(&((BLOCK_BYTES / 4) as u16).to_le_bytes());
++    block[40..56].fill(8);
++    block[56..1080].fill(255);
++    for i in 0..blocks as u32 {
++        let index = if i == 0 { 0 } else { first_hf + i - 1 };
++        block[4..8].copy_from_slice(&(index << 8).to_le_bytes());
++        frame.extend_from_slice(&block);
++    }
++    frame
++}
++
 +pub fn packets(s: &StreamV2, frame: &[u8]) -> Vec<Vec<u8>> {
 +    let (c, _) = packet_plan(frame, s).unwrap();
 +    let mut out = vec![];
@@ -5939,11 +6691,65 @@ index 0000000000000000000000000000000000000000..52635091ee1e5cb851b76c42424b45a6
 +    }));
 +    out
 +}
+diff --git a/alvr/server_core/src/bitrate.rs b/alvr/server_core/src/bitrate.rs
+index 38d35a685b272a6ac3d0f1aa73a9d0e62729238a..4578faf216899187b8e5d50771647ab4beda24df 100644
+--- a/alvr/server_core/src/bitrate.rs
++++ b/alvr/server_core/src/bitrate.rs
+@@ -18,9 +18,16 @@ const FRAMERATE_CHANGE: f32 = 0.03;
+ /// The hardware-decoder limiter compounds reductions even below that fixed cost and
+ /// can starve the stream. Keep network/encoder feedback, but disable this limiter for
+ /// PyroWave at both feedback collection and encoder parameter calculation.
+-pub fn effective_bitrate_config(config: &BitrateConfig, codec: CodecType) -> BitrateConfig {
++pub fn effective_bitrate_config(
++    config: &BitrateConfig,
++    codec: CodecType,
++    pws2_cap_mbps: Option<u32>,
++) -> BitrateConfig {
+     let mut effective = config.clone();
+-    if codec == CodecType::PyroWave {
++    if let Some(mbps) = pws2_cap_mbps {
++        // Keep using the negotiated mode while Dashboard edits are waiting for reconnect.
++        effective.mode = BitrateMode::ConstantMbps(mbps.into());
++    } else if codec == CodecType::PyroWave {
+         if let BitrateMode::Adaptive { decoder_latency_limiter, .. } = &mut effective.mode {
+             *decoder_latency_limiter = Switch::Disabled;
+         }
+@@ -38,6 +45,16 @@ mod tests {
+     use super::*;
+     use alvr_session::{DecoderLatencyLimiter, SessionConfig};
+ 
++    #[test]
++    fn pws2_encoder_target_uses_the_connected_epoch_not_the_latest_edit() {
++        let mut b = SessionConfig::default().to_settings().video.bitrate;
++        b.mode = BitrateMode::ConstantMbps(1500);
++        let get = |cap| effective_bitrate_config(&b, CodecType::PyroWave, cap).mode;
++        assert!(matches!(get(Some(800)), BitrateMode::ConstantMbps(800)));
++        assert!(matches!(get(Some(2000)), BitrateMode::ConstantMbps(2000)));
++        assert!(matches!(get(None), BitrateMode::ConstantMbps(1500)));
++    }
++
+     #[test]
+     fn pyrowave_auto_does_not_compound_fixed_decode_cost() {
+         let mut manager = BitrateManager::new(1, 120.0);
+@@ -54,11 +71,11 @@ mod tests {
+                 latency_overstep_multiplier: 0.9,
+             }),
+         };
+-        let effective = effective_bitrate_config(&configured, CodecType::PyroWave);
++        let effective = effective_bitrate_config(&configured, CodecType::PyroWave, None);
+         let BitrateMode::Adaptive { decoder_latency_limiter, .. } = &effective.mode else { panic!("expected adaptive mode") };
+         assert!(!decoder_latency_limiter.enabled());
+         // Preserve the user's stored settings and hardware codec behavior.
+-        assert!(effective_bitrate_config(&configured, CodecType::H264) == configured);
++        assert!(effective_bitrate_config(&configured, CodecType::H264, None) == configured);
+         for i in 1..=1000 {
+             let timestamp = Duration::from_millis(i);
+             manager.report_frame_encoded(timestamp, Duration::from_millis(1), 1_000_000);
 diff --git a/alvr/server_core/src/connection.rs b/alvr/server_core/src/connection.rs
-index 7b74fc58251b4511cd861f43bd9dc89954a52c46..d899eb60128b745976fff9591ba43916535fba30 100644
+index 7b74fc58251b4511cd861f43bd9dc89954a52c46..18d4bf2938b241b2cbf5e0d10d2b88f904df68dd 100644
 --- a/alvr/server_core/src/connection.rs
 +++ b/alvr/server_core/src/connection.rs
-@@ -14,7 +14,7 @@ use alvr_common::{
+@@ -14,18 +14,19 @@ use alvr_common::{
      info,
      parking_lot::{Condvar, Mutex, RwLock},
      settings_schema::Switch,
@@ -5952,7 +6758,21 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..d899eb60128b745976fff9591ba43916
      BUTTON_INFO, CONTROLLER_PROFILE_INFO, QUEST_CONTROLLER_PROFILE_PATH,
  };
  use alvr_events::{AdbEvent, ButtonEvent, EventType};
-@@ -51,6 +51,7 @@ const REAL_TIME_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
+ use alvr_packets::{
++    pws2::{Budget, Protection, StreamV2, MAX_CAP_MBPS, MIN_CAP_MBPS},
+     BatteryInfo, ClientConnectionResult, ClientControlPacket, ClientListAction, ClientStatistics,
+     NegotiatedStreamingConfig, RealTimeConfig, ReservedClientControlPacket, ServerControlPacket,
+     Tracking, VideoPacketHeader, AUDIO, HAPTICS, STATISTICS, TRACKING, VIDEO,
+ };
+ use alvr_session::{
+-    BodyTrackingBDConfig, BodyTrackingSinkConfig, CodecType, ControllersEmulationMode, FrameSize,
+-    H264Profile, OpenvrConfig, SessionConfig, SocketProtocol,
++    BitrateMode, BodyTrackingBDConfig, BodyTrackingSinkConfig, CodecType, ControllersEmulationMode,
++    FrameSize, H264Profile, OpenvrConfig, SessionConfig, SocketProtocol,
+ };
+ use alvr_sockets::{
+     PeerType, ProtoControlSocket, StreamSocketBuilder, CONTROL_PORT, KEEPALIVE_INTERVAL,
+@@ -51,6 +52,7 @@ const REAL_TIME_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
  const MAX_UNREAD_PACKETS: usize = 10; // Applies per stream
  
  pub struct VideoPacket {
@@ -5960,53 +6780,82 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..d899eb60128b745976fff9591ba43916
      pub header: VideoPacketHeader,
      pub payload: Vec<u8>,
  }
-@@ -163,6 +164,9 @@ impl WiredVideoSender {
+@@ -163,6 +165,9 @@ impl WiredVideoSender {
  /// retransmitted; the client decodes only frames whose slices all arrived. On Wi-Fi 6E this
  /// carried 1250-1500 Mbps where TCP queued frames for hundreds of milliseconds.
  struct UdpVideoSender {
-+    pws2: Option<alvr_packets::pws2::StreamV2>,
++    pws2: Option<StreamV2>,
 +    next_batch:Instant,
 +    wire_bytes:u64, deadline_drop:u64, codec_bytes:u64,
      socket: std::net::UdpSocket,
      // send_to, not connect: on Windows a connected UDP socket fails later sends after an ICMP
      // port-unreachable, for example while the client restarts.
-@@ -183,14 +187,14 @@ struct UdpVideoSender {
+@@ -182,15 +187,37 @@ struct UdpVideoSender {
+     report_start: Instant,
  }
  
++fn pws2_send_buffer_bytes(cap_mbps: u32) -> usize {
++    // Leave the 500/650/800 Mbps profiles alone. Above 800, allow three ms of
++    // the additional rate, not multiple whole frames waiting in the socket.
++    let extra_mbps = cap_mbps.min(MAX_CAP_MBPS).saturating_sub(800) as usize;
++    ((128 << 10) + extra_mbps * 375).min(2 << 20)
++}
++
  impl UdpVideoSender {
 -    fn new(client_ip: IpAddr) -> std::io::Result<Self> {
 -        let socket = std::net::UdpSocket::bind(match client_ip {
 -            IpAddr::V4(_) => "0.0.0.0:0",
 -            IpAddr::V6(_) => "[::]:0",
 -        })?;
-+    fn new(client_ip: IpAddr,pws2:Option<alvr_packets::pws2::StreamV2>) -> std::io::Result<Self> {
-+        let any=if client_ip.is_ipv6(){IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)}else{IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)};
-+        let socket=std::net::UdpSocket::bind((any,if pws2.is_some(){9949}else{0}))?;
-+        if pws2.is_some(){socket.set_nonblocking(true)?;}
-         // Room for a few frames, so a frame's burst of datagrams never waits on the buffer.
+-        // Room for a few frames, so a frame's burst of datagrams never waits on the buffer.
 -        socket2::SockRef::from(&socket).set_send_buffer_size(8 << 20)?;
-+        socket2::SockRef::from(&socket).set_send_buffer_size(if pws2.is_some(){128 << 10}else{8 << 20})?;
++    fn new(client_ip: IpAddr, pws2: Option<StreamV2>) -> std::io::Result<Self> {
++        let any = if client_ip.is_ipv6() {
++            IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
++        } else {
++            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
++        };
++        let socket = std::net::UdpSocket::bind((any, if pws2.is_some() { 9949 } else { 0 }))?;
++        let sock = socket2::SockRef::from(&socket);
++        if let Some(s) = pws2 {
++            socket.set_nonblocking(true)?;
++            let requested = pws2_send_buffer_bytes(s.cap_mbps);
++            let set = sock.set_send_buffer_size(requested);
++            let effective = sock.send_buffer_size().map_or(-1, |n| n as i64);
++            info!(
++                "[P4PW_UDP] cap_mbps={} send_buffer_requested={requested} effective={effective} set_ok={}",
++                s.cap_mbps,
++                set.is_ok()
++            );
++        } else {
++            sock.set_send_buffer_size(8 << 20)?;
++        }
          Ok(Self {
 +            pws2,next_batch:Instant::now(),wire_bytes:0,deadline_drop:0,codec_bytes:0,
              socket,
              target: std::net::SocketAddr::new(client_ip, alvr_packets::PYROWAVE_UDP_PORT),
              next_sequence: 1,
-@@ -207,16 +211,54 @@ impl UdpVideoSender {
+@@ -207,16 +234,59 @@ impl UdpVideoSender {
          })
      }
  
-+    fn send_v2(&mut self,s:alvr_packets::pws2::StreamV2,p:&VideoPacket){
-+        use alvr_packets::pws2::{packet_plan,visit};
-+        let b=s.budget().unwrap();let rate=b.wire_cap_bps-b.reserve_bps;
-+        let service=|bytes:usize|Duration::from_nanos((bytes as u64*8_000_000_000).div_ceil(rate));
-+        let deadline=p.enqueued+Duration::from_micros(22_222);
-+        if let Some((critical,wire))=packet_plan(&p.payload,&s).filter(|(_,w)|self.next_batch.max(Instant::now())+service(*w)<=deadline){
-+            let mut count=0;let mut charged=0;let mut remaining=wire;
-+            let ok=visit(&p.payload,&s,&critical,|h,data|{
-+                if count==0{
-+                    if self.next_batch.max(Instant::now())+service(remaining)>deadline{return false}
-+                    while let Some(wait)=self.next_batch.checked_duration_since(Instant::now()){
-+                        if wait>Duration::from_micros(150){thread::sleep(wait-Duration::from_micros(90));}else{thread::yield_now()}
++    fn send_v2(&mut self, s: StreamV2, p: &VideoPacket) {
++        use alvr_packets::pws2::{packet_plan, visit};
++        let b = s.budget().unwrap();
++        let rate = b.wire_cap_bps - b.reserve_bps;
++        let service =
++            |bytes: usize| Duration::from_nanos((bytes as u64 * 8_000_000_000).div_ceil(rate));
++        let deadline = p.enqueued + Duration::from_micros(22_222);
++        if let Some((critical, wire)) = packet_plan(&p.payload, &s)
++            .filter(|(_, w)| self.next_batch.max(Instant::now()) + service(*w) <= deadline)
++        {
++            let mut count = 0;
++            let mut charged = 0;
++            let mut remaining = wire;
++            let ok = visit(&p.payload, &s, &critical, |h, data| {
++                if count == 0 {
++                    if self.next_batch.max(Instant::now()) + service(remaining) > deadline {
++                        return false;
 +                    }
 +                    self.next_batch=Instant::now();
 +                }
@@ -6048,7 +6897,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..d899eb60128b745976fff9591ba43916
                  len: slice.len() as u32,
                  is_idr: packet.header.is_idr,
                  sequence,
-@@ -263,9 +305,14 @@ impl UdpVideoSender {
+@@ -263,9 +333,14 @@ impl UdpVideoSender {
      }
  }
  
@@ -6066,7 +6915,44 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..d899eb60128b745976fff9591ba43916
  }
  
  /// Validates a headset menu request and saves it to the session, as a dashboard edit would.
-@@ -586,7 +633,8 @@ pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
+@@ -358,9 +433,36 @@ fn stream_start_settings(session: &SessionConfig) -> serde_json::Map<String, ser
+     ] {
+         map.insert(format!("video.{key}"), value.unwrap_or_default());
+     }
++    if video.pyrowave.pico_dfe {
++        // Unlike static video, the active bitrate mode is negotiated into the
++        // PWS2 epoch. Ignore the saved fields of inactive modes.
++        map.insert(
++            "video.bitrate.mode".into(),
++            serde_json::to_value(&video.bitrate.mode).unwrap_or_default(),
++        );
++    }
+     map
+ }
+ 
++fn pws2_cap_mbps(
++    bitrate: &BitrateMode,
++    ipv6: bool,
++    mtu: u16,
++    mode: Protection,
++) -> Result<u32, String> {
++    match bitrate {
++        BitrateMode::ConstantMbps(mbps) => u32::try_from(*mbps)
++            .ok()
++            .filter(|&cap| Budget::new(cap, ipv6, mtu, mode).is_some())
++            .ok_or_else(|| format!(
++                "PICO DFE requires Constant bitrate {MIN_CAP_MBPS}–{MAX_CAP_MBPS} Mbps; got {mbps} Mbps."
++            )),
++        BitrateMode::Adaptive { .. } => Err(format!(
++            "PICO DFE does not support Adaptive bitrate. Turn off Auto bitrate and set Constant to {MIN_CAP_MBPS}–{MAX_CAP_MBPS} Mbps."
++        )),
++    }
++}
++
+ fn changed_settings(
+     before: &serde_json::Map<String, serde_json::Value>,
+     after: &serde_json::Map<String, serde_json::Value>,
+@@ -586,7 +688,8 @@ pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
          dbg_connection!("handshake_loop: Try connect to wired device");
  
          let mut wired_client_ips = HashMap::new();
@@ -6076,7 +6962,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..d899eb60128b745976fff9591ba43916
              .read()
              .client_list()
              .iter()
-@@ -779,7 +827,7 @@ pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
+@@ -779,7 +882,7 @@ pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
                          Arc::clone(&lifecycle_state),
                          [(client_ip, client_hostname.clone())].into_iter().collect(),
                      ) {
@@ -6085,7 +6971,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..d899eb60128b745976fff9591ba43916
                      }
                  }
  
-@@ -840,9 +888,9 @@ fn try_connect(
+@@ -840,9 +943,9 @@ fn try_connect(
              ) {
                  // A headset app still starting answers late; the server tries again.
                  if matches!(e, ConnectionError::TryAgain(_)) {
@@ -6097,7 +6983,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..d899eb60128b745976fff9591ba43916
                  }
              }
  
-@@ -901,13 +949,14 @@ fn connection_pipeline(
+@@ -901,13 +1004,14 @@ fn connection_pipeline(
          Err(e) => return Err(e),
      };
  
@@ -6113,7 +6999,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..d899eb60128b745976fff9591ba43916
          session_manager_lock.update_client_list(
              client_hostname.clone(),
              ClientListAction::SetDisplayName(display_name),
-@@ -923,7 +972,7 @@ fn connection_pipeline(
+@@ -923,7 +1027,7 @@ fn connection_pipeline(
              return Ok(());
          }
  
@@ -6122,7 +7008,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..d899eb60128b745976fff9591ba43916
      } else {
          debug!("Found client in standby. Retrying");
          return Ok(());
-@@ -939,38 +988,23 @@ fn connection_pipeline(
+@@ -939,38 +1043,23 @@ fn connection_pipeline(
  
      let initial_settings = session_manager_lock.settings().clone();
  
@@ -6175,29 +7061,71 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..d899eb60128b745976fff9591ba43916
          rate.is_finite()
              && *rate > 0.0
              && (*rate - initial_settings.video.preferred_fps).abs() < 0.01
-@@ -1132,10 +1166,31 @@ fn connection_pipeline(
+@@ -1132,10 +1221,73 @@ fn connection_pipeline(
  
      let wired = client_ip.is_loopback();
  
-+    use alvr_packets::{dfe::{DfeCaps,DfeGeometryV1},pws2::{Protection,StreamV2}};
++    use alvr_packets::dfe::{DfeCaps, DfeGeometryV1};
 +    let pw=&initial_settings.video.pyrowave;
 +    let mode=match pw.ll_protection {
 +        alvr_session::LlProtection::Off=>Protection::Off,alvr_session::LlProtection::SelectiveDuplicate=>Protection::SelectiveDuplicate,
 +        alvr_session::LlProtection::XorK4=>Protection::XorK4,alvr_session::LlProtection::XorK8=>Protection::XorK8,
 +    };
 +    let pws2=if pw.pico_dfe {
-+        let mbps=match initial_settings.video.bitrate.mode{alvr_session::BitrateMode::ConstantMbps(m) => u32::try_from(m).unwrap_or(0),_=>0};
-+        if wired || !pico_client || !enable_foveated_encoding || !streaming_caps.dfe.supports(mode.bit()) || !pw.chroma_444
-+            || pw.transport!=alvr_session::PyroWaveTransport::Udp || pw.foveation_profile!=alvr_session::PyroWaveFoveationProfile::Light
-+            || !alvr_session::beta::pyrowave_effective(&initial_settings,&alvr_session::beta::process_env).udp ||
-+            (fps-90.).abs()>0.5 || ![500,650,800].contains(&mbps){con_bail!("DFE profile requires matching Wi-Fi PWS2 stereo 444/90 peer; select static reference");}
-+        static NEXT:std::sync::OnceLock<std::sync::atomic::AtomicU32>=std::sync::OnceLock::new();
-+        let epoch=NEXT.get_or_init(||std::sync::atomic::AtomicU32::new(
-+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().subsec_nanos()|1))
-+            .fetch_add(1,std::sync::atomic::Ordering::Relaxed).max(1);
-+        Some(StreamV2{epoch,geometry:DfeGeometryV1::light(1, stream_view_resolution.to_array()).to_any().to_con()?,
-+            mode,cap_mbps:mbps,mtu:1500,ipv6:client_ip.is_ipv6()})
-+    }else{None};
++        let ipv6 = client_ip.is_ipv6();
++        let mtu = 1500;
++        let mbps = match pws2_cap_mbps(&initial_settings.video.bitrate.mode, ipv6, mtu, mode) {
++            Ok(mbps) => mbps,
++            Err(reason) => {
++                // The outer paired-handshake log intentionally omits generic error details.
++                error!("[P4PW] {reason}");
++                con_bail!("{reason}");
++            }
++        };
++        if wired
++            || !pico_client
++            || !enable_foveated_encoding
++            || !streaming_caps.dfe.supports(mode.bit())
++            || !pw.chroma_444
++            || pw.transport != alvr_session::PyroWaveTransport::Udp
++            || pw.foveation_profile != alvr_session::PyroWaveFoveationProfile::Light
++            || !alvr_session::beta::pyrowave_effective(
++                &initial_settings,
++                &alvr_session::beta::process_env,
++            )
++            .udp
++            || (fps - 90.).abs() > 0.5
++        {
++            con_bail!(
++                "DFE profile requires matching Wi-Fi PWS2 stereo 444/90 peer; select static reference"
++            );
++        }
++        static NEXT: std::sync::OnceLock<std::sync::atomic::AtomicU32> = std::sync::OnceLock::new();
++        let epoch = NEXT
++            .get_or_init(|| {
++                std::sync::atomic::AtomicU32::new(
++                    std::time::SystemTime::now()
++                        .duration_since(std::time::UNIX_EPOCH)
++                        .unwrap_or_default()
++                        .subsec_nanos()
++                        | 1,
++                )
++            })
++            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
++            .max(1);
++        Some(StreamV2 {
++            epoch,
++            geometry: DfeGeometryV1::light(1, stream_view_resolution.to_array())
++                .to_any()
++                .to_con()?,
++            mode,
++            cap_mbps: mbps,
++            mtu,
++            ipv6,
++        })
++    } else {
++        None
++    };
      dbg_connection!("connection_pipeline: send streaming config");
      let stream_config_packet = alvr_packets::encode_stream_config(
          session_manager_lock.session(),
@@ -6207,7 +7135,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..d899eb60128b745976fff9591ba43916
              view_resolution: stream_view_resolution,
              refresh_rate_hint: fps,
              game_audio_sample_rate,
-@@ -1215,12 +1270,24 @@ fn connection_pipeline(
+@@ -1215,12 +1367,24 @@ fn connection_pipeline(
      } else {
          None
      };
@@ -6233,7 +7161,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..d899eb60128b745976fff9591ba43916
      ctx.bitrate_manager.lock().set_quality_floor_mbps(quality_floor_mbps);
  
      let stream_protocol = if wired {
-@@ -1253,14 +1320,20 @@ fn connection_pipeline(
+@@ -1253,14 +1417,20 @@ fn connection_pipeline(
          info!("{pyrowave}");
      }
      let mut udp_video = (pyrowave.enabled && pyrowave.udp)
@@ -6256,7 +7184,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..d899eb60128b745976fff9591ba43916
      }
      let wired_video_connections = initial_settings.video.pyrowave.wired_video_connections;
      let mut wired_video = (wired && pyrowave.enabled && wired_video_connections > 0)
-@@ -1280,7 +1353,8 @@ fn connection_pipeline(
+@@ -1280,7 +1450,8 @@ fn connection_pipeline(
          stream_socket.subscribe_to_stream::<ClientStatistics>(STATISTICS, MAX_UNREAD_PACKETS);
  
      let (video_channel_sender, video_channel_receiver) =
@@ -6266,7 +7194,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..d899eb60128b745976fff9591ba43916
      *ctx.video_channel_sender.lock() = Some(video_channel_sender);
      *ctx.haptics_sender.lock() = Some(haptics_sender);
  
-@@ -1288,7 +1362,7 @@ fn connection_pipeline(
+@@ -1288,7 +1459,7 @@ fn connection_pipeline(
          let client_hostname = client_hostname.clone();
          move || {
              while is_streaming(&client_hostname) {
@@ -6275,7 +7203,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..d899eb60128b745976fff9591ba43916
                      match video_channel_receiver.recv_timeout(STREAMING_RECV_TIMEOUT) {
                          Ok(packet) => packet,
                          Err(RecvTimeoutError::Timeout) => continue,
-@@ -1296,12 +1370,12 @@ fn connection_pipeline(
+@@ -1296,12 +1467,12 @@ fn connection_pipeline(
                      };
  
                  if let Some(sender) = &mut udp_video {
@@ -6290,7 +7218,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..d899eb60128b745976fff9591ba43916
                          continue;
                      }
                      error!("[PYROWAVE] wired video connection lost; back to the stream socket");
-@@ -1469,6 +1543,7 @@ fn connection_pipeline(
+@@ -1469,6 +1640,7 @@ fn connection_pipeline(
                  initial_settings,
                  streaming_caps.multimodal_protocol,
                  hand_gesture_manager,
@@ -6298,7 +7226,50 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..d899eb60128b745976fff9591ba43916
                  tracking_receiver,
                  || is_streaming(&client_hostname),
              );
-@@ -1702,26 +1777,13 @@ fn connection_pipeline(
+@@ -1525,6 +1697,7 @@ fn connection_pipeline(
+                         &crate::bitrate::effective_bitrate_config(
+                             &session_manager_lock.settings().video.bitrate,
+                             codec,
++                            pws2.map(|s| s.cap_mbps),
+                         ).mode,
+                         timestamp,
+                         network_latency,
+@@ -1620,22 +1793,24 @@ fn connection_pipeline(
+         move || {
+             let mut disconnection_deadline = Instant::now() + KEEPALIVE_TIMEOUT;
+             let mut next_settings_check = Instant::now() + SETTINGS_CHECK_INTERVAL;
+-            let mut settings_changed_since = None;
++            let mut pending_settings = None;
+             while is_streaming(&client_hostname) {
+                 // Dashboard edits of stream-start settings would otherwise wait for the next
+                 // connection. Wait until edits settle, so a slider drag reconnects once.
+                 if Instant::now() >= next_settings_check {
+                     next_settings_check = Instant::now() + SETTINGS_CHECK_INTERVAL;
+-                    let changed = changed_settings(
+-                        &stream_start_baseline,
+-                        &stream_start_settings(SESSION_MANAGER.read().session()),
+-                    );
++                    let current = stream_start_settings(SESSION_MANAGER.read().session());
++                    let changed = changed_settings(&stream_start_baseline, &current);
+                     if changed.is_empty() {
+-                        settings_changed_since = None;
+-                    } else if settings_changed_since
+-                        .get_or_insert_with(Instant::now)
+-                        .elapsed()
+-                        >= SETTINGS_SETTLE_TIME
++                        pending_settings = None;
++                    } else if pending_settings
++                        .as_ref()
++                        .is_none_or(|(last, _)| last != &current)
++                    {
++                        pending_settings = Some((current, Instant::now()));
++                    } else if pending_settings
++                        .as_ref()
++                        .is_some_and(|(_, since)| since.elapsed() >= SETTINGS_SETTLE_TIME)
+                     {
+                         info!(
+                             "[Q3PW_SETTINGS_RECONNECT] Reconnecting to apply {}",
+@@ -1702,26 +1877,13 @@ fn connection_pipeline(
                          }
                          ctx.events_sender.send(ServerCoreEvent::RequestIDR).ok();
                      }
@@ -6331,7 +7302,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..d899eb60128b745976fff9591ba43916
                          ctx.events_sender
                              .send(ServerCoreEvent::ViewsConfig(ViewsConfig {
                                  local_view_transforms: [
-@@ -1824,7 +1886,7 @@ fn connection_pipeline(
+@@ -1824,7 +1986,7 @@ fn connection_pipeline(
                          };
                      }
                      ClientControlPacket::Log { level, message } => {
@@ -6340,7 +7311,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..d899eb60128b745976fff9591ba43916
                      }
                      ClientControlPacket::Reserved(json_string) => {
                          let reserved: ReservedClientControlPacket =
-@@ -1963,6 +2025,10 @@ fn connection_pipeline(
+@@ -1963,6 +2125,10 @@ fn connection_pipeline(
      dbg_connection!("connection_pipeline: Begin connection shutdown");
  
      // This requests shutdown from threads
@@ -6351,19 +7322,19 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..d899eb60128b745976fff9591ba43916
      *ctx.video_channel_sender.lock() = None;
      *ctx.haptics_sender.lock() = None;
  
-@@ -2023,12 +2089,37 @@ fn connection_pipeline(
+@@ -2023,12 +2189,37 @@ fn connection_pipeline(
  mod beta_tests {
      use super::*;
  
 +    #[test]
 +    fn pico_presets_and_custom_resolutions_align_within_encoder_geometry() {
-+        use alvr_packets::{dfe::DfeGeometryV1, pws2::{Protection, StreamV2}};
++        use alvr_packets::dfe::DfeGeometryV1;
 +        let recommended = UVec2::splat(2048);
 +        for (_, (w, h)) in alvr_session::beta::PICO_EYE_PRESETS {
 +            let eye = get_view_res(&FrameSize::Absolute { width: w, height: Some(h) }, recommended).unwrap();
 +            assert_eq!(eye, UVec2::new(w.next_multiple_of(32), h.next_multiple_of(32)));
 +            let geometry = DfeGeometryV1::light(1, eye.to_array()).unwrap();
-+            for cap_mbps in [500, 650, 800] {
++            for cap_mbps in [100, 500, 650, 800, 1000, 1500, 2000, 4000] {
 +                for mode in [Protection::Off, Protection::SelectiveDuplicate, Protection::XorK4, Protection::XorK8] {
 +                    assert!(StreamV2 { epoch: 1, geometry, mode, cap_mbps, mtu: 1500, ipv6: false }.valid());
 +                }
@@ -6390,7 +7361,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..d899eb60128b745976fff9591ba43916
          assert!(config.pyrowave_wavelet_53);
          assert_eq!(config.pyrowave_decode_path, 2, "compute");
      }
-@@ -2054,8 +2145,8 @@ mod beta_tests {
+@@ -2054,11 +2245,74 @@ mod beta_tests {
          assert!(changed_settings(&baseline, &stream_start_settings(&live)).is_empty());
  
          let mut restart = session.clone();
@@ -6401,6 +7372,72 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..d899eb60128b745976fff9591ba43916
          assert_eq!(
              changed_settings(&baseline, &stream_start_settings(&restart)),
              ["pyrowave_chroma_444", "video.preferred_fps", "video.pyrowave"]
+         );
+     }
++
++    #[test]
++    fn dfe_dashboard_bitrate_change_reconnects_without_changing_openvr_config() {
++        let mut session = SessionConfig::default();
++        session.session_settings.video.pyrowave.pico_dfe = true;
++        session.session_settings.video.bitrate.mode.ConstantMbps = 800;
++        let baseline = stream_start_settings(&session);
++        let config = contruct_openvr_config(&session);
++        for cap in [100, 1000, 1500, 2000, 4000] {
++            let mut updated = session.clone();
++            updated.session_settings.video.bitrate.mode.ConstantMbps = cap;
++            assert_eq!(
++                changed_settings(&baseline, &stream_start_settings(&updated)),
++                ["video.bitrate.mode"]
++            );
++            assert!(config == contruct_openvr_config(&updated));
++        }
++        let mut updated = session.clone();
++        updated
++            .session_settings
++            .video
++            .bitrate
++            .mode
++            .Adaptive
++            .saturation_multiplier = 0.7;
++        assert!(changed_settings(&baseline, &stream_start_settings(&updated)).is_empty());
++        updated.session_settings.video.bitrate.mode.variant =
++            alvr_session::BitrateModeDefaultVariant::Adaptive;
++        assert_eq!(
++            changed_settings(&baseline, &stream_start_settings(&updated)),
++            ["video.bitrate.mode"]
++        );
++    }
++
++    #[test]
++    fn dfe_handshake_checks_fixed_bitrate_with_actionable_errors() {
++        let cap = |bitrate| pws2_cap_mbps(&bitrate, true, 1500, Protection::XorK4);
++        for mbps in [100, 500, 650, 800, 1000, 1200, 1500, 2000, 4000] {
++            assert_eq!(cap(BitrateMode::ConstantMbps(mbps)).unwrap(), mbps as u32);
++        }
++        for mbps in [99, 4001, u64::MAX] {
++            let err = cap(BitrateMode::ConstantMbps(mbps)).unwrap_err();
++            assert!(err.contains("Constant bitrate") && err.contains("100–4000"));
++        }
++        let mut session = SessionConfig::default();
++        session.session_settings.video.bitrate.mode.variant =
++            alvr_session::BitrateModeDefaultVariant::Adaptive;
++        let err = cap(session.to_settings().video.bitrate.mode).unwrap_err();
++        assert!(err.contains("Adaptive") && err.contains("Turn off Auto bitrate"));
++    }
++
++    #[test]
++    fn pws2_send_buffer_increases_smoothly_above_existing_profiles() {
++        for cap in [100, 500, 650, 800] {
++            assert_eq!(pws2_send_buffer_bytes(cap), 128 << 10);
++        }
++        let mut previous = pws2_send_buffer_bytes(800);
++        for cap in 801..=MAX_CAP_MBPS {
++            let bytes = pws2_send_buffer_bytes(cap);
++            assert!(bytes > previous && bytes <= (2 << 20));
++            previous = bytes;
++        }
++    }
+ }
 diff --git a/alvr/server_core/src/dfe.rs b/alvr/server_core/src/dfe.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..942f215d97a2386f1371293ad3e9b1e20e605cec
@@ -6532,7 +7569,7 @@ index 0000000000000000000000000000000000000000..942f215d97a2386f1371293ad3e9b1e2
 +    }
 +}
 diff --git a/alvr/server_core/src/lib.rs b/alvr/server_core/src/lib.rs
-index 54e92554b18f9dd67ce3cdd5dc6fc142f9ef645f..be53e071cd7ee38a308aa3bca8ef486ef2bf8582 100644
+index 54e92554b18f9dd67ce3cdd5dc6fc142f9ef645f..e8f4f28748042735165ca5c82bf6fee2de0c271f 100644
 --- a/alvr/server_core/src/lib.rs
 +++ b/alvr/server_core/src/lib.rs
 @@ -102,7 +102,9 @@ pub enum ServerCoreEvent {
@@ -6710,6 +7747,26 @@ index 54e92554b18f9dd67ce3cdd5dc6fc142f9ef645f..be53e071cd7ee38a308aa3bca8ef486e
              }
  
              if let Some(stats) = &mut *self.connection_context.statistics_manager.write() {
+@@ -482,12 +506,19 @@ impl ServerCoreContext {
+ 
+         let pair = {
+             let session_manager_lock = SESSION_MANAGER.read();
++            let pws2_cap_mbps = self
++                .connection_context
++                .dfe
++                .lock()
++                .stream
++                .map(|s| s.cap_mbps);
+             self.connection_context
+                 .bitrate_manager
+                 .lock()
+                 .get_encoder_params(&crate::bitrate::effective_bitrate_config(
+                     &session_manager_lock.settings().video.bitrate,
+                     session_manager_lock.settings().video.preferred_codec,
++                    pws2_cap_mbps,
+                 ))
+         };
+ 
 diff --git a/alvr/server_core/src/sockets.rs b/alvr/server_core/src/sockets.rs
 index 4dd7bca0475063f788fb9b5735dd0c0af24a7782..a8b861164ea18283f6be1302b02eb797e55debc6 100644
 --- a/alvr/server_core/src/sockets.rs
@@ -7544,7 +8601,7 @@ index 41a924e4c3b3f6a8ebdb039ff83e8cb87273fe4d..7de859db732735a71a000e76d65fb677
              GetDynamicEncoderParams = Some(get_dynamic_encoder_params);
              ReportComposed = Some(report_composed);
 diff --git a/alvr/session/src/beta.rs b/alvr/session/src/beta.rs
-index bd90ae8ddae5321669eaa18b856edd17ca071d05..fbc9015427869ab19c8a5c368d0f1c5776a39df9 100644
+index bd90ae8ddae5321669eaa18b856edd17ca071d05..a39db720384cb05791cb0f3e6142de01602aba40 100644
 --- a/alvr/session/src/beta.rs
 +++ b/alvr/session/src/beta.rs
 @@ -6,12 +6,50 @@
@@ -7726,7 +8783,7 @@ index bd90ae8ddae5321669eaa18b856edd17ca071d05..fbc9015427869ab19c8a5c368d0f1c57
 +    if dfe {
 +        p = dfe_profile(p, 800);
 +        p.name = PICO_WIFI_4K_DFE;
-+        p.subtitle = "3840x3840 expanded per eye, CDF 5/3 4:4:4 Light DFE. 800 Mbps IP wire cap, 90 Hz requested, not measured FPS. Opt in to gaze on the headset only, over trusted private Wi-Fi.";
++        p.subtitle = "3840x3840 expanded per eye, CDF 5/3 4:4:4 Light DFE. Starts at an 800 Mbps IP wire cap; 90 Hz requested, not measured FPS. Adjust the fixed cap in Settings; changing it reconnects. Opt in to gaze on the headset only, over trusted private Wi-Fi.";
 +        p.menu = Some(MenuProfile {
 +            label: "PICO 4K DFE",
 +            help: "3840x3840/eye; 800 Mbps IP cap. 90 Hz target, not measured.\nApply to share eye direction with this PC on trusted Wi-Fi.",
@@ -7742,7 +8799,7 @@ index bd90ae8ddae5321669eaa18b856edd17ca071d05..fbc9015427869ab19c8a5c368d0f1c57
 +    for (i, cap) in [500, 650, 800].into_iter().enumerate() {
 +        let mut p = dfe_profile(pico_wifi(true), cap);
 +        p.name = DFE_PROFILES[i];
-+        p.subtitle = "Opt in on the headset. Gaze direction goes only to the selected PC over trusted private Wi-Fi (not encrypted). IP wire cap including protection; no measured FPS claim.";
++        p.subtitle = "Opt in on the headset. Gaze direction goes only to the selected PC over trusted private Wi-Fi (not encrypted). Adjust the fixed IP wire cap in Settings; changing it reconnects. No measured FPS claim.";
 +        p.menu = Some(MenuProfile {
 +            label: ["DFE 500", "DFE 650", "DFE 800"][i],
 +            help: "Apply to share eye direction with this PC on trusted Wi-Fi.\nSwitch to static to stop. Refusing permission keeps video on.",
@@ -7921,7 +8978,7 @@ index 910532dd9223f41246016ef583b0d944a86a2d33..65b1a02bc3cf745b4166021b7dbe62f7
 +    }
 +}
 diff --git a/alvr/session/src/headset_settings.rs b/alvr/session/src/headset_settings.rs
-index 63ae0bd1dc5407d8262fe72bd08fa25fdf478aaf..828fe566aaa162a2b1de98fb2a08733e58a00017 100644
+index 63ae0bd1dc5407d8262fe72bd08fa25fdf478aaf..01ac993c47faa9f9908026c9d919d6eed2f7a238 100644
 --- a/alvr/session/src/headset_settings.rs
 +++ b/alvr/session/src/headset_settings.rs
 @@ -3,7 +3,7 @@
@@ -7933,18 +8990,21 @@ index 63ae0bd1dc5407d8262fe72bd08fa25fdf478aaf..828fe566aaa162a2b1de98fb2a08733e
      settings::{BitrateMode, CodecType, FrameSize, Settings},
  };
  use serde::{Deserialize, Serialize};
-@@ -13,9 +13,7 @@ use serde_json as json;
+@@ -12,10 +12,9 @@ use serde_json as json;
+ /// Highest bitrate any control offers (the schema sliders, the dashboard and the headset menu).
  /// It is a ceiling, not a sustainable rate: measured ADB forwarding carries about 2.5 Gbit/s.
  pub const MAX_BITRATE_MBPS: u64 = 4000;
- pub const BITRATE_MBPS: (u64, u64, u64) = (100, MAX_BITRATE_MBPS, 50);
+-pub const BITRATE_MBPS: (u64, u64, u64) = (100, MAX_BITRATE_MBPS, 50);
 -/// The dashboard's stream scales up to 120 %. Above 100 % shows more detail (the lens magnifies
 -/// the panel centre) for more headset decode work; 110 % is the largest that holds 120 Hz in
 -/// SteamVR Home. The full-size Godlike stream is set through its profile.
++pub const MIN_BITRATE_MBPS: u64 = 100;
++pub const BITRATE_MBPS: (u64, u64, u64) = (MIN_BITRATE_MBPS, MAX_BITRATE_MBPS, 50);
 +/// Legacy Quest percentage ranges; existing requests and their meaning are unchanged.
  pub const STREAM_PERCENT: (u32, u32, u32) = (50, 120, 10);
  /// Matches the dashboard's game render scales. The PC filters the render down to the stream size,
  /// so this costs PC GPU time only.
-@@ -28,9 +26,9 @@ pub struct HeadsetSettingsRequest {
+@@ -28,9 +27,9 @@ pub struct HeadsetSettingsRequest {
      pub refresh_hz: Option<f32>,
      pub bitrate_mbps: Option<u64>,
      pub chroma_444: Option<bool>,
@@ -7956,7 +9016,7 @@ index 63ae0bd1dc5407d8262fe72bd08fa25fdf478aaf..828fe566aaa162a2b1de98fb2a08733e
      pub render_percent: Option<u32>,
      /// A `beta::headset_profiles()` name. When set, the profile replaces every other field.
      #[serde(default)]
-@@ -59,15 +57,43 @@ pub fn panel_percent_size(percent: u32) -> (u32, u32) {
+@@ -59,15 +58,43 @@ pub fn panel_percent_size(percent: u32) -> (u32, u32) {
      crate::beta::render_scale_size(percent)
  }
  
@@ -8008,7 +9068,7 @@ index 63ae0bd1dc5407d8262fe72bd08fa25fdf478aaf..828fe566aaa162a2b1de98fb2a08733e
  }
  
  fn check_step(name: &str, value: u64, (min, max, step): (u64, u64, u64)) -> Result<(), String> {
-@@ -78,19 +104,8 @@ fn check_step(name: &str, value: u64, (min, max, step): (u64, u64, u64)) -> Resu
+@@ -78,19 +105,8 @@ fn check_step(name: &str, value: u64, (min, max, step): (u64, u64, u64)) -> Resu
      }
  }
  
@@ -8030,7 +9090,29 @@ index 63ae0bd1dc5407d8262fe72bd08fa25fdf478aaf..828fe566aaa162a2b1de98fb2a08733e
  }
  
  /// Validates the whole request before anything is assigned, so a bad field rejects all of it.
-@@ -176,35 +191,40 @@ pub fn plan(
+@@ -137,13 +153,20 @@ pub fn plan(
+     }
+ 
+     if let Some(mbps) = request.bitrate_mbps {
+-        check_step("Bitrate", mbps, BITRATE_MBPS)?;
++        let range = if video.pyrowave.pico_dfe {
++            (MIN_BITRATE_MBPS, MAX_BITRATE_MBPS, 1)
++        } else {
++            BITRATE_MBPS
++        };
++        check_step("Bitrate", mbps, range)?;
+         if !matches!(video.bitrate.mode, BitrateMode::ConstantMbps(current) if current == mbps) {
+             plan.assignments.extend([
+                 ("video.bitrate.mode.variant".into(), "ConstantMbps".into()),
+                 ("video.bitrate.mode.ConstantMbps".into(), mbps.into()),
+             ]);
+             plan.changes.push(format!("bitrate {mbps} Mbps"));
++            // PWS2 sender and receiver keep one wire cap for the entire stream epoch.
++            plan.reconnect |= video.pyrowave.pico_dfe;
+         }
+     }
+ 
+@@ -176,35 +199,40 @@ pub fn plan(
          }
      }
  
@@ -8085,7 +9167,7 @@ index 63ae0bd1dc5407d8262fe72bd08fa25fdf478aaf..828fe566aaa162a2b1de98fb2a08733e
              plan.reconnect = true;
          }
      }
-@@ -263,8 +283,8 @@ mod tests {
+@@ -263,8 +291,8 @@ mod tests {
          assert!(matches!(s.video.bitrate.mode, BitrateMode::ConstantMbps(600)));
          assert_eq!(s.video.preferred_fps, 90.0);
          assert!(s.video.pyrowave.chroma_444);
@@ -8096,7 +9178,36 @@ index 63ae0bd1dc5407d8262fe72bd08fa25fdf478aaf..828fe566aaa162a2b1de98fb2a08733e
          // Applying the same request again changes nothing
          let again = plan(&request, &s, &[90.0, 120.0], true).unwrap();
          assert!(again.assignments.is_empty() && !again.reconnect);
-@@ -369,13 +389,34 @@ mod tests {
+@@ -297,6 +325,28 @@ mod tests {
+         assert_eq!(p.assignments[1], ("video.bitrate.mode.ConstantMbps".into(), 800.into()));
+     }
+ 
++    #[test]
++    fn dfe_bitrate_accepts_integers_and_reconnects_only_on_changes() {
++        let mut s = settings();
++        s.video.pyrowave.pico_dfe = true;
++        let request = |mbps| HeadsetSettingsRequest {
++            bitrate_mbps: Some(mbps),
++            ..Default::default()
++        };
++        let plan_for = |mbps| plan(&request(mbps), &s, &[90.], false);
++        for mbps in [100, 500, 650, 800, 1001, 1500, 2000, 4000] {
++            let p = plan_for(mbps).unwrap();
++            assert!(p.reconnect);
++            assert!(
++                matches!(apply(&p.assignments).video.bitrate.mode, BitrateMode::ConstantMbps(value) if value == mbps)
++            );
++        }
++        let p = plan_for(1000).unwrap();
++        assert!(p.assignments.is_empty() && !p.reconnect);
++        assert!(plan_for(99).is_err());
++        assert!(plan_for(4001).is_err());
++    }
++
+     #[test]
+     fn refresh_must_be_client_confirmed_and_reconnects() {
+         let s = settings();
+@@ -369,13 +419,34 @@ mod tests {
              "video.emulated_headset_view_resolution.Absolute.height.content".into(),
              h.into()
          )));
@@ -8139,10 +9250,10 @@ index 63ae0bd1dc5407d8262fe72bd08fa25fdf478aaf..828fe566aaa162a2b1de98fb2a08733e
  
      #[test]
 diff --git a/alvr/session/src/settings.rs b/alvr/session/src/settings.rs
-index facc771776af0117be63ba2f26c18f83ff9fdbbd..bb234aeba2038dda25f74b0ed3e171f4bd599d80 100644
+index facc771776af0117be63ba2f26c18f83ff9fdbbd..57d02917d436f19e8b62b55f9d8a48d22d5764a7 100644
 --- a/alvr/session/src/settings.rs
 +++ b/alvr/session/src/settings.rs
-@@ -669,8 +669,19 @@ pub enum PyroWaveFoveationProfile {
+@@ -669,8 +669,25 @@ pub enum PyroWaveFoveationProfile {
      Strong = 2,
  }
  
@@ -8151,7 +9262,13 @@ index facc771776af0117be63ba2f26c18f83ff9fdbbd..bb234aeba2038dda25f74b0ed3e171f4
  #[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq, Debug)]
  pub struct PyroWaveConfig {
 +    #[serde(default)]
-+    #[schema(flag = "steamvr-restart", strings(display_name = "PICO dynamic gaze (trusted Wi-Fi only)"))]
++    #[schema(
++        flag = "steamvr-restart",
++        strings(
++            display_name = "PICO dynamic gaze (trusted Wi-Fi only)",
++            help = "Requires Constant bitrate (100–4000 Mbps), matching PWS2, 4:4:4 Light at 90 Hz. The bitrate is an IP wire cap including protection. Changing it reconnects the stream; higher caps may exceed Wi-Fi capacity."
++        )
++    )]
 +    pub pico_dfe: bool,
 +    #[serde(default)]
 +    #[schema(flag = "steamvr-restart")]
@@ -8162,7 +9279,7 @@ index facc771776af0117be63ba2f26c18f83ff9fdbbd..bb234aeba2038dda25f74b0ed3e171f4
      #[serde(default)]
      #[schema(strings(display_name = "Light peripheral encoding (experimental)", help = "Compresses the outer edges of each eye's image and keeps the middle, which both eyes see, at full resolution. Reduces encoded pixels; reconstructed view stays full size. Quest 3 matched client required. Compare quality and pacing; restart SteamVR. Off preserves full-frame encoding."))]
      #[schema(flag = "steamvr-restart")]
-@@ -1015,17 +1026,19 @@ pub struct VideoConfig {
+@@ -1015,17 +1032,19 @@ pub struct VideoConfig {
      pub mediacodec_extra_options: Vec<(String, MediacodecProperty)>,
  
      #[schema(strings(
@@ -8184,7 +9301,7 @@ index facc771776af0117be63ba2f26c18f83ff9fdbbd..bb234aeba2038dda25f74b0ed3e171f4
      pub emulated_headset_view_resolution: FrameSize,
  
      #[schema(strings(
-@@ -1831,9 +1844,7 @@ pub struct Settings {
+@@ -1831,9 +1850,7 @@ pub struct Settings {
  }
  
  pub fn session_settings_default() -> SettingsDefault {
@@ -8195,7 +9312,7 @@ index facc771776af0117be63ba2f26c18f83ff9fdbbd..bb234aeba2038dda25f74b0ed3e171f4
      let view_resolution = |width: u32, height: u32| FrameSizeDefault {
          variant: FrameSizeDefaultVariant::Absolute,
          Scale: 1.0,
-@@ -1910,16 +1921,16 @@ pub fn session_settings_default() -> SettingsDefault {
+@@ -1910,16 +1927,16 @@ pub fn session_settings_default() -> SettingsDefault {
                  },
              },
              adapter_index: 0,
@@ -8215,7 +9332,7 @@ index facc771776af0117be63ba2f26c18f83ff9fdbbd..bb234aeba2038dda25f74b0ed3e171f4
                      Adaptive: BitrateModeAdaptiveDefault {
                          gui_collapsed: true,
                          saturation_multiplier: 0.95,
-@@ -1967,10 +1978,13 @@ pub fn session_settings_default() -> SettingsDefault {
+@@ -1967,10 +1984,13 @@ pub fn session_settings_default() -> SettingsDefault {
              },
              pyrowave: PyroWaveConfigDefault {
                  light_foveated_encoding: false,
@@ -8230,7 +9347,7 @@ index facc771776af0117be63ba2f26c18f83ff9fdbbd..bb234aeba2038dda25f74b0ed3e171f4
                  transport: PyroWaveTransportDefault {
                      variant: PyroWaveTransportDefaultVariant::Udp,
                  },
-@@ -1984,8 +1998,8 @@ pub fn session_settings_default() -> SettingsDefault {
+@@ -1984,8 +2004,8 @@ pub fn session_settings_default() -> SettingsDefault {
                      variant: RenderDownsampleFilterDefaultVariant::Lanczos,
                  },
                  quest3_240hz_display_scaling: false,
@@ -8241,7 +9358,7 @@ index facc771776af0117be63ba2f26c18f83ff9fdbbd..bb234aeba2038dda25f74b0ed3e171f4
                  wired_video_connections: 4,
                  sharpening: 30,
                  sharpening_location: SharpeningLocationDefault {
-@@ -2014,7 +2028,7 @@ pub fn session_settings_default() -> SettingsDefault {
+@@ -2014,7 +2034,7 @@ pub fn session_settings_default() -> SettingsDefault {
                  encoding_gamma: 1.0,
                  server_overrides_encoding_gamma: false,
                  enable_hdr: false,
@@ -8250,7 +9367,7 @@ index facc771776af0117be63ba2f26c18f83ff9fdbbd..bb234aeba2038dda25f74b0ed3e171f4
                  force_hdr_srgb_correction: false,
                  clamp_hdr_extended_range: false,
                  nvenc: NvencConfigDefault {
-@@ -2373,10 +2387,10 @@ pub fn session_settings_default() -> SettingsDefault {
+@@ -2373,10 +2393,10 @@ pub fn session_settings_default() -> SettingsDefault {
                  },
              },
              wired_client_type: ClientFlavorDefault {

@@ -3,7 +3,7 @@ import struct
 
 import pytest
 
-from tools.pico.roi_probe import frames_from_wave, large_cases, largest_block
+from tools.pico.roi_probe import frames_from_wave, high_rate_cases, large_cases, largest_block
 
 
 def test_probe_sizes_and_caps_are_explicit():
@@ -21,7 +21,19 @@ def test_probe_sizes_and_caps_are_explicit():
         if case["expanded"] is not None:
             w, h = case["size"]
             assert w % 64 == h % 32 == 0
+            assert case["cap_mbps"] == 800
             assert case["cap_bytes"] < 780_000_000 // 720
+
+
+def test_high_rate_probe_includes_unchanged_baseline_and_exact_4k_dfe_caps():
+    cases = high_rate_cases()
+    assert len(cases) == len({c["name"] for c in cases}) == 6
+    assert {(c["cap_mbps"], c["protection"]): c["cap_bytes"] for c in cases} == {
+        (800, "Off"): 1_028_080, (800, "XorK4"): 821_600,
+        (1200, "Off"): 1_554_960, (1200, "XorK4"): 1_244_528,
+        (2000, "Off"): 2_610_144, (2000, "XorK4"): 2_087_536,
+    }
+    assert all(c["expanded"] == [3840, 3840] and c["size"] == [7168, 3584] for c in cases)
 
 
 def test_probe_reads_high_24bit_block_index_and_rejects_oversize(tmp_path):
