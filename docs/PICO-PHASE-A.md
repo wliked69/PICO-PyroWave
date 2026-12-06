@@ -73,17 +73,25 @@ python tools/pico/build_pico.py build   # both APK and streamer ZIP; --client or
 - **P4PW_INTEROP**: require the Vulkan device actually used by PyroWave to match the D3D11
   adapter LUID and primary node. Query the production R8 NT-texture usage, then import all three
   planes. The CPU-fence tier does not require an unused imported timeline semaphore. The log gives
-  match, GPU model, driver, import and sync mode, never the LUID. A failed signal, event setup or
-  250 ms completion check poisons this encoder; no subsequent planar write or Vulkan read is
-  accepted until the streamer tears down that generation. Do not treat a missing GPU log as a match.
+  match, GPU model, driver, import and sync mode, never the LUID. A 250 ms event timeout only
+  triggers another check while D3D11 is healthy. The CPU waits up to 10 s on each of the first
+  five fenced frames of a new encoder, then up to 3 s per frame. Vulkan cannot read the planes
+  before the fence reaches the current frame's value. Successful slow waits log
+  `slow_fence_wait_ms` with `recovered=true`.
+  A failed signal/event setup/wait, device removal (`GetDeviceRemovedReason() != S_OK` or
+  `UINT64_MAX`), or a fence still incomplete after the full budget logs `stopped` and `wait_ms`.
+  After that no planar write or Vulkan read is accepted until stream teardown. Do not treat a
+  missing GPU log as a match.
 
 ## Acceptance boundary and next run
 
 Offline coverage includes profile defaults and colour, Swan identification and negative cases,
 refresh refusal/observed cadence, controller mappings, per-lease 4:4:4 reconfiguration, full
-patch hunk counts and local tool pins. Host Rust unit tests use the streamer's shipped OpenVR DLL on
-PATH to load the test binary, not to start SteamVR. APK metadata, ELF segments and packaging are
-checked on the actual output rather than inferred from build flags.
+patch hunk counts and local tool pins. The native fence-policy test uses a fake clock and device
+to exercise slow completion, device loss and the wait budgets without SteamVR. Host Rust unit
+tests use the streamer's shipped OpenVR DLL on PATH to load the test binary, not to start SteamVR.
+APK metadata, ELF segments and packaging are checked on the actual output rather than inferred
+from build flags.
 
 Local offline run (December 5): 192 pytest tests plus 108 subtests passed. Across 14 Rust
 library/binary test targets, 210 passed and none failed; the two ignored entries are the Windows

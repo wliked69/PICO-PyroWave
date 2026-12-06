@@ -175,6 +175,28 @@ size-dependent reduction of the configured wire cap is required to negotiate the
   the actual receive-buffer grant; an OS limit or Wi-Fi congestion can still reduce throughput.
   PWS2 retains its separate IP budget, deadlines and memory limits.
 
+### D3D11 fences during 4K/Max startup
+
+On the RX 9070 XT, 4096 × 4096 per-eye Light DFE (7680 × 3840 coded 4:4:4) left the
+headset at `Waiting for statistics` after both the encoder and decoder reported ready. The host
+logged `wait=258` and `removed_reason=00000000`: its old 250 ms deadline stopped the
+encoder even though D3D11 did not report device removal. Win32's
+[`WAIT_TIMEOUT`](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-waitforsingleobject#return-value)
+describes the wait, not the device state.
+
+The server now checks the fence value and device status after each wake or 250 ms slice.
+Each of the first five fenced frames of a new encoder has a 10 s wait budget; later frames
+have 3 s. Even a signaled event does not permit Vulkan to read the planes until the current
+fence value is reached and D3D11 reports `S_OK`. A
+`[P4PW_INTEROP] slow_fence_wait_ms=... frame=... recovered=true` line in `vrserver.txt`
+marks a recovered stall, not a stop. A failed signal, event registration or wait, device removal
+or `UINT64_MAX`, or a fence still incomplete at the deadline stops that encoder generation.
+The stop log includes `wait_ms` (elapsed CPU event wait), the raw wait result and device-removal
+reason. Restart the stream after a stop.
+This protects the handoff from a false permanent stop; it does not undo missed display deadlines.
+No APK, packet-format or adapter-match change is needed. Live confirmation of this fix is separate
+from the synthetic host tests.
+
 ### Reproduce the high-resolution host check
 
 After the ordered offline gates and paired build above, with SteamVR closed:

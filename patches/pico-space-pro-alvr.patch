@@ -8218,6 +8218,61 @@ index ae6d9c5fdb0b24ddb2f103a9ef77b592bc4739e6..f2613328f49091b7404f184744c8b56c
          ID3D11Texture2D* pTexture[][2],
          vr::VRTextureBounds_t bounds[][2],
          vr::HmdMatrix34_t poses[],
+diff --git a/alvr/server_openvr/cpp/platform/win32/PyroWaveFenceWait.h b/alvr/server_openvr/cpp/platform/win32/PyroWaveFenceWait.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..7e81be15ef1d055307e9fea1dd53d1cdeab3a041
+--- /dev/null
++++ b/alvr/server_openvr/cpp/platform/win32/PyroWaveFenceWait.h
+@@ -0,0 +1,49 @@
++#pragma once
++
++#include <algorithm>
++#include <chrono>
++#include <cstdint>
++
++namespace p4pw {
++inline constexpr std::chrono::milliseconds FencePollInterval{250};
++
++enum class FenceWaitStatus { Complete, WaitFailed, DeviceLost, TimedOut };
++
++struct FencePollResult {
++    bool waitOk; // Both an event wake and a slice timeout are valid observations.
++    std::uint64_t completed;
++    bool deviceHealthy;
++};
++
++struct FenceWaitResult {
++    FenceWaitStatus status;
++    std::chrono::milliseconds elapsed;
++};
++
++// poll waits for at most the requested slice, then samples the fence and device.
++// now is monotonic; do not count requested slices as elapsed wall time.
++template <typename Now, typename Poll>
++FenceWaitResult WaitForFence(std::uint64_t value, Now now, Poll poll) {
++    using namespace std::chrono;
++    const auto start = now();
++    // The fence value is the 1-based frame attempt for this encoder, not the number sent.
++    const auto deadline = start + (value <= 5 ? milliseconds{10000} : milliseconds{3000});
++    auto observed = start;
++    for (;;) {
++        const auto slice = (std::min)(FencePollInterval, ceil<milliseconds>(deadline - observed));
++        const auto sample = poll(slice);
++        observed = now();
++        const auto elapsed = duration_cast<milliseconds>(observed - start);
++        if (!sample.waitOk)
++            return {FenceWaitStatus::WaitFailed, elapsed};
++        if (!sample.deviceHealthy || sample.completed == UINT64_MAX)
++            return {FenceWaitStatus::DeviceLost, elapsed};
++        // Completion can race a timeout, and an auto-reset event may still carry a wake
++        // from the preceding frame. Only the fence value can authorize the Vulkan read.
++        if (sample.completed >= value)
++            return {FenceWaitStatus::Complete, elapsed};
++        if (observed >= deadline)
++            return {FenceWaitStatus::TimedOut, elapsed};
++    }
++}
++} // namespace p4pw
 diff --git a/alvr/server_openvr/cpp/platform/win32/VideoEncoder.h b/alvr/server_openvr/cpp/platform/win32/VideoEncoder.h
 index 81e4ec50704c74cd35dfd8c86263697619cf58d7..564ced1996323c8435cdd88edc1b20aeb707772a 100644
 --- a/alvr/server_openvr/cpp/platform/win32/VideoEncoder.h
@@ -8244,10 +8299,27 @@ index 81e4ec50704c74cd35dfd8c86263697619cf58d7..564ced1996323c8435cdd88edc1b20ae
      virtual void Transmit(
          ID3D11Texture2D* pTexture,
 diff --git a/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.cpp b/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.cpp
-index c01916f4ba6707762edc21b21e4312aabc7fae45..c2c42b77ba415d6ee9c1f1271ebc90bd12b087fa 100644
+index c01916f4ba6707762edc21b21e4312aabc7fae45..a8a6973ee617f9b98e054b32cb5fa4df3de0f6d4 100644
 --- a/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.cpp
 +++ b/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.cpp
-@@ -51,14 +51,22 @@ VideoEncoderPyroWave::VideoEncoderPyroWave(
+@@ -2,6 +2,8 @@
+ 
+ #include "VideoEncoderPyroWave.h"
+ 
++#include "PyroWaveFenceWait.h"
++
+ #include "alvr_server/BitstreamTap.h"
+ #include "alvr_server/Logger.h"
+ #include "alvr_server/Settings.h"
+@@ -11,6 +13,7 @@
+ 
+ #include <dxgi1_2.h>
+ 
++#include <chrono>
+ #include <cstdio>
+ #include <cmath>
+ #include <cstring>
+@@ -51,14 +54,22 @@ VideoEncoderPyroWave::VideoEncoderPyroWave(
  
  VideoEncoderPyroWave::~VideoEncoderPyroWave() { Shutdown(); }
  
@@ -8271,7 +8343,7 @@ index c01916f4ba6707762edc21b21e4312aabc7fae45..c2c42b77ba415d6ee9c1f1271ebc90bd
      Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDevice;
      OK_OR_THROW(QUERY(m_pD3DRender->GetDevice(), dxgiDevice.GetAddressOf()), L"No IDXGIDevice.");
      Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
-@@ -78,24 +86,77 @@ void VideoEncoderPyroWave::Initialize() {
+@@ -78,24 +89,77 @@ void VideoEncoderPyroWave::Initialize() {
      }
  
      static_assert(sizeof(LUID) == sizeof(pyrowave_luid), "LUID size mismatch");
@@ -8355,7 +8427,7 @@ index c01916f4ba6707762edc21b21e4312aabc7fae45..c2c42b77ba415d6ee9c1f1271ebc90bd
          Microsoft::WRL::ComPtr<IDXGIResource1> resource;
          OK_OR_THROW(
              QUERY(m_planes[i].Get(), resource.GetAddressOf()), L"Plane is not shareable."
-@@ -106,9 +167,6 @@ void VideoEncoderPyroWave::Initialize() {
+@@ -106,9 +170,6 @@ void VideoEncoderPyroWave::Initialize() {
              L"Failed to create a shared handle for a YCbCr plane."
          );
  
@@ -8365,7 +8437,7 @@ index c01916f4ba6707762edc21b21e4312aabc7fae45..c2c42b77ba415d6ee9c1f1271ebc90bd
          VkImageCreateInfo imageInfo = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
          imageInfo.imageType = VK_IMAGE_TYPE_2D;
          imageInfo.extent = { desc.Width, desc.Height, 1u };
-@@ -118,13 +176,12 @@ void VideoEncoderPyroWave::Initialize() {
+@@ -118,13 +179,12 @@ void VideoEncoderPyroWave::Initialize() {
          imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
          imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
          imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
@@ -8381,7 +8453,7 @@ index c01916f4ba6707762edc21b21e4312aabc7fae45..c2c42b77ba415d6ee9c1f1271ebc90bd
          importInfo.image_create_info = &imageInfo;
          PYRO_OR_THROW(pyrowave_image_create(&importInfo, &m_pyroImages[i]));
  
-@@ -135,6 +192,9 @@ void VideoEncoderPyroWave::Initialize() {
+@@ -135,6 +195,9 @@ void VideoEncoderPyroWave::Initialize() {
          ));
      }
  
@@ -8391,7 +8463,7 @@ index c01916f4ba6707762edc21b21e4312aabc7fae45..c2c42b77ba415d6ee9c1f1271ebc90bd
      pyrowave_encoder_create_info encoderInfo = {};
      encoderInfo.device = m_pyroDevice;
      encoderInfo.width = m_renderWidth;
-@@ -227,8 +287,8 @@ void VideoEncoderPyroWave::Initialize() {
+@@ -227,8 +290,8 @@ void VideoEncoderPyroWave::Initialize() {
          Warn("[PYROWAVE] dump trigger directory %s\n", m_dumpTriggerDir.c_str());
      }
  
@@ -8402,22 +8474,78 @@ index c01916f4ba6707762edc21b21e4312aabc7fae45..c2c42b77ba415d6ee9c1f1271ebc90bd
  
      // Warn(): informational, so it goes to SteamVR's driver log (vrserver.txt) without the
      // message box ALVR raises for every Error(); genuine failures below stay Error().
-@@ -243,6 +303,14 @@ void VideoEncoderPyroWave::Initialize() {
+@@ -243,6 +306,70 @@ void VideoEncoderPyroWave::Initialize() {
           m_renderHeight, Chroma444() ? "4:4:4" : "4:2:0");
  }
  
-+void VideoEncoderPyroWave::FailInterop(const char* operation, HRESULT result, DWORD wait) {
++void VideoEncoderPyroWave::FailInterop(
++    const char* operation, HRESULT result, DWORD wait, uint64_t waitMs, HRESULT removedReason
++) {
 +    // Latch once, before returning to CEncoder::Run. No Vulkan read has been submitted for
 +    // this frame. Do not reuse the event/planes; normal streamer teardown owns their release.
 +    m_interopFailed.store(true);
-+    Error("[P4PW_INTEROP] stopped=%s hr=%08lx wait=%lu removed_reason=%08lx; restart stream\n",
-+          operation, result, wait, m_device5->GetDeviceRemovedReason());
++    Error("[P4PW_INTEROP] stopped=%s hr=%08lx wait=%lu removed_reason=%08lx "
++          "wait_ms=%llu frame=%llu; restart stream\n",
++          operation, static_cast<unsigned long>(result), wait,
++          static_cast<unsigned long>(removedReason), static_cast<unsigned long long>(waitMs),
++          static_cast<unsigned long long>(m_fenceValue));
++}
++
++bool VideoEncoderPyroWave::WaitForPlanes() {
++    HRESULT hr = m_context4->Signal(m_fence.Get(), ++m_fenceValue);
++    if (FAILED(hr)) {
++        FailInterop("Signal", hr, 0, 0, m_device5->GetDeviceRemovedReason());
++        return false;
++    }
++    m_pD3DRender->GetContext()->Flush();
++    // Register once per frame; a slice timeout doesn't cancel the event registration.
++    hr = m_fence->SetEventOnCompletion(m_fenceValue, m_fenceEvent);
++    if (FAILED(hr)) {
++        FailInterop("SetEventOnCompletion", hr, 0, 0, m_device5->GetDeviceRemovedReason());
++        return false;
++    }
++
++    DWORD wait = WAIT_FAILED;
++    HRESULT removedReason = S_OK;
++    bool hadTimeout = false;
++    const auto result = p4pw::WaitForFence(
++        m_fenceValue, std::chrono::steady_clock::now, [&](std::chrono::milliseconds slice) {
++            wait = WaitForSingleObject(m_fenceEvent, static_cast<DWORD>(slice.count()));
++            const bool waitOk = wait == WAIT_OBJECT_0 || wait == WAIT_TIMEOUT;
++            if (!waitOk)
++                hr = wait == WAIT_FAILED ? HRESULT_FROM_WIN32(GetLastError()) : E_UNEXPECTED;
++            hadTimeout |= wait == WAIT_TIMEOUT;
++            const UINT64 completed = waitOk ? m_fence->GetCompletedValue() : 0;
++            removedReason = m_device5->GetDeviceRemovedReason();
++            return p4pw::FencePollResult{waitOk, completed, removedReason == S_OK};
++        });
++    const auto waitMs = static_cast<uint64_t>(result.elapsed.count());
++    using p4pw::FenceWaitStatus;
++    switch (result.status) {
++    case FenceWaitStatus::Complete:
++        if (hadTimeout || result.elapsed >= p4pw::FencePollInterval) {
++            Warn("[P4PW_INTEROP] slow_fence_wait_ms=%llu frame=%llu recovered=true\n",
++                 static_cast<unsigned long long>(waitMs), static_cast<unsigned long long>(m_fenceValue));
++        }
++        return true;
++    case FenceWaitStatus::WaitFailed:
++        FailInterop("fence wait", hr, wait, waitMs, removedReason);
++        break;
++    case FenceWaitStatus::DeviceLost:
++        FailInterop("fence device lost", removedReason == S_OK ? DXGI_ERROR_DEVICE_REMOVED : removedReason,
++                    wait, waitMs, removedReason);
++        break;
++    case FenceWaitStatus::TimedOut:
++        FailInterop("fence timeout", HRESULT_FROM_WIN32(ERROR_TIMEOUT), wait, waitMs, removedReason);
++        break;
++    }
++    return false;
 +}
 +
  void VideoEncoderPyroWave::Shutdown() {
      BitstreamTap::Stop();
  
-@@ -485,6 +553,7 @@ void VideoEncoderPyroWave::Transmit(
+@@ -485,6 +612,7 @@ void VideoEncoderPyroWave::Transmit(
      // pTexture is deliberately unused: FrameRender has already rendered the three YCbCr planes
      // this encoder imported, as part of the same frame's render.
  
@@ -8425,7 +8553,7 @@ index c01916f4ba6707762edc21b21e4312aabc7fae45..c2c42b77ba415d6ee9c1f1271ebc90bd
      auto params = GetDynamicEncoderParams();
      if (params.updated) {
          m_bitrateBps = params.bitrate_bps;
-@@ -500,7 +569,9 @@ void VideoEncoderPyroWave::Transmit(
+@@ -500,31 +628,22 @@ void VideoEncoderPyroWave::Transmit(
  
      // The codec takes a word-aligned byte cap. Check the serialized frame below as well;
      // never truncate a codec frame to satisfy the transport or bitrate budget.
@@ -8436,30 +8564,24 @@ index c01916f4ba6707762edc21b21e4312aabc7fae45..c2c42b77ba415d6ee9c1f1271ebc90bd
      pyrowave_rate_control rateControl = {};
      rateControl.maximum_bitstream_size = frameByteBudget & ~size_t(3);
      if (rateControl.maximum_bitstream_size == 0) return;
-@@ -510,21 +581,24 @@ void VideoEncoderPyroWave::Transmit(
-     // Order the D3D11 render before the Vulkan read. A shared fence imported as a timeline
-     // semaphore would avoid the CPU round trip; this is the simpler correct version, and the
-     // encode itself is ~0.25 ms so the wait dominates neither.
+ 
+     uint64_t ticks[TimingStages + 1] = { QpcNow() };
+ 
+-    // Order the D3D11 render before the Vulkan read. A shared fence imported as a timeline
+-    // semaphore would avoid the CPU round trip; this is the simpler correct version, and the
+-    // encode itself is ~0.25 ms so the wait dominates neither.
 -    if (FAILED(m_context4->Signal(m_fence.Get(), ++m_fenceValue))) {
 -        Error("[PYROWAVE] fence signal failed\n");
 -        return;
 -    }
-+    HRESULT hr = m_context4->Signal(m_fence.Get(), ++m_fenceValue);
-+    if (FAILED(hr)) { FailInterop("Signal", hr, 0); return; }
-     m_pD3DRender->GetContext()->Flush();
+-    m_pD3DRender->GetContext()->Flush();
 -    if (FAILED(m_fence->SetEventOnCompletion(m_fenceValue, m_fenceEvent))) {
 -        Error("[PYROWAVE] SetEventOnCompletion failed\n");
-+    hr = m_fence->SetEventOnCompletion(m_fenceValue, m_fenceEvent);
-+    if (FAILED(hr)) { FailInterop("SetEventOnCompletion", hr, 0); return; }
-+    constexpr DWORD fenceTimeoutMs = 250;
-+    const DWORD wait = WaitForSingleObject(m_fenceEvent, fenceTimeoutMs);
-+    const HRESULT waitError = wait == WAIT_FAILED ? HRESULT_FROM_WIN32(GetLastError()) : E_FAIL;
-+    const UINT64 completed = m_fence->GetCompletedValue();
-+    if (wait != WAIT_OBJECT_0 || completed == UINT64_MAX || completed < m_fenceValue) {
-+        FailInterop("fence completion", waitError, wait);
-         return;
-     }
+-        return;
+-    }
 -    WaitForSingleObject(m_fenceEvent, INFINITE);
++    // The CPU fence orders the D3D11 writes before Vulkan can acquire the shared planes.
++    if (!WaitForPlanes()) return;
      ticks[1] = QpcNow();
  
 -    if (!m_dumpTriggerDir.empty() && (m_frameCount % 8) == 0)
@@ -8470,7 +8592,7 @@ index c01916f4ba6707762edc21b21e4312aabc7fae45..c2c42b77ba415d6ee9c1f1271ebc90bd
          (m_frameCount - m_dumpFrame) % m_dumpEvery == 0) {
          m_dumpTimestampNs = targetTimestampNs;
          DumpPlanes();
-@@ -547,9 +621,13 @@ void VideoEncoderPyroWave::Transmit(
+@@ -547,9 +666,13 @@ void VideoEncoderPyroWave::Transmit(
      acquire.num_images = 3;
      pyrowave_gpu_sync_operation release = acquire;
  
@@ -8487,7 +8609,7 @@ index c01916f4ba6707762edc21b21e4312aabc7fae45..c2c42b77ba415d6ee9c1f1271ebc90bd
      if (encoded != PYROWAVE_SUCCESS) {
          Error("[PYROWAVE] encode failed: %d\n", (int)encoded);
          return;
-@@ -558,6 +636,9 @@ void VideoEncoderPyroWave::Transmit(
+@@ -558,6 +681,9 @@ void VideoEncoderPyroWave::Transmit(
  
      // packet_boundary is advisory: a single PyroWave block may exceed it. Produce a
      // complete codec frame first; transport fragmentation must be independent of blocks.
@@ -8497,7 +8619,7 @@ index c01916f4ba6707762edc21b21e4312aabc7fae45..c2c42b77ba415d6ee9c1f1271ebc90bd
      const size_t packetBoundary = m_bitstream.size();
      size_t numPackets = 0;
      if (pyrowave_encoder_compute_num_packets(m_pyroEncoder, packetBoundary, &numPackets)
-@@ -583,7 +664,7 @@ void VideoEncoderPyroWave::Transmit(
+@@ -583,7 +709,7 @@ void VideoEncoderPyroWave::Transmit(
      if (outPackets != 1 || packets[0].offset > m_bitstream.size()
          || packets[0].size > m_bitstream.size() - packets[0].offset
          || packets[0].size > frameByteBudget) {
@@ -8506,7 +8628,7 @@ index c01916f4ba6707762edc21b21e4312aabc7fae45..c2c42b77ba415d6ee9c1f1271ebc90bd
              outPackets, outPackets ? packets[0].size : 0, frameByteBudget);
          return;
      }
-@@ -594,18 +675,19 @@ void VideoEncoderPyroWave::Transmit(
+@@ -594,18 +720,19 @@ void VideoEncoderPyroWave::Transmit(
  
          // Straight to VideoSend: ParseFrameNals only exists to pull SPS/PPS out of an H.264 or
          // HEVC stream, and a PyroWave bitstream has neither.
@@ -8533,7 +8655,7 @@ index c01916f4ba6707762edc21b21e4312aabc7fae45..c2c42b77ba415d6ee9c1f1271ebc90bd
  
      if (m_frameCount == 0 && outPackets > 0) {
 diff --git a/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.h b/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.h
-index 6a5dfb1b35b5f684ca9ffabdb1539a32c55ff98e..ddd83d1b27b6c483945083564c9017ec77bf7e85 100644
+index 6a5dfb1b35b5f684ca9ffabdb1539a32c55ff98e..0426ff26839cdd11b80e4e760a3b0ff2335d2ff3 100644
 --- a/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.h
 +++ b/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.h
 @@ -5,6 +5,7 @@
@@ -8552,12 +8674,13 @@ index 6a5dfb1b35b5f684ca9ffabdb1539a32c55ff98e..ddd83d1b27b6c483945083564c9017ec
  
      void Transmit(
          ID3D11Texture2D* pTexture,
-@@ -56,6 +58,8 @@ private:
+@@ -56,6 +58,9 @@ private:
      Microsoft::WRL::ComPtr<ID3D11Fence> m_fence;
      HANDLE m_fenceEvent = nullptr;
      uint64_t m_fenceValue = 0;
 +    std::atomic_bool m_interopFailed{false};
-+    void FailInterop(const char* operation, HRESULT result, DWORD wait);
++    bool WaitForPlanes();
++    void FailInterop(const char* operation, HRESULT result, DWORD wait, uint64_t waitMs, HRESULT removedReason);
  
      pyrowave_device m_pyroDevice = nullptr;
      pyrowave_encoder m_pyroEncoder = nullptr;

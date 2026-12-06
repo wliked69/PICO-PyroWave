@@ -4,6 +4,21 @@ Prepared October 4, 2026, with dated updates through October 9. Read [AGENTS.md]
 first. Machine-specific state, raw captures, signing material and rollback snapshots stay outside
 this repo.
 
+## December 6: PICO D3D11 fence recovery (server only)
+
+The RX 9070 XT started the 7680 × 3840 4:4:4 encoder for 4096 × 4096 per-eye Light DFE, then
+stopped on `wait=258` with no reported device loss. A 250 ms wait is now a polling slice, not
+a fatal deadline. Each new encoder gets 10 s per frame for its first five fences, then 3 s.
+The event alone does not authorize a Vulkan read; the current fence must complete and D3D11
+must still report `S_OK`. Faults and deadline expiry still stop the encoder generation.
+
+Offline: 257 pytest tests and 109 subtests passed, including a synthetic 684 ms recovery,
+stale event wake, device loss and both total deadlines. Pinned patch replay passed; the
+PyroWave-enabled host suite passed 248 Rust tests (two ignored). The Windows-only ZIP passed
+bundle and CRC checks. No APK or driver registration changed. Next: repeat the same SteamVR
+start / 4K DFE case and confirm the first fresh frames after a `[P4PW_INTEROP]` recovery.
+See [Phase B](PICO-PHASE-B.md#d3d11-fences-during-4kmax-startup).
+
 ## December 6: PICO DFE fixed caps (host acceptance only)
 
 PWS2 now negotiates any integer cap from 100 to 4000 Mbps. An Adaptive setting is rejected
