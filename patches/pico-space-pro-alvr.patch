@@ -6746,10 +6746,18 @@ index 38d35a685b272a6ac3d0f1aa73a9d0e62729238a..4578faf216899187b8e5d50771647ab4
              let timestamp = Duration::from_millis(i);
              manager.report_frame_encoded(timestamp, Duration::from_millis(1), 1_000_000);
 diff --git a/alvr/server_core/src/connection.rs b/alvr/server_core/src/connection.rs
-index 7b74fc58251b4511cd861f43bd9dc89954a52c46..18d4bf2938b241b2cbf5e0d10d2b88f904df68dd 100644
+index 7b74fc58251b4511cd861f43bd9dc89954a52c46..1ddbfe0703c4fa1633ab59a75cc16b2a452da9e9 100644
 --- a/alvr/server_core/src/connection.rs
 +++ b/alvr/server_core/src/connection.rs
-@@ -14,18 +14,19 @@ use alvr_common::{
+@@ -2,6 +2,7 @@ use crate::{
+     bitrate::BitrateManager,
+     hand_gestures::HandGestureManager,
+     input_mapping::ButtonMappingManager,
++    pws2_send::Pws2Sender,
+     sockets::WelcomeSocket,
+     statistics::StatisticsManager,
+     tracking::{self, TrackingManager},
+@@ -14,18 +15,19 @@ use alvr_common::{
      info,
      parking_lot::{Condvar, Mutex, RwLock},
      settings_schema::Switch,
@@ -6772,7 +6780,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..18d4bf2938b241b2cbf5e0d10d2b88f9
  };
  use alvr_sockets::{
      PeerType, ProtoControlSocket, StreamSocketBuilder, CONTROL_PORT, KEEPALIVE_INTERVAL,
-@@ -51,6 +52,7 @@ const REAL_TIME_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
+@@ -51,6 +53,7 @@ const REAL_TIME_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
  const MAX_UNREAD_PACKETS: usize = 10; // Applies per stream
  
  pub struct VideoPacket {
@@ -6780,25 +6788,25 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..18d4bf2938b241b2cbf5e0d10d2b88f9
      pub header: VideoPacketHeader,
      pub payload: Vec<u8>,
  }
-@@ -163,6 +165,9 @@ impl WiredVideoSender {
+@@ -163,6 +166,7 @@ impl WiredVideoSender {
  /// retransmitted; the client decodes only frames whose slices all arrived. On Wi-Fi 6E this
  /// carried 1250-1500 Mbps where TCP queued frames for hundreds of milliseconds.
  struct UdpVideoSender {
-+    pws2: Option<StreamV2>,
-+    next_batch:Instant,
-+    wire_bytes:u64, deadline_drop:u64, codec_bytes:u64,
++    pws2: Option<Pws2Sender>,
      socket: std::net::UdpSocket,
      // send_to, not connect: on Windows a connected UDP socket fails later sends after an ICMP
      // port-unreachable, for example while the client restarts.
-@@ -182,15 +187,37 @@ struct UdpVideoSender {
+@@ -182,15 +186,39 @@ struct UdpVideoSender {
      report_start: Instant,
  }
  
 +fn pws2_send_buffer_bytes(cap_mbps: u32) -> usize {
-+    // Leave the 500/650/800 Mbps profiles alone. Above 800, allow three ms of
-+    // the additional rate, not multiple whole frames waiting in the socket.
-+    let extra_mbps = cap_mbps.min(MAX_CAP_MBPS).saturating_sub(800) as usize;
-+    ((128 << 10) + extra_mbps * 375).min(2 << 20)
++    // Allow several batches plus kernel bookkeeping, while bounding queueing
++    // well below the legacy 8 MiB socket. Pace independently of this request.
++    const FLOOR: u64 = 512 << 10;
++    const CEILING: u64 = 2 << 20;
++    let extra_mbps = cap_mbps.min(MAX_CAP_MBPS).saturating_sub(800);
++    (FLOOR + (CEILING - FLOOR) * u64::from(extra_mbps) / u64::from(MAX_CAP_MBPS - 800)) as usize
 +}
 +
  impl UdpVideoSender {
@@ -6809,7 +6817,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..18d4bf2938b241b2cbf5e0d10d2b88f9
 -        })?;
 -        // Room for a few frames, so a frame's burst of datagrams never waits on the buffer.
 -        socket2::SockRef::from(&socket).set_send_buffer_size(8 << 20)?;
-+    fn new(client_ip: IpAddr, pws2: Option<StreamV2>) -> std::io::Result<Self> {
++    fn new(client_ip: IpAddr, pws2: Option<Pws2Sender>) -> std::io::Result<Self> {
 +        let any = if client_ip.is_ipv6() {
 +            IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
 +        } else {
@@ -6817,67 +6825,34 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..18d4bf2938b241b2cbf5e0d10d2b88f9
 +        };
 +        let socket = std::net::UdpSocket::bind((any, if pws2.is_some() { 9949 } else { 0 }))?;
 +        let sock = socket2::SockRef::from(&socket);
-+        if let Some(s) = pws2 {
++        if let Some(sender) = &pws2 {
 +            socket.set_nonblocking(true)?;
-+            let requested = pws2_send_buffer_bytes(s.cap_mbps);
++            let cap_mbps = sender.cap_mbps();
++            let requested = pws2_send_buffer_bytes(cap_mbps);
 +            let set = sock.set_send_buffer_size(requested);
 +            let effective = sock.send_buffer_size().map_or(-1, |n| n as i64);
 +            info!(
-+                "[P4PW_UDP] cap_mbps={} send_buffer_requested={requested} effective={effective} set_ok={}",
-+                s.cap_mbps,
++                "[P4PW_UDP] cap_mbps={cap_mbps} send_buffer_requested={requested} effective={effective} set_ok={}",
 +                set.is_ok()
 +            );
 +        } else {
 +            sock.set_send_buffer_size(8 << 20)?;
 +        }
          Ok(Self {
-+            pws2,next_batch:Instant::now(),wire_bytes:0,deadline_drop:0,codec_bytes:0,
++            pws2,
              socket,
              target: std::net::SocketAddr::new(client_ip, alvr_packets::PYROWAVE_UDP_PORT),
              next_sequence: 1,
-@@ -207,16 +234,59 @@ impl UdpVideoSender {
-         })
+@@ -208,15 +236,26 @@ impl UdpVideoSender {
      }
  
-+    fn send_v2(&mut self, s: StreamV2, p: &VideoPacket) {
-+        use alvr_packets::pws2::{packet_plan, visit};
-+        let b = s.budget().unwrap();
-+        let rate = b.wire_cap_bps - b.reserve_bps;
-+        let service =
-+            |bytes: usize| Duration::from_nanos((bytes as u64 * 8_000_000_000).div_ceil(rate));
-+        let deadline = p.enqueued + Duration::from_micros(22_222);
-+        if let Some((critical, wire)) = packet_plan(&p.payload, &s)
-+            .filter(|(_, w)| self.next_batch.max(Instant::now()) + service(*w) <= deadline)
-+        {
-+            let mut count = 0;
-+            let mut charged = 0;
-+            let mut remaining = wire;
-+            let ok = visit(&p.payload, &s, &critical, |h, data| {
-+                if count == 0 {
-+                    if self.next_batch.max(Instant::now()) + service(remaining) > deadline {
-+                        return false;
-+                    }
-+                    self.next_batch=Instant::now();
-+                }
-+                if Instant::now()>=deadline{return false}
-+                h.write(data,&mut self.datagram);let bytes=data.len()+b.overhead;
-+                if self.socket.send_to(&self.datagram,self.target).ok()!=Some(self.datagram.len()){self.errors+=1;return false}
-+                charged+=bytes;remaining-=bytes;self.wire_bytes+=bytes as u64;count+=1;
-+                if count==32 {self.next_batch+=service(charged);count=0;charged=0}
-+                true
-+            });
-+            self.next_batch+=service(charged);
-+            if ok{self.frames+=1;self.codec_bytes+=(p.payload.len()-48) as u64}else{self.deadline_drop+=1}
-+        }else{self.deadline_drop+=1}
-+        if self.report_start.elapsed()>=Duration::from_secs(1){
-+            info!("[P4PW_FRAME] sent={} actual_wire_bytes={} codec_bytes={} deadline_or_budget_drop={} queue_drop={} send_errors={} window_ms={}",
-+                self.frames,self.wire_bytes,self.codec_bytes,self.deadline_drop,crate::dfe::QUEUE_DROPS.swap(0,std::sync::atomic::Ordering::Relaxed),self.errors,self.report_start.elapsed().as_millis());
-+            self.frames=0;self.wire_bytes=0;self.codec_bytes=0;self.deadline_drop=0;self.errors=0;self.report_start=Instant::now();
-+        }
-+    }
-+
      fn send(&mut self, packet: &VideoPacket) {
-+        if let Some(s)=self.pws2{self.send_v2(s,packet);return}
++        if let Some(sender) = &mut self.pws2 {
++            sender.send_v2(&packet.payload, packet.enqueued, |datagram| {
++                self.socket.send_to(datagram, self.target)
++            });
++            return;
++        }
          let start = Instant::now();
          let sequence = self.next_sequence;
          self.next_sequence = self.next_sequence.wrapping_add(1).max(1);
@@ -6897,7 +6872,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..18d4bf2938b241b2cbf5e0d10d2b88f9
                  len: slice.len() as u32,
                  is_idr: packet.header.is_idr,
                  sequence,
-@@ -263,9 +333,14 @@ impl UdpVideoSender {
+@@ -263,9 +302,14 @@ impl UdpVideoSender {
      }
  }
  
@@ -6915,7 +6890,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..18d4bf2938b241b2cbf5e0d10d2b88f9
  }
  
  /// Validates a headset menu request and saves it to the session, as a dashboard edit would.
-@@ -358,9 +433,36 @@ fn stream_start_settings(session: &SessionConfig) -> serde_json::Map<String, ser
+@@ -358,9 +402,36 @@ fn stream_start_settings(session: &SessionConfig) -> serde_json::Map<String, ser
      ] {
          map.insert(format!("video.{key}"), value.unwrap_or_default());
      }
@@ -6952,7 +6927,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..18d4bf2938b241b2cbf5e0d10d2b88f9
  fn changed_settings(
      before: &serde_json::Map<String, serde_json::Value>,
      after: &serde_json::Map<String, serde_json::Value>,
-@@ -586,7 +688,8 @@ pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
+@@ -586,7 +657,8 @@ pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
          dbg_connection!("handshake_loop: Try connect to wired device");
  
          let mut wired_client_ips = HashMap::new();
@@ -6962,7 +6937,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..18d4bf2938b241b2cbf5e0d10d2b88f9
              .read()
              .client_list()
              .iter()
-@@ -779,7 +882,7 @@ pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
+@@ -779,7 +851,7 @@ pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
                          Arc::clone(&lifecycle_state),
                          [(client_ip, client_hostname.clone())].into_iter().collect(),
                      ) {
@@ -6971,7 +6946,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..18d4bf2938b241b2cbf5e0d10d2b88f9
                      }
                  }
  
-@@ -840,9 +943,9 @@ fn try_connect(
+@@ -840,9 +912,9 @@ fn try_connect(
              ) {
                  // A headset app still starting answers late; the server tries again.
                  if matches!(e, ConnectionError::TryAgain(_)) {
@@ -6983,7 +6958,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..18d4bf2938b241b2cbf5e0d10d2b88f9
                  }
              }
  
-@@ -901,13 +1004,14 @@ fn connection_pipeline(
+@@ -901,13 +973,14 @@ fn connection_pipeline(
          Err(e) => return Err(e),
      };
  
@@ -6999,7 +6974,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..18d4bf2938b241b2cbf5e0d10d2b88f9
          session_manager_lock.update_client_list(
              client_hostname.clone(),
              ClientListAction::SetDisplayName(display_name),
-@@ -923,7 +1027,7 @@ fn connection_pipeline(
+@@ -923,7 +996,7 @@ fn connection_pipeline(
              return Ok(());
          }
  
@@ -7008,7 +6983,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..18d4bf2938b241b2cbf5e0d10d2b88f9
      } else {
          debug!("Found client in standby. Retrying");
          return Ok(());
-@@ -939,38 +1043,23 @@ fn connection_pipeline(
+@@ -939,38 +1012,23 @@ fn connection_pipeline(
  
      let initial_settings = session_manager_lock.settings().clone();
  
@@ -7061,7 +7036,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..18d4bf2938b241b2cbf5e0d10d2b88f9
          rate.is_finite()
              && *rate > 0.0
              && (*rate - initial_settings.video.preferred_fps).abs() < 0.01
-@@ -1132,10 +1221,73 @@ fn connection_pipeline(
+@@ -1132,10 +1190,73 @@ fn connection_pipeline(
  
      let wired = client_ip.is_loopback();
  
@@ -7135,7 +7110,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..18d4bf2938b241b2cbf5e0d10d2b88f9
              view_resolution: stream_view_resolution,
              refresh_rate_hint: fps,
              game_audio_sample_rate,
-@@ -1215,12 +1367,24 @@ fn connection_pipeline(
+@@ -1215,12 +1336,24 @@ fn connection_pipeline(
      } else {
          None
      };
@@ -7161,21 +7136,34 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..18d4bf2938b241b2cbf5e0d10d2b88f9
      ctx.bitrate_manager.lock().set_quality_floor_mbps(quality_floor_mbps);
  
      let stream_protocol = if wired {
-@@ -1253,14 +1417,20 @@ fn connection_pipeline(
+@@ -1252,15 +1385,31 @@ fn connection_pipeline(
+     if pyrowave.enabled {
          info!("{pyrowave}");
      }
++    let pws2_sender = pws2
++        .map(|s| Pws2Sender::new(s, Arc::clone(&ctx.dfe.lock().active_geometry)));
      let mut udp_video = (pyrowave.enabled && pyrowave.udp)
 -        .then(|| UdpVideoSender::new(client_ip))
-+        .then(|| UdpVideoSender::new(client_ip, pws2))
++        .then(|| UdpVideoSender::new(client_ip, pws2_sender))
          .and_then(|sender| {
              sender
-                 .inspect_err(|e| error!("[PYROWAVE] UDP video socket: {e}; video stays on the stream socket"))
+-                .inspect_err(|e| error!("[PYROWAVE] UDP video socket: {e}; video stays on the stream socket"))
++                .inspect_err(|e| {
++                    if pws2.is_some() {
++                        error!("[P4PW_UDP] PWS2 socket setup failed: kind={:?}", e.kind());
++                    } else {
++                        error!("[PYROWAVE] UDP video socket: {e}; video stays on the stream socket");
++                    }
++                })
                  .ok()
          });
-+    if pws2.is_some() && udp_video.is_none(){con_bail!("PWS2 sender unavailable");}
-     if let Some(sender) = &udp_video {
+-    if let Some(sender) = &udp_video {
 -        info!("[PYROWAVE] UDP video to {}", sender.target);
-+        if !pico_client { info!("[PYROWAVE] UDP video sender ready"); }
++    if pws2.is_some() && udp_video.is_none() {
++        con_bail!("PWS2 sender unavailable");
++    }
++    if udp_video.is_some() && !pico_client {
++        info!("[PYROWAVE] UDP video sender ready");
 +    }
 +    if pico_client {
 +        info!("[P4PW_FRAME] video_transport={} codec_pyrowave={} render_eye={}x{} stream_eye={}x{} negotiated_hz={fps} {pyrowave}",
@@ -7184,7 +7172,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..18d4bf2938b241b2cbf5e0d10d2b88f9
      }
      let wired_video_connections = initial_settings.video.pyrowave.wired_video_connections;
      let mut wired_video = (wired && pyrowave.enabled && wired_video_connections > 0)
-@@ -1280,7 +1450,8 @@ fn connection_pipeline(
+@@ -1280,7 +1429,8 @@ fn connection_pipeline(
          stream_socket.subscribe_to_stream::<ClientStatistics>(STATISTICS, MAX_UNREAD_PACKETS);
  
      let (video_channel_sender, video_channel_receiver) =
@@ -7194,7 +7182,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..18d4bf2938b241b2cbf5e0d10d2b88f9
      *ctx.video_channel_sender.lock() = Some(video_channel_sender);
      *ctx.haptics_sender.lock() = Some(haptics_sender);
  
-@@ -1288,7 +1459,7 @@ fn connection_pipeline(
+@@ -1288,7 +1438,7 @@ fn connection_pipeline(
          let client_hostname = client_hostname.clone();
          move || {
              while is_streaming(&client_hostname) {
@@ -7203,7 +7191,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..18d4bf2938b241b2cbf5e0d10d2b88f9
                      match video_channel_receiver.recv_timeout(STREAMING_RECV_TIMEOUT) {
                          Ok(packet) => packet,
                          Err(RecvTimeoutError::Timeout) => continue,
-@@ -1296,12 +1467,12 @@ fn connection_pipeline(
+@@ -1296,12 +1446,12 @@ fn connection_pipeline(
                      };
  
                  if let Some(sender) = &mut udp_video {
@@ -7218,7 +7206,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..18d4bf2938b241b2cbf5e0d10d2b88f9
                          continue;
                      }
                      error!("[PYROWAVE] wired video connection lost; back to the stream socket");
-@@ -1469,6 +1640,7 @@ fn connection_pipeline(
+@@ -1469,6 +1619,7 @@ fn connection_pipeline(
                  initial_settings,
                  streaming_caps.multimodal_protocol,
                  hand_gesture_manager,
@@ -7226,7 +7214,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..18d4bf2938b241b2cbf5e0d10d2b88f9
                  tracking_receiver,
                  || is_streaming(&client_hostname),
              );
-@@ -1525,6 +1697,7 @@ fn connection_pipeline(
+@@ -1525,6 +1676,7 @@ fn connection_pipeline(
                          &crate::bitrate::effective_bitrate_config(
                              &session_manager_lock.settings().video.bitrate,
                              codec,
@@ -7234,7 +7222,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..18d4bf2938b241b2cbf5e0d10d2b88f9
                          ).mode,
                          timestamp,
                          network_latency,
-@@ -1620,22 +1793,24 @@ fn connection_pipeline(
+@@ -1620,22 +1772,24 @@ fn connection_pipeline(
          move || {
              let mut disconnection_deadline = Instant::now() + KEEPALIVE_TIMEOUT;
              let mut next_settings_check = Instant::now() + SETTINGS_CHECK_INTERVAL;
@@ -7269,7 +7257,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..18d4bf2938b241b2cbf5e0d10d2b88f9
                      {
                          info!(
                              "[Q3PW_SETTINGS_RECONNECT] Reconnecting to apply {}",
-@@ -1702,26 +1877,13 @@ fn connection_pipeline(
+@@ -1702,26 +1856,13 @@ fn connection_pipeline(
                          }
                          ctx.events_sender.send(ServerCoreEvent::RequestIDR).ok();
                      }
@@ -7302,7 +7290,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..18d4bf2938b241b2cbf5e0d10d2b88f9
                          ctx.events_sender
                              .send(ServerCoreEvent::ViewsConfig(ViewsConfig {
                                  local_view_transforms: [
-@@ -1824,7 +1986,7 @@ fn connection_pipeline(
+@@ -1824,7 +1965,7 @@ fn connection_pipeline(
                          };
                      }
                      ClientControlPacket::Log { level, message } => {
@@ -7311,7 +7299,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..18d4bf2938b241b2cbf5e0d10d2b88f9
                      }
                      ClientControlPacket::Reserved(json_string) => {
                          let reserved: ReservedClientControlPacket =
-@@ -1963,6 +2125,10 @@ fn connection_pipeline(
+@@ -1963,6 +2104,10 @@ fn connection_pipeline(
      dbg_connection!("connection_pipeline: Begin connection shutdown");
  
      // This requests shutdown from threads
@@ -7322,7 +7310,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..18d4bf2938b241b2cbf5e0d10d2b88f9
      *ctx.video_channel_sender.lock() = None;
      *ctx.haptics_sender.lock() = None;
  
-@@ -2023,12 +2189,37 @@ fn connection_pipeline(
+@@ -2023,12 +2168,37 @@ fn connection_pipeline(
  mod beta_tests {
      use super::*;
  
@@ -7361,7 +7349,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..18d4bf2938b241b2cbf5e0d10d2b88f9
          assert!(config.pyrowave_wavelet_53);
          assert_eq!(config.pyrowave_decode_path, 2, "compute");
      }
-@@ -2054,11 +2245,74 @@ mod beta_tests {
+@@ -2054,11 +2224,76 @@ mod beta_tests {
          assert!(changed_settings(&baseline, &stream_start_settings(&live)).is_empty());
  
          let mut restart = session.clone();
@@ -7428,7 +7416,7 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..18d4bf2938b241b2cbf5e0d10d2b88f9
 +    #[test]
 +    fn pws2_send_buffer_increases_smoothly_above_existing_profiles() {
 +        for cap in [100, 500, 650, 800] {
-+            assert_eq!(pws2_send_buffer_bytes(cap), 128 << 10);
++            assert_eq!(pws2_send_buffer_bytes(cap), 512 << 10);
 +        }
 +        let mut previous = pws2_send_buffer_bytes(800);
 +        for cap in 801..=MAX_CAP_MBPS {
@@ -7436,23 +7424,57 @@ index 7b74fc58251b4511cd861f43bd9dc89954a52c46..18d4bf2938b241b2cbf5e0d10d2b88f9
 +            assert!(bytes > previous && bytes <= (2 << 20));
 +            previous = bytes;
 +        }
++        assert_eq!(previous, 2 << 20);
++        assert_eq!(pws2_send_buffer_bytes(u32::MAX), 2 << 20);
 +    }
  }
 diff --git a/alvr/server_core/src/dfe.rs b/alvr/server_core/src/dfe.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..942f215d97a2386f1371293ad3e9b1e20e605cec
+index 0000000000000000000000000000000000000000..9f1b0790af34c30198e2a8463660cd8fbdc0fedd
 --- /dev/null
 +++ b/alvr/server_core/src/dfe.rs
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,161 @@
 +use alvr_packets::{
 +    dfe::{DfeFrameMetaV1, DfeGazeSampleV1, DfeTracker, ViewsConfigV2},
 +    pws2::StreamV2,
 +};
-+use std::time::Instant;
-+pub static QUEUE_DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++use std::{
++    sync::{
++        atomic::{AtomicU64, Ordering},
++        Arc,
++    },
++    time::Instant,
++};
++
++pub static QUEUE_DROPS: AtomicU64 = AtomicU64::new(0);
++
++/// Publish the epoch and geometry together: a sender from a closing connection
++/// must not observe the geometry of the next connection.
++#[derive(Default)]
++pub(crate) struct ActiveGeometry(AtomicU64);
++
++impl ActiveGeometry {
++    pub(crate) fn for_epoch(&self, epoch: u32) -> u32 {
++        let active = self.0.load(Ordering::Acquire);
++        if active >> 32 == u64::from(epoch) {
++            active as u32
++        } else {
++            0
++        }
++    }
++
++    fn set(&self, epoch: u32, geometry_id: u32) {
++        self.0.store(
++            (u64::from(epoch) << 32) | u64::from(geometry_id),
++            Ordering::Release,
++        );
++    }
++}
++
 +#[derive(Default)]
 +pub struct Producer {
 +    pub stream: Option<StreamV2>,
++    pub(crate) active_geometry: Arc<ActiveGeometry>,
 +    tracker: Option<DfeTracker>,
 +    views: Option<ViewsConfigV2>,
 +    seq: u64,
@@ -7464,20 +7486,23 @@ index 0000000000000000000000000000000000000000..942f215d97a2386f1371293ad3e9b1e2
 +}
 +impl Producer {
 +    pub fn reset(&mut self, stream: Option<StreamV2>, roi: bool) {
-+        QUEUE_DROPS.store(0, std::sync::atomic::Ordering::Relaxed);
++        self.active_geometry.set(0, 0);
++        QUEUE_DROPS.store(0, Ordering::Relaxed);
 +        *self = Self {
 +            stream,
 +            roi,
++            active_geometry: Arc::clone(&self.active_geometry),
 +            ..Self::default()
-+        }
++        };
 +    }
 +    pub fn configure(&mut self, epoch: u32, v: ViewsConfigV2) -> bool {
 +        let Some(mut s) = self.stream.filter(|s| s.epoch == epoch) else {
 +            return false;
 +        };
-+        if self
-+            .views
-+            .is_some_and(|old| (v.geometry_id.wrapping_sub(old.geometry_id) as i32) <= 0)
++        if v.geometry_id == 0
++            || self
++                .views
++                .is_some_and(|old| (v.geometry_id.wrapping_sub(old.geometry_id) as i32) <= 0)
 +        {
 +            return false;
 +        }
@@ -7485,8 +7510,10 @@ index 0000000000000000000000000000000000000000..942f215d97a2386f1371293ad3e9b1e2
 +        let Some(t) = DfeTracker::new(s.geometry, v) else {
 +            return false;
 +        };
++        self.stream = Some(s);
 +        self.tracker = Some(t);
 +        self.views = Some(v);
++        self.active_geometry.set(epoch, s.geometry.geometry_id);
 +        true
 +    }
 +    pub fn track(&mut self, epoch: Option<u32>, sample: DfeGazeSampleV1) {
@@ -7553,7 +7580,7 @@ index 0000000000000000000000000000000000000000..942f215d97a2386f1371293ad3e9b1e2
 +        Some((
 +            DfeFrameMetaV1 {
 +                stream_epoch: s.epoch,
-+                geometry_id: v.geometry_id,
++                geometry_id: s.geometry.geometry_id,
 +                frame_seq: self.seq,
 +                pose_ts_ns,
 +                flags: t.flags,
@@ -7569,10 +7596,18 @@ index 0000000000000000000000000000000000000000..942f215d97a2386f1371293ad3e9b1e2
 +    }
 +}
 diff --git a/alvr/server_core/src/lib.rs b/alvr/server_core/src/lib.rs
-index 54e92554b18f9dd67ce3cdd5dc6fc142f9ef645f..e8f4f28748042735165ca5c82bf6fee2de0c271f 100644
+index 54e92554b18f9dd67ce3cdd5dc6fc142f9ef645f..f8c5a46e591fb3fb05dfbaf977a8fc59450a190d 100644
 --- a/alvr/server_core/src/lib.rs
 +++ b/alvr/server_core/src/lib.rs
-@@ -102,7 +102,9 @@ pub enum ServerCoreEvent {
+@@ -5,6 +5,7 @@ mod hand_gestures;
+ mod haptics;
+ mod input_mapping;
+ mod logging_backend;
++mod pws2_send;
+ mod sockets;
+ mod statistics;
+ mod tracking;
+@@ -102,7 +103,9 @@ pub enum ServerCoreEvent {
      RestartPending,
  }
  
@@ -7582,7 +7617,7 @@ index 54e92554b18f9dd67ce3cdd5dc6fc142f9ef645f..e8f4f28748042735165ca5c82bf6fee2
      events_sender: mpsc::Sender<ServerCoreEvent>,
      statistics_manager: RwLock<Option<StatisticsManager>>,
      bitrate_manager: Mutex<BitrateManager>,
-@@ -214,6 +216,7 @@ impl ServerCoreContext {
+@@ -214,6 +217,7 @@ impl ServerCoreContext {
          );
  
          let connection_context = Arc::new(ConnectionContext {
@@ -7590,7 +7625,7 @@ index 54e92554b18f9dd67ce3cdd5dc6fc142f9ef645f..e8f4f28748042735165ca5c82bf6fee2
              events_sender,
              statistics_manager: RwLock::new(Some(stats)),
              bitrate_manager: Mutex::new(BitrateManager::new(256, 60.0)),
-@@ -384,6 +387,9 @@ impl ServerCoreContext {
+@@ -384,6 +388,9 @@ impl ServerCoreContext {
          });
      }
  
@@ -7600,7 +7635,7 @@ index 54e92554b18f9dd67ce3cdd5dc6fc142f9ef645f..e8f4f28748042735165ca5c82bf6fee2
      pub fn send_video_nal(
          &self,
          target_timestamp: Duration,
-@@ -399,71 +405,89 @@ impl ServerCoreContext {
+@@ -399,71 +406,91 @@ impl ServerCoreContext {
  
          if let Some(sender) = &*self.connection_context.video_channel_sender.lock() {
              let buffer_size = nal_buffer.len();
@@ -7635,6 +7670,8 @@ index 54e92554b18f9dd67ce3cdd5dc6fc142f9ef645f..e8f4f28748042735165ca5c82bf6fee2
 +            if let Some(s) = stream {
 +                // Independent codec frames: no IDR feedback on congestion, and no recording or
 +                // desktop mirroring of the per-frame gaze grid.
++                // The UDP sender checks active geometry at dequeue: views can change after
++                // this epoch/budget check while the frame is still queued.
 +                if !alvr_packets::dfe::DfeFrameMetaV1::parse(&nal_buffer).is_some_and(|m| {
 +                    m.stream_epoch == s.epoch && m.codec_bytes as usize <= s.budget().unwrap().encoder_cap_b_per_frame
 +                }) { return; }
@@ -7747,7 +7784,7 @@ index 54e92554b18f9dd67ce3cdd5dc6fc142f9ef645f..e8f4f28748042735165ca5c82bf6fee2
              }
  
              if let Some(stats) = &mut *self.connection_context.statistics_manager.write() {
-@@ -482,12 +506,19 @@ impl ServerCoreContext {
+@@ -482,12 +509,19 @@ impl ServerCoreContext {
  
          let pair = {
              let session_manager_lock = SESSION_MANAGER.read();
@@ -7767,6 +7804,713 @@ index 54e92554b18f9dd67ce3cdd5dc6fc142f9ef645f..e8f4f28748042735165ca5c82bf6fee2
                  ))
          };
  
+diff --git a/alvr/server_core/src/pws2_send.rs b/alvr/server_core/src/pws2_send.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8cf35017f15905563011d1d2ab20804f16c02d0f
+--- /dev/null
++++ b/alvr/server_core/src/pws2_send.rs
+@@ -0,0 +1,701 @@
++//! PWS2 frame admission, datagram pacing and nonblocking socket backpressure.
++use crate::dfe::{ActiveGeometry, QUEUE_DROPS};
++use alvr_common::{info, warn};
++use alvr_packets::{
++    dfe::DfeFrameMetaV1,
++    pws2::{packet_plan, visit, StreamV2},
++};
++use std::{
++    io::{self, ErrorKind},
++    sync::{atomic::Ordering, Arc},
++    thread,
++    time::{Duration, Instant},
++};
++
++const FRAME_DEADLINE: Duration = Duration::from_micros(22_222);
++const BATCH_DATAGRAMS: usize = 32;
++const REPORT_INTERVAL: Duration = Duration::from_secs(1);
++const STALL_WARNING_INTERVAL: Duration = Duration::from_secs(2);
++
++trait Clock {
++    fn now(&self) -> Instant;
++    fn pace_wait_step(&self, remaining: Duration);
++    fn yield_now(&self);
++}
++
++struct SystemClock;
++
++impl Clock for SystemClock {
++    fn now(&self) -> Instant {
++        Instant::now()
++    }
++
++    fn pace_wait_step(&self, remaining: Duration) {
++        // A short sleep can defer the thread for a full Windows scheduler tick.
++        // No timer-resolution changes or sleeps: yield, then spin only at the tail.
++        if remaining > Duration::from_micros(50) {
++            self.yield_now();
++        } else {
++            std::hint::spin_loop();
++        }
++    }
++
++    fn yield_now(&self) {
++        thread::yield_now();
++    }
++}
++
++fn service(bytes: usize, bits_per_sec: u64) -> Duration {
++    Duration::from_nanos((bytes as u64 * 8_000_000_000).div_ceil(bits_per_sec))
++}
++
++fn batch_start(
++    clock: &impl Clock,
++    next_batch: Option<Instant>,
++    remaining_service: Duration,
++    deadline: Instant,
++) -> Option<Instant> {
++    let mut now = clock.now();
++    let due = next_batch.unwrap_or(now).max(now);
++    if due + remaining_service > deadline {
++        return None;
++    }
++    while now < due {
++        clock.pace_wait_step(due - now);
++        now = clock.now();
++        if now >= deadline {
++            return None;
++        }
++    }
++    // If the scheduler woke us late, don't catch up with an unpaced burst.
++    let start = due.max(now);
++    (start < deadline && start + remaining_service <= deadline).then_some(start)
++}
++
++enum SendFailure {
++    Deadline,
++    Socket,
++}
++
++fn send_datagram(
++    clock: &impl Clock,
++    deadline: Instant,
++    datagram: &[u8],
++    would_block_retries: &mut u64,
++    send: &mut impl FnMut(&[u8]) -> io::Result<usize>,
++) -> Result<(), SendFailure> {
++    while clock.now() < deadline {
++        match send(datagram) {
++            Ok(n) if n == datagram.len() => return Ok(()),
++            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
++                *would_block_retries += 1;
++                if clock.now() >= deadline {
++                    break;
++                }
++                clock.yield_now();
++            }
++            // A short UDP write cannot be resumed like a stream write.
++            _ => return Err(SendFailure::Socket),
++        }
++    }
++    Err(SendFailure::Deadline)
++}
++
++#[derive(Default)]
++struct Counters {
++    sent: u64,
++    wire_bytes: u64,
++    codec_bytes: u64,
++    unconfigured: u64,
++    stale_geometry: u64,
++    plan_reject: u64,
++    deadline_drop: u64,
++    would_block_retries: u64,
++    send_errors: u64,
++}
++
++struct SentFrame {
++    meta: DfeFrameMetaV1,
++    wire_bytes: usize,
++}
++
++pub(crate) struct Pws2Sender {
++    stream: StreamV2,
++    active_geometry: Arc<ActiveGeometry>,
++    next_batch: Option<Instant>,
++    datagram: Vec<u8>,
++    counters: Counters,
++    report_start: Option<Instant>,
++    first_frame_sent: bool,
++    last_stall_warning: Option<Instant>,
++}
++
++impl Pws2Sender {
++    pub(crate) fn new(stream: StreamV2, active_geometry: Arc<ActiveGeometry>) -> Self {
++        Self {
++            stream,
++            active_geometry,
++            next_batch: None,
++            datagram: Vec::with_capacity(stream.mtu as usize),
++            counters: Counters::default(),
++            report_start: None,
++            first_frame_sent: false,
++            last_stall_warning: None,
++        }
++    }
++
++    pub(crate) fn cap_mbps(&self) -> u32 {
++        self.stream.cap_mbps
++    }
++
++    pub(crate) fn send_v2(
++        &mut self,
++        frame: &[u8],
++        enqueued: Instant,
++        send: impl FnMut(&[u8]) -> io::Result<usize>,
++    ) {
++        self.report_start.get_or_insert_with(Instant::now);
++        if let Some(sent) = self
++            .send_frame(frame, enqueued, &SystemClock, send)
++            .filter(|_| !self.first_frame_sent)
++        {
++            self.first_frame_sent = true;
++            warn!("[P4PW_PWS2] first_frame_sent=true epoch={} geometry_id={} wire_bytes={} codec_bytes={}",
++                sent.meta.stream_epoch, sent.meta.geometry_id, sent.wire_bytes, sent.meta.codec_bytes);
++        }
++        self.report(Instant::now());
++    }
++
++    fn send_frame(
++        &mut self,
++        frame: &[u8],
++        enqueued: Instant,
++        clock: &impl Clock,
++        mut send: impl FnMut(&[u8]) -> io::Result<usize>,
++    ) -> Option<SentFrame> {
++        let mut stream = self.stream;
++        let geometry_id = self.active_geometry.for_epoch(stream.epoch);
++        if geometry_id == 0 {
++            self.counters.unconfigured += 1;
++            return None;
++        }
++        stream.geometry.geometry_id = geometry_id;
++        let Some(meta) = DfeFrameMetaV1::parse(frame) else {
++            self.counters.plan_reject += 1;
++            return None;
++        };
++        if meta.stream_epoch == stream.epoch && meta.geometry_id != geometry_id {
++            self.counters.stale_geometry += 1;
++            return None;
++        }
++        let Some((critical, wire_bytes)) = packet_plan(frame, &stream) else {
++            self.counters.plan_reject += 1;
++            return None;
++        };
++        let budget = stream.budget().expect("packet_plan validated budget");
++        let rate = budget.wire_cap_bps - budget.reserve_bps;
++        let deadline = enqueued + FRAME_DEADLINE;
++        let mut count = 0;
++        let mut charged = 0;
++        let mut remaining = wire_bytes;
++        let mut failure = None;
++        let complete = visit(frame, &stream, &critical, |header, data| {
++            if count == 0 {
++                let Some(start) =
++                    batch_start(clock, self.next_batch, service(remaining, rate), deadline)
++                else {
++                    failure = Some(SendFailure::Deadline);
++                    return false;
++                };
++                self.next_batch = Some(start);
++            }
++            header.write(data, &mut self.datagram);
++            if let Err(reason) = send_datagram(
++                clock,
++                deadline,
++                &self.datagram,
++                &mut self.counters.would_block_retries,
++                &mut send,
++            ) {
++                failure = Some(reason);
++                return false;
++            }
++            let bytes = data.len() + budget.overhead;
++            charged += bytes;
++            remaining -= bytes;
++            self.counters.wire_bytes += bytes as u64;
++            count += 1;
++            if count == BATCH_DATAGRAMS {
++                self.next_batch = self.next_batch.map(|start| start + service(charged, rate));
++                count = 0;
++                charged = 0;
++            }
++            true
++        });
++        // Bytes accepted in a partial batch count even when the frame aborts.
++        self.next_batch = self.next_batch.map(|start| start + service(charged, rate));
++        if !complete {
++            match failure {
++                Some(SendFailure::Deadline) => self.counters.deadline_drop += 1,
++                Some(SendFailure::Socket) => self.counters.send_errors += 1,
++                None => self.counters.plan_reject += 1, // visit rejected the plan before sending
++            }
++            return None;
++        }
++        debug_assert_eq!(remaining, 0);
++        self.counters.sent += 1;
++        self.counters.codec_bytes += u64::from(meta.codec_bytes);
++        Some(SentFrame { meta, wire_bytes })
++    }
++
++    fn report(&mut self, now: Instant) {
++        let start = self.report_start.get_or_insert(now);
++        let window = now.duration_since(*start);
++        if window < REPORT_INTERVAL {
++            return;
++        }
++        *start = now;
++        let c = std::mem::take(&mut self.counters);
++        let queue_drop = QUEUE_DROPS.swap(0, Ordering::Relaxed);
++        let active_geometry_id = self.active_geometry.for_epoch(self.stream.epoch);
++        let window_ms = window.as_millis();
++        info!("[P4PW_FRAME] sent={} actual_wire_bytes={} codec_bytes={} plan_reject={} stale_geometry={} unconfigured={} deadline_drop={} queue_drop={queue_drop} would_block_retries={} send_errors={} active_geometry_id={active_geometry_id} window_ms={window_ms}",
++            c.sent, c.wire_bytes, c.codec_bytes, c.plan_reject, c.stale_geometry, c.unconfigured,
++            c.deadline_drop, c.would_block_retries, c.send_errors);
++
++        // Warn on repeated drops, not a single dropped frame after startup/idle.
++        if c.sent == 0
++            && c.plan_reject
++                + c.stale_geometry
++                + c.unconfigured
++                + c.deadline_drop
++                + c.send_errors
++                + queue_drop
++                > 1
++            && self
++                .last_stall_warning
++                .is_none_or(|last| now.duration_since(last) >= STALL_WARNING_INTERVAL)
++        {
++            self.last_stall_warning = Some(now);
++            warn!("[P4PW_PWS2] sent=0 plan_reject={} stale_geometry={} unconfigured={} deadline_drop={} would_block={} send_errors={} active_geometry_id={active_geometry_id} queue_drop={queue_drop} window_ms={window_ms}",
++                c.plan_reject, c.stale_geometry, c.unconfigured, c.deadline_drop, c.would_block_retries, c.send_errors);
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::dfe::Producer;
++    use alvr_common::Fov;
++    use alvr_packets::{
++        dfe::{DfeGeometryV1, ViewsConfigV2},
++        pws2::{crc32c, Protection, Slice, HEADER},
++    };
++    use std::cell::Cell;
++
++    #[allow(dead_code)]
++    mod vectors {
++        include!(concat!(
++            env!("CARGO_MANIFEST_DIR"),
++            "/../packets/tests/support/mod.rs"
++        ));
++    }
++
++    const CAP_RATE: u64 = 780_000_000; // 800 Mbps less the 20 Mbps reserve
++    const IPV4_UDP_BYTES: usize = 20 + 8;
++
++    struct TestClock {
++        time: Cell<Instant>,
++        overshoot: Cell<Duration>,
++        yields: Cell<u64>,
++    }
++
++    impl TestClock {
++        fn new() -> Self {
++            Self {
++                time: Cell::new(Instant::now()),
++                overshoot: Cell::new(Duration::ZERO),
++                yields: Cell::new(0),
++            }
++        }
++
++        fn advance(&self, duration: Duration) {
++            self.time.set(self.time.get() + duration);
++        }
++    }
++
++    impl Clock for TestClock {
++        fn now(&self) -> Instant {
++            self.time.get()
++        }
++
++        fn pace_wait_step(&self, remaining: Duration) {
++            self.advance(remaining + self.overshoot.replace(Duration::ZERO));
++        }
++
++        fn yield_now(&self) {
++            self.yields.set(self.yields.get() + 1);
++            self.advance(Duration::from_millis(1));
++        }
++    }
++
++    fn start() -> (Producer, Pws2Sender, StreamV2) {
++        let stream = StreamV2 {
++            epoch: 7,
++            geometry: DfeGeometryV1::light(1, [3840; 2]).unwrap(),
++            mode: Protection::Off,
++            cap_mbps: 800,
++            mtu: 1500,
++            ipv6: false,
++        };
++        let mut producer = Producer::default();
++        let sender = Pws2Sender::new(stream, Arc::clone(&producer.active_geometry));
++        producer.reset(Some(stream), false);
++        (producer, sender, stream)
++    }
++
++    fn views(geometry_id: u32) -> ViewsConfigV2 {
++        ViewsConfigV2 {
++            geometry_id,
++            space_epoch: 1,
++            fov: [Fov {
++                left: -0.8,
++                right: 0.8,
++                up: 0.8,
++                down: -0.8,
++            }; 2],
++            head_from_eye_rot: [[0., 0., 0., 1.]; 2],
++        }
++    }
++
++    fn composed_frame(producer: &mut Producer, geometry_id: u32) -> Vec<u8> {
++        let stream = producer.stream.unwrap();
++        assert_eq!(stream.geometry.geometry_id, geometry_id);
++        let (mut meta, _, _, _, geometry) = producer.compose(99).unwrap();
++        assert_eq!(geometry.geometry_id, geometry_id);
++        assert_eq!(meta.geometry_id, geometry_id);
++        let mut frame = vectors::framed_near_cap(&stream, meta.frame_seq);
++        let meta_len = meta.bytes().len();
++        meta.codec_bytes = (frame.len() - meta_len) as u32;
++        frame[..meta_len].copy_from_slice(&meta.bytes());
++        frame
++    }
++
++    fn ready() -> (Pws2Sender, StreamV2, Vec<u8>) {
++        let (mut producer, sender, stream) = start();
++        assert!(producer.configure(stream.epoch, views(1)));
++        (sender, stream, composed_frame(&mut producer, 1))
++    }
++
++    fn unexpected_datagram(_: &[u8]) -> io::Result<usize> {
++        panic!("rejected frame emitted a datagram");
++    }
++
++    #[test]
++    fn active_geometry_follows_views_and_round_trips_with_the_original_handshake() {
++        let (mut producer, mut sender, handshake) = start();
++        let epoch = handshake.epoch;
++        let clock = TestClock::new();
++        let enqueued = clock.now();
++        let active = Arc::clone(&sender.active_geometry);
++        assert_eq!(active.for_epoch(epoch), 0);
++        assert!(sender
++            .send_frame(
++                &vectors::framed_near_cap(&handshake, 1),
++                enqueued,
++                &clock,
++                unexpected_datagram
++            )
++            .is_none());
++        assert_eq!(sender.counters.unconfigured, 1);
++
++        assert!(!producer.configure(epoch, views(0)));
++        assert!(producer.configure(epoch, views(1)));
++        assert_eq!(active.for_epoch(epoch), 1);
++        let stale = composed_frame(&mut producer, 1);
++
++        assert!(producer.configure(epoch, views(2)));
++        assert!(!producer.configure(epoch, views(1)));
++        assert!(!producer.configure(epoch + 1, views(3)));
++        assert_eq!(active.for_epoch(epoch), 2);
++        assert!(sender
++            .send_frame(&stale, enqueued, &clock, unexpected_datagram)
++            .is_none());
++        assert_eq!(sender.counters.stale_geometry, 1);
++        assert_eq!(sender.counters.plan_reject, 0);
++
++        let expected = composed_frame(&mut producer, 2);
++        assert!(packet_plan(&expected, &handshake).is_none());
++        let updated = producer.stream.unwrap();
++        assert!(packet_plan(&stale, &updated).is_none());
++        let mut invalid_codec = expected.clone();
++        invalid_codec[DfeFrameMetaV1::default().bytes().len() + 7] ^= 1; // not CDF 5/3
++        assert!(sender
++            .send_frame(&invalid_codec, enqueued, &clock, unexpected_datagram)
++            .is_none());
++        assert_eq!(sender.counters.plan_reject, 1);
++
++        let mut datagrams = vec![];
++        let sent = sender
++            .send_frame(&expected, enqueued, &clock, |buf| {
++                datagrams.push(buf.to_vec());
++                Ok(buf.len())
++            })
++            .unwrap();
++        let meta = DfeFrameMetaV1::parse(&expected).unwrap();
++        assert_eq!(sent.meta, meta);
++        assert_eq!(sender.counters.sent, 1);
++        assert_eq!(
++            sent.wire_bytes,
++            datagrams
++                .iter()
++                .map(|b| b.len() + IPV4_UDP_BYTES)
++                .sum::<usize>()
++        );
++        assert_eq!(sender.counters.wire_bytes, sent.wire_bytes as u64);
++        assert_eq!(sender.counters.codec_bytes, u64::from(meta.codec_bytes));
++
++        // Read as the installed client does: original StreamV2 for shard CRC/shape/epoch,
++        // the separately acknowledged geometry from the recovered PDF1 header.
++        let stride = handshake.budget().unwrap().stride;
++        let crc = crc32c(&expected);
++        let mut assembled = vec![0; expected.len()];
++        let mut seen = vec![false; expected.len().div_ceil(stride)];
++        for buf in datagrams.iter().rev() {
++            let shard = Slice::parse(buf, &handshake).unwrap();
++            assert_eq!(
++                (shard.kind, shard.epoch, shard.seq, shard.total, shard.crc),
++                (0, epoch, meta.frame_seq, expected.len() as u32, crc)
++            );
++            let index = shard.index as usize;
++            assert!(!std::mem::replace(&mut seen[index], true));
++            assembled[index * stride..][..buf.len() - HEADER].copy_from_slice(&buf[HEADER..]);
++        }
++        assert!(seen.iter().all(|&present| present));
++        assert_eq!(DfeFrameMetaV1::parse(&assembled), Some(meta));
++        assert_eq!(meta.geometry_id, 2);
++        assert_eq!(crc32c(&assembled), crc);
++        assert_eq!(assembled, expected);
++
++        assert!(producer.configure(epoch, views(3)));
++        assert_eq!(active.for_epoch(epoch), 3);
++        let _ = composed_frame(&mut producer, 3);
++        assert!(sender
++            .send_frame(&expected, clock.now(), &clock, unexpected_datagram)
++            .is_none());
++        assert_eq!(sender.counters.stale_geometry, 2);
++        producer.reset(None, false);
++        assert_eq!(active.for_epoch(epoch), 0);
++        producer.reset(
++            Some(StreamV2 {
++                epoch: epoch + 1,
++                ..handshake
++            }),
++            false,
++        );
++        assert!(producer.configure(epoch + 1, views(1)));
++        assert_eq!(active.for_epoch(epoch + 1), 1);
++        assert_eq!(active.for_epoch(epoch), 0);
++    }
++
++    #[test]
++    fn paces_32_datagram_batches_including_the_tail_between_frames() {
++        let (mut sender, _, frame) = ready();
++        let clock = TestClock::new();
++        let mut due = clock.now();
++        let batch_service = Duration::from_nanos(492_308); // 32 * 1500 IP bytes at 780 Mbps
++        for _ in 0..2 {
++            let mut sends = vec![];
++            let enqueued = clock.now();
++            sender
++                .send_frame(&frame, enqueued, &clock, |buf| {
++                    sends.push((clock.now(), buf.len() + IPV4_UDP_BYTES));
++                    Ok(buf.len())
++                })
++                .unwrap();
++            assert!(sends.len() > 64 && sends.len() % 32 != 0);
++            for batch in sends.chunks(32) {
++                assert!(batch.iter().all(|&(at, _)| at == due));
++                let bytes = batch.iter().map(|&(_, len)| len).sum();
++                let period = service(bytes, CAP_RATE);
++                if batch.len() == 32 {
++                    assert_eq!(period, batch_service);
++                }
++                due += period;
++            }
++            assert_eq!(sender.next_batch, Some(due));
++            assert!(due <= enqueued + FRAME_DEADLINE);
++        }
++        assert_eq!(sender.counters.sent, 2);
++    }
++
++    #[test]
++    fn rejects_unfinishable_frames_before_sending_and_after_a_late_wake() {
++        let (mut sender, stream, frame) = ready();
++        let clock = TestClock::new();
++        let enqueued = clock.now();
++        let (_, wire) = packet_plan(&frame, &stream).unwrap();
++        clock.advance(FRAME_DEADLINE - service(wire, CAP_RATE) + Duration::from_nanos(1));
++        assert!(sender
++            .send_frame(&frame, enqueued, &clock, unexpected_datagram)
++            .is_none());
++        assert_eq!(sender.counters.deadline_drop, 1);
++        assert_eq!(sender.next_batch, None);
++
++        // Our next batch wakes either too late to finish, or after the hard deadline.
++        for late_by in [Duration::from_millis(15), FRAME_DEADLINE] {
++            let (mut sender, _, _) = ready();
++            let clock = TestClock::new();
++            clock.overshoot.set(late_by);
++            let mut sent = 0;
++            assert!(sender
++                .send_frame(&frame, clock.now(), &clock, |buf| {
++                    sent += 1;
++                    Ok(buf.len())
++                })
++                .is_none());
++            assert_eq!(sent, 32);
++            assert_eq!(sender.counters.sent, 0);
++            assert_eq!(sender.counters.deadline_drop, 1);
++            assert_eq!(sender.counters.send_errors, 0);
++        }
++    }
++
++    #[test]
++    fn late_but_admitted_batch_anchors_the_next_batch_at_its_actual_start() {
++        let (mut sender, _, frame) = ready();
++        let clock = TestClock::new();
++        let enqueued = clock.now();
++        let late_by = Duration::from_micros(190);
++        clock.overshoot.set(late_by);
++        let mut sends = vec![];
++        sender
++            .send_frame(&frame, enqueued, &clock, |buf| {
++                sends.push(clock.now());
++                Ok(buf.len())
++            })
++            .unwrap();
++        let service = Duration::from_nanos(492_308);
++        assert_eq!(sends[32], enqueued + service + late_by);
++        assert_eq!(sends[64], enqueued + service * 2 + late_by);
++    }
++
++    #[test]
++    fn transient_errors_retry_the_same_datagram_without_double_charging() {
++        let (mut sender, stream, frame) = ready();
++        let clock = TestClock::new();
++        let expected = vectors::packets(&stream, &frame);
++        let mut try_error = [ErrorKind::WouldBlock, ErrorKind::Interrupted].into_iter();
++        let mut emitted = vec![];
++        let sent = sender
++            .send_frame(&frame, clock.now(), &clock, |buf| {
++                assert_eq!(buf, expected[emitted.len()]);
++                if emitted.len() == 32 {
++                    if let Some(kind) = try_error.next() {
++                        return Err(kind.into());
++                    }
++                }
++                emitted.push(buf.to_vec());
++                Ok(buf.len())
++            })
++            .unwrap();
++        assert_eq!(emitted, expected);
++        assert_eq!(sender.counters.sent, 1);
++        assert_eq!(sender.counters.would_block_retries, 2);
++        assert_eq!(sender.counters.wire_bytes, sent.wire_bytes as u64);
++        assert_eq!(sender.counters.send_errors, 0);
++        assert_eq!(sender.counters.deadline_drop, 0);
++        assert_eq!(clock.yields.get(), 2);
++    }
++
++    #[test]
++    fn persistent_would_block_expires_and_still_charges_bytes_already_sent() {
++        let (mut sender, stream, frame) = ready();
++        let clock = TestClock::new();
++        let enqueued = clock.now();
++        let expected = vectors::packets(&stream, &frame);
++        let mut first = true;
++        assert!(sender
++            .send_frame(&frame, enqueued, &clock, |buf| {
++                assert!(clock.now() < enqueued + FRAME_DEADLINE);
++                if std::mem::take(&mut first) {
++                    assert_eq!(buf, expected[0]);
++                    Ok(buf.len())
++                } else {
++                    assert_eq!(buf, expected[1]);
++                    Err(ErrorKind::WouldBlock.into())
++                }
++            })
++            .is_none());
++        assert_eq!(sender.counters.would_block_retries, 23);
++        assert_eq!(sender.counters.deadline_drop, 1);
++        assert_eq!(sender.counters.send_errors, 0);
++        assert_eq!(sender.counters.sent, 0);
++        assert_eq!(sender.counters.codec_bytes, 0);
++        let wire = expected[0].len() + IPV4_UDP_BYTES;
++        assert_eq!(sender.counters.wire_bytes, wire as u64);
++        assert_eq!(sender.next_batch, Some(enqueued + service(wire, CAP_RATE)));
++    }
++
++    #[test]
++    fn io_errors_and_short_writes_abort_without_retry_or_deadline_drop() {
++        for short in [false, true] {
++            let (mut sender, _, frame) = ready();
++            let clock = TestClock::new();
++            let enqueued = clock.now();
++            let mut calls = 0;
++            assert!(sender
++                .send_frame(&frame, enqueued, &clock, |buf| {
++                    calls += 1;
++                    if short {
++                        Ok(buf.len() - 1)
++                    } else {
++                        Err(ErrorKind::PermissionDenied.into())
++                    }
++                })
++                .is_none());
++            assert_eq!(calls, 1);
++            assert_eq!(clock.now(), enqueued);
++            assert_eq!(sender.counters.sent, 0);
++            assert_eq!(sender.counters.send_errors, 1);
++            assert_eq!(sender.counters.deadline_drop, 0);
++            assert_eq!(sender.counters.would_block_retries, 0);
++            assert_eq!(sender.counters.wire_bytes, 0);
++        }
++    }
++
++    #[test]
++    fn zero_send_warning_needs_a_drop_window_and_is_rate_limited() {
++        let (mut sender, _, _) = ready();
++        let start = Instant::now();
++        sender.report(start);
++        sender.counters.stale_geometry = 50;
++        sender.report(start + Duration::from_millis(999));
++        assert_eq!(sender.last_stall_warning, None);
++        sender.report(start + Duration::from_secs(1));
++        assert_eq!(
++            sender.last_stall_warning,
++            Some(start + Duration::from_secs(1))
++        );
++        sender.counters.stale_geometry = 50;
++        sender.report(start + Duration::from_secs(2));
++        assert_eq!(
++            sender.last_stall_warning,
++            Some(start + Duration::from_secs(1))
++        );
++        sender.counters.stale_geometry = 50;
++        sender.report(start + Duration::from_secs(3));
++        assert_eq!(
++            sender.last_stall_warning,
++            Some(start + Duration::from_secs(3))
++        );
++        sender.counters.stale_geometry = 50;
++        sender.counters.sent = 1;
++        sender.report(start + Duration::from_secs(5));
++        assert_eq!(
++            sender.last_stall_warning,
++            Some(start + Duration::from_secs(3))
++        );
++    }
++}
 diff --git a/alvr/server_core/src/sockets.rs b/alvr/server_core/src/sockets.rs
 index 4dd7bca0475063f788fb9b5735dd0c0af24a7782..a8b861164ea18283f6be1302b02eb797e55debc6 100644
 --- a/alvr/server_core/src/sockets.rs

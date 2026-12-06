@@ -1,8 +1,23 @@
 # Engineering handoff: Quest3-Pyrowave
 
-Prepared October 4, 2026, with dated updates through October 9. Read [AGENTS.md](../AGENTS.md)
-first. Machine-specific state, raw captures, signing material and rollback snapshots stay outside
-this repo.
+Prepared October 4, 2026, with dated updates below. Read [AGENTS.md](../AGENTS.md) first.
+Machine-specific state, raw captures, signing material and rollback snapshots stay outside this repo.
+
+## December 6: PICO DFE zero video frames (server only)
+
+At 3840 × 3840 per eye, Light DFE/800 Mbps/Off, the encoder produced its first frame on
+`e8608e3`, but the headset saw no decoder input for 49 s. The sender used handshake geometry
+ID 1 while the producer stamped the newly acknowledged ID 2, so strict packet planning kept
+all those frames off the wire. The sender now uses the producer's atomic active epoch/ID and
+drops stale frames. It waits between 32-datagram batches, retries transient socket backpressure
+until the 22.222 ms enqueue deadline, and requests 512 KiB–2 MiB of UDP send buffer by cap.
+
+Offline: 257 Python tests and 109 subtests passed, pinned patch replay passed, and 256 Rust
+tests passed (two ignored). Regressions cover dynamic PDF1 geometry, CRC-32C reassembly,
+deadline admission and socket retries. The APK, wire formats and shaders are unchanged.
+Next: with the existing APK, repeat the 800 Mbps run and confirm
+`[P4PW_PWS2] first_frame_sent=true`, complete decode and fresh presentation. See
+[Phase B](PICO-PHASE-B.md#pws2-zero-video-frames-after-encoder-startup).
 
 ## December 6: PICO D3D11 fence recovery (server only)
 

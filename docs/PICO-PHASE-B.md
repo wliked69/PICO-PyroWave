@@ -58,10 +58,10 @@ or **1,032,352** with XOR4. At **4000 Mbps** those ceilings are **5,247,392** an
   late (~22.22 ms), conflicting, malformed or stale data. The frame ceiling includes PDF1 and
   is checked against both the negotiated cap and the 8 MiB hard limit. The pending-byte budget
   fits at most three cap-sized frames including bitmap and XOR parity storage (4 MiB minimum,
-  24 MiB hard limit). Nonblocking send-buffer requests keep the old 128 KiB through 800 Mbps
-  and grow at higher caps without changing pacing or the queue depth. Receive buffer requests
-  range from 16 to 32 MiB with the cap. `[P4PW_UDP]` logs the requested and effective grants;
-  Android can grant less, so these requests do not establish available bandwidth.
+  24 MiB hard limit). Nonblocking send-buffer requests are 512 KiB through 800 Mbps and scale
+  linearly to 2 MiB at 4000 Mbps, below the legacy 8 MiB. The frame queue depth is unchanged.
+  Receive buffer requests range from 16 to 32 MiB with the cap. `[P4PW_UDP]` logs both the
+  requested and effective sizes; OS grants do not establish available bandwidth.
 * The independent **chroma ROI** switch is off by default. Only the outer Cb/Cr **HH at level 0**
   is attenuated, before quantization and rate decisions. The protected/transition area, luma,
   coarser bands, seam and padding are excluded. The old GPU ABI still calls the new one with
@@ -196,6 +196,31 @@ reason. Restart the stream after a stop.
 This protects the handoff from a false permanent stop; it does not undo missed display deadlines.
 No APK, packet-format or adapter-match change is needed. Live confirmation of this fix is separate
 from the synthetic host tests.
+
+### PWS2 zero video frames after encoder startup
+
+In the 3840 × 3840 per-eye Light DFE run (7168 × 3584 coded 4:4:4, 800 Mbps, protection Off),
+`e8608e3` produced a 670,500-byte first frame without an interop stop. Tracking continued, but
+the headset had no decoder input for 49 s. The sender still validated against handshake
+geometry ID 1 after the producer acknowledged and stamped ID 2. The strict packet planner
+rejected the frame before UDP. The producer now stores the accepted geometry and publishes
+its epoch and ID together. The sender snapshots that ID per frame; no active views and
+stale queued frames are separate rejections. PDF1/PWS2 and the existing Phase B APK are unchanged.
+
+The old send loop also discarded its next-batch timestamp and aborted at the first transient
+socket error. It now waits at each 32-datagram boundary, charges actual IP bytes and checks the
+22.222 ms deadline from enqueue. It yields and uses a short spin tail rather than a sub-ms
+Windows sleep. `WouldBlock` and `Interrupted` retry the same datagram only until the deadline;
+short writes and other socket errors are counted separately.
+
+`[P4PW_PWS2] first_frame_sent=true` fires once per connection after the socket accepts all
+datagrams in a frame. It does not prove headset delivery. One-second `[P4PW_FRAME]` reports
+include plan rejections, stale/unconfigured geometry, deadline drops, retry and send-error
+counts, and the active geometry ID. Repeated drops with no completed send get a warning at
+most every two seconds. These logs include no peer addresses or eye/pose samples. The offline
+regression covers geometry 1 → 2 → 3, byte-exact CRC-32C reassembly with the original handshake,
+and injected pacing, backpressure and failures. Next live check: repeat the same 800 Mbps run
+on the existing APK and verify complete decode and genuinely fresh presentation.
 
 ### Reproduce the high-resolution host check
 
