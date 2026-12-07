@@ -3,6 +3,17 @@
 Prepared October 4, 2026, with dated updates below. Read [AGENTS.md](../AGENTS.md) first.
 Machine-specific state, raw captures, signing material and rollback snapshots stay outside this repo.
 
+## December 7: PICO 5K Dual-Projection Inset (host acceptance only)
+
+An opt-in 900 Mbps 4:4:4 Wi-Fi profile uses one PDF2/PWS2 atlas and two OpenXR projections
+per stereo frame: 1536 full-field and 2304 native crop. Static and PDF1 Light/Balanced/Strong
+remain available. The 128px guard failed a differential test (11 one-code changes); layout v1
+uses 320px, a 4928x4160 canvas and a 7392x2080 layout 7 buffer. The canted FOV test measured
+0.002012086 virtual pixels of worst round-trip error. RX 9070 XT verified the actual D3D11
+shader, packed decode and byte-identical PWS2 replay; see [Dual Inset](PICO-DUAL-INSET.md).
+No driver registration or headset deployment was performed. Next: match the builds and
+validate binocular comfort, genuine fresh FPS and Wi-Fi pacing in the headset.
+
 ## December 6: PICO Plan B — stereo correction and lighter presentation
 
 The owner reported video at 3840 per eye / Light / 800 Mbps on `064bad4`, but binocular

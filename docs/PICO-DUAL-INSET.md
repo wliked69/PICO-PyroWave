@@ -1,0 +1,163 @@
+# PICO Dual-Projection Inset (4:4:4)
+
+**Opt-in; host acceptance only.** Use the matched Windows ZIP and PICO APK. No Quad Views
+extension is required in a game. The two standard stereo projection layers give the **selected
+crop** the sample density of the virtual full eye. They do not turn the entire panel into a 5K
+panel, and do not guarantee an optical PPD, a fresh FPS rate, or a perceptual result.
+
+## Switch modes
+
+1. Select **PICO 5K Dual-Projection Inset (900 Mbps 4:4:4)** in the Dashboard, or **PICO 5K Inset**
+   under **Profile** in the headset menu (hold both thumbsticks). The profile selects PyroWave
+   CDF 5/3, SDR/full-range BT.709 4:4:4, PWS2/UDP, fixed 900 Mbps IP cap, protection Off,
+   90 Hz requested and virtual Stream resolution **5120x5120**. Mode and size changes may
+   restart SteamVR, as for other encoder geometry changes.
+2. Set **Game render resolution** independently to **5K** for the 5120 canvas; verify what the
+   game really renders at SteamVR global/per-app 100%. For the matching 5600x5176 mode, select
+   **5.6K Inset** in both size lists. Inset takes those exact virtual dimensions, without the
+   single-layer 32px rounding. A game rendering below this size is resampled on the PC before
+   the integer crop; it cannot supply missing detail.
+3. Apply the profile **on the headset** to opt in to sharing gaze with the paired PC on a
+   trusted private Wi-Fi LAN. Windows selection alone does not grant consent. Without gaze,
+   including permission denial, the crop settles on the head-forward ray. Samples hold for
+   about 22 ms and fall back by 100 ms; there is no gaze timestamp lookup at presentation.
+4. To switch back, choose **PICO Wi-Fi 444** (Static), **PICO 4K DFE** (Light),
+   **4K DFE Balanced**, or **4K DFE Strong**. The older 500/650/800 profiles still use PDF1.
+   The new shortcuts do not change the default or the legacy inverse. The advanced
+   **PICO Dual-Projection Inset (4:4:4)** switch maps to
+   `session_settings.video.pyrowave.pico_inset`; when on it takes precedence over the
+   legacy DFE switch. Missing fields in old session files mean off.
+
+The PC luma **Sharpening** control (location PC) sharpens the Inset only, using a clamped cross
+kernel. Background uses an area box in linear light. It shares the BT.709 matrix and uses the
+same sRGB transfer as Inset. The older general colour-correction shader (which has no tile
+bounds), passthrough, output upscaling, and client-side FFR are not used in this profile.
+This does not change the corresponding single-layer paths.
+
+## What is coded and what is displayed
+
+Atlas v1 rectangles are `[x, y, width, height]`, with half-open D3D11 top-left bounds.
+
+| Tile | Rectangle | OpenXR swapchain per eye |
+|---|---:|---:|
+| Inset L | 0, 0, 2304, 2304 | 2304x2304 |
+| Inset R | 2624, 0, 2304, 2304 | 2304x2304 |
+| Background L | 0, 2624, 1536, 1536 | 1536x1536 |
+| Background R | 1856, 2624, 1536, 1536 | 1536x1536 |
+
+**One 4928x4160 4:4:4 coded canvas; one 7392x2080 RGBA8 layout 7 buffer.** Both fit
+16384 texture/codec limits, and all tile edges and atlas axes align to 32. The packed
+extent is never submitted as an XR swapchain. There are 15,335,424 valid pixels and
+20,500,480 total coded samples per plane; blank guards are easy to encode but the
+decoder still processes the full extent. Do not infer decode cost from valid area alone.
+
+The unused texels are **zero in all three input planes**. A 32px tile boundary is not an
+independent CDF 5/3 boundary: the fifth analysis level reaches up to
+`2*(2^5 - 1) = 62` source pixels on each axis, and adaptive quantization uses 8x8
+coefficient groups (256x256 source-pixel steps at that level). A 128px gap separates
+analysis supports but can still share a quant scale group. RX differential testing
+found 11 one-code changes in the unchanged left Inset with that geometry. The v1
+layout starts the next tile **320 px** after the previous one: the previous tile
+ends on a 256px boundary, its influence stays in the following quant group, and the
+next tile starts a further 64 px into the subsequent group. The guard also covers
+inverse filter support. A common whole-frame bitrate allocator can still shift
+quantization between regions under pressure; this is distinct from chroma sampling
+or wavelet bleed across tiles.
+
+## Frame contract
+
+- Reliable **ViewsConfigV2** supplies both FOVs and normalized eye-to-head cants. The server
+  publishes those through the existing driver path. The Windows composition slot checks
+  its optics match both the stream epoch and the frame's geometry ID before rendering.
+  It reads the crop from the same immutable frame prefix that later goes on the wire.
+- **PDF2** capability and atlas v1 are negotiated explicitly. PDF1, PWS2 shard format,
+  MTU and CRCs are unchanged. PDF2 is 48 bytes LE: **0..4** magic, **4** version 2,
+  **5** gaze state, **6..8** header size, **8..12** stream epoch, **12..16** geometry
+  ID, **16..24** frame sequence, **24..32** pose timestamp, **32..40** left and right
+  `[x,y]` origins (four u16), **40..44** reserved zero, **44..48** codec length.
+  The crop's extent is fixed by the negotiated atlas layout. Mode, bounds, sequence,
+  active ID, size and whole-frame CRC are checked before decode. Each decoded AHB lease
+  carries that metadata, even for equal pose times or reused AHB handles.
+- Let `x0,y0` be the integer origin, `W,H` the virtual eye, and `l,r,u,d` the
+  tangents of the full FOV. The crop's X tangent at local pixel `p` is
+  `l + (r-l)*(x0+p)/W`; its Y tangent at `q` is `u + (d-u)*(y0+q)/H`. Take atan
+  at the four edges to form the child XrFovf. Inverting the full-eye projection gives
+  exactly `x0+p,y0+q` in real arithmetic. The client uses f64 through atan and
+  declines child angles whose f32 storage loses 0.005 pixels at either edge. By
+  linearity this bounds the entire crop. Rust measured **0.002012086 virtual pixels**
+  worst case over the canted, asymmetric, edge and extreme test grid.
+- The composition source's X grows right in **both** eyes; the old right-eye mirror
+  exists only in the PDF1 FFR coordinates. Top-left source `v=0` is +Y/up;
+  GLES flips the output Y once. An integer eye-local texel maps to its atlas texel,
+  then to its layout 7 plane and RGBA quad component. Neither GPU interpolates the
+  Inset, and no draw reads a gutter or the other eye. At 5120 the crop covers 45%
+  of the tangent span; angles depend on FOV and gaze. For the same ray the density
+  ratio versus Background is 5120/1536 in each axis, not a measured panel ratio.
+- Submit **Background then Inset**, same two XrPosef values and stage space, different
+  FOVs. Use `GL_SRGB8_ALPHA8` on both projections, source-alpha blending on Inset
+  only; the 64px feather writes `linear_rgb * alpha` then the sRGB attachment encodes
+  RGB on write. The compositor reads linear, premultiplied RGB and linear alpha.
+  This follows the [OpenXR composition contract](https://registry.khronos.org/OpenXR/specs/1.0-khr/html/xrspec.html).
+  Do not repeat the sRGB gamma shortcut on this path.
+- The usual Space Pro CDF 5/3 V2 layout 7 capability/size check and RGBA fallback
+  are retained. A single AHB import, EGL image cache and GLsync fence cover the
+  four eye draws. The lease is not taken by another frame until the copy completes.
+  LOW Vulkan priority is requested as before. PICO native fence FDs stay off.
+- Query and log `maxLayerCount`. If there are fewer than two layers, no sRGB
+  alpha format, an Inset swapchain error, or dual xrEndFrame fails, keep Background.
+  An end-frame failure disables Inset for the rest of the stream and uses Background
+  on the next begun frame; do not call xrEndFrame a second time for the failed
+  frame. If the settings overlay needs a layer on a constrained runtime, it takes
+  precedence over Inset. Diagnostics do not include eye rays or crop coordinates.
+
+## Offscreen RX 9070 XT results
+
+Six encodes per arm (first excluded for p50); five warm layout 7 decode samples.
+The actual D3D11 Atlas shader generated the first two public charts. The test
+compared GPU reads with an independent CPU crop/box/sharpen oracle (worst **1**
+8-bit code), checked all gutters, and used the production Rust planner and assembler
+on a matched adapter. D3D11 created three R8 shared inputs; Vulkan encoded CDF 5/3
+and decoded the reassembled byte-identical frame into a shared, packed RGBA8 image.
+Decode fence time includes GPU submission and completion, not readback. These tests do
+not run a live socket, SteamVR game renderer, or Android compositor.
+
+| Virtual eye / 900 Mbps protection | Atlas GPU p50 | Encode GPU / wall p50 | Layout 7 submit-to-fence p50 | Codec bytes | IP bytes/frame |
+|---|---:|---:|---:|---:|---:|
+| 5120x5120 / Off | 0.763 ms | 1.440 / 2.121 ms | 0.846 ms | 1,158,928 | 1,220,840 |
+| 5600x5176 / XOR4 | 0.819 ms | 1.489 / 2.207 ms | 0.864 ms | 926,932 | 997,456 |
+
+The 90 Hz IPv4/MTU 1500 codec ceilings are 1,159,088 B/frame (Off) and 926,976
+(XOR4) after the prior 20 Mbps reserve and accounting for headers/protection.
+Erasing the first shard did not complete in Off and recovered byte-for-byte in
+XOR4. The probe passed **7/7** arms. At the 320px guard, changing the other
+three tiles independently left each held-out tile bit-identical after decode:
+**46,006,272** compared samples (Y/Cb/Cr across all four targets), **0** changed.
+This distinguishes cross-tile bleed from the normal quantization error of the textured
+chart. An IP cap is not measured Wi-Fi payload or airtime.
+
+Run in the isolated build tree, with SteamVR not running:
+
+```powershell
+python -m pytest -q tests
+python tools/pico/build_pico.py verify
+python tools/pico/build_pico.py test
+python tools/pico/build_pico.py build
+python tools/pico/roi_probe.py --inset --frames 6
+```
+
+## Commander headset acceptance (not done by the build)
+
+- Install only the exact matched, independently verified build. Compare Static / Light /
+  Balanced / Strong against Inset at the same scene; capture the true render size and
+  verify both left/right markers and upper/lower detail. Test looking straight and to
+  the eight edges/corners, gaze denial, stale input, a reconnect, and 5600x5176.
+- Verify `[P4PW_INSET]` actual dual-layer success, both swapchain sizes vs reported limit,
+  layout7 import/cache, measured CPU and GLES GPU timings and no extra stalls. Force
+  `debug.p4pw.inset_background_only=1` and reconnect for a same-bitstream fallback
+  A/B; restore the property afterward. Retest the Phase B cache/async/priority A/B
+  switches separately if needed.
+- Measure fresh displayed frames, superseded/empty selections, decode/fence and
+  eye passes, clock residency, effective display period and PWS2 loss/pacing under
+  the actual Wi-Fi link. Validate binocular comfort, no visible feather halo, text,
+  saturation and peripheral clarity. Neither RX results nor xrEndFrame success
+  establish sustained headset performance or optical latency.

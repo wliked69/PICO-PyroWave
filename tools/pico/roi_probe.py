@@ -237,6 +237,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--large", action="store_true", help="run 4K and Max GPU/transport acceptance")
     mode.add_argument("--high-rate", action="store_true", help="run 4K Light DFE 800/1200/2000 Mbps, Off and XOR4")
+    mode.add_argument("--inset", action="store_true", help="dual layer PDF2 atlas at 900 Mbps with layout 7 readback")
     parser.add_argument("--frames", type=int, default=5, help="frames per large case (first is warmup)")
     args = parser.parse_args()
     if not 2 <= args.frames <= 12:
@@ -253,7 +254,8 @@ def main():
         paired = args.root / "research" / build.ALVR
         for source in ("alvr/packets/src/pws2.rs", "alvr/packets/src/dfe.rs",
                        "alvr/client_core/src/wired_video.rs", "alvr/client_core/src/wired_video/assembler_v2.rs",
-                       "alvr/packets/src/lib.rs", "alvr/packets/src/phase_b_vectors.json"):
+                       "alvr/packets/src/lib.rs", "alvr/packets/src/inset.rs",
+                       "alvr/packets/src/phase_b_vectors.json"):
             if (paired/source).read_bytes() != (a/source).read_bytes():
                 raise SystemExit("probe and tested sources differ")
     pw = args.root / "research/pyrowave"
@@ -274,14 +276,21 @@ def main():
     probe_env = env
     with tempfile.TemporaryDirectory(prefix="p4pw-synth-", dir=args.root) as tmp:
         work = Path(tmp)
+        inset_flags = []
+        if args.inset:
+            cpp = args.root / "research" / build.ALVR / "alvr/server_openvr/cpp/platform/win32"
+            inset_flags = ["/DP4PW_SYNTHETIC_INSET", f"/I{cpp}"]
         run([Path(env["P4PW_MSVC_BIN"]) / "cl.exe", "/nologo", "/EHsc", "/O2", "/MD", "/std:c++17",
-             "/DP4PW_SYNTHETIC_ROI", "/I"+str(pw), "/I"+str(pw/"Granite/third_party/khronos/vulkan-headers/include"),
+             *inset_flags, "/DP4PW_SYNTHETIC_ROI", "/I"+str(pw), "/I"+str(pw/"Granite/third_party/khronos/vulkan-headers/include"),
              REPO/"tools/pyrowave_d3d11/main.cpp", "/Fe:probe.exe", "/link", release/"pyrowave-shared.lib",
-             "d3d11.lib", "dxgi.lib"], cwd=work)
+             "d3d11.lib", "dxgi.lib", *(["d3dcompiler.lib"] if args.inset else [])], cwd=work)
         shutil.copy2(release/DLL, work/DLL)
-        probe_env = {k:v for k,v in env.items() if not k.startswith("PYROWAVE_") and k != "P4PW_SYNTH_ROI"}
+        probe_env = {k:v for k,v in env.items() if not k.startswith(("PYROWAVE_", "P4PW_SYNTH_"))}
         probe_env.update(PYROWAVE_3PLANE="1", PYROWAVE_ENCODE_TIMESTAMPS="1",
                          CARGO_TARGET_DIR=str(test_root/"rust-target-phase-b"), CARGO_NET_OFFLINE="true")
+        if args.inset:
+            from tools.pico import inset_probe
+            return inset_probe.run_probe(args, work, probe_env, run, a)
         if args.large:
             return large_probe(args, work, probe_env, run, a, large_cases(), "large")
         if args.high_rate:

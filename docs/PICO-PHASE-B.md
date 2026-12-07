@@ -3,6 +3,7 @@
 Use matched PICO client/server builds. Older Phase B clients reject custom caps even though the
 wire layout is unchanged. The offline tests exercise packet and geometry contracts, not an
 OpenXR runtime, panel, access point or human observer.
+The separate [Dual Inset profile](PICO-DUAL-INSET.md) uses PDF2 instead of this single-layer PDF1 path.
 
 | Mode (90 Hz requested) | Transport | Gaze / image |
 |---|---|---|

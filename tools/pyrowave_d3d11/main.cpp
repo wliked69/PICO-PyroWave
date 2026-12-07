@@ -17,6 +17,9 @@
 #include <dxgi1_2.h>
 #include <vulkan/vulkan.h>
 #include "pyrowave.h"
+#ifdef P4PW_SYNTHETIC_INSET
+#include "PicoInsetAtlas.h"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -188,6 +191,10 @@ int decode_chart(pyrowave_device device, Y4M &y4m, const char *path) {
 }
 #endif
 
+#ifdef P4PW_SYNTHETIC_INSET
+#include "inset_probe.h"
+#endif
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -200,6 +207,10 @@ int main(int argc, char **argv) {
     const size_t max_bytes = strtoull(argv[3], nullptr, 0);
 #ifdef P4PW_SYNTHETIC_ROI
     const bool decode_only = !strcmp(argv[3], "--decode");
+#ifdef P4PW_SYNTHETIC_INSET
+    const bool decode_atlas = !strcmp(argv[3], "--decode-inset");
+    if (!decode_atlas)
+#endif
     if (!decode_only && (!max_bytes || max_bytes > (64u << 20))) return 1;
 #endif
     const int frame_limit = argc > 4 ? atoi(argv[4]) : 0;
@@ -257,6 +268,13 @@ int main(int argc, char **argv) {
     printf("pyrowave device created (LUID-matched)\n");
 #ifdef P4PW_SYNTHETIC_ROI
     printf("P4PW_GPU_ADAPTER AMD Radeon RX 9070 XT (DXGI/Vulkan matched)\n");
+#ifdef P4PW_SYNTHETIC_INSET
+    if (decode_atlas) {
+        const int result = decode_inset(pyro, device5, context, y4m, out_path);
+        pyrowave_device_destroy(pyro);
+        return result;
+    }
+#endif
     if (decode_only) {
         const int result = decode_chart(pyro, y4m, out_path);
         pyrowave_device_destroy(pyro);
@@ -378,6 +396,9 @@ int main(int argc, char **argv) {
         for (int i = 0; i < 3; i++) {
             D3D11_TEXTURE2D_DESC pd = desc;
             pd.Format = DXGI_FORMAT_R8_UNORM;
+#ifdef P4PW_SYNTHETIC_INSET
+            if (getenv("P4PW_SYNTH_INSET_EYE")) pd.BindFlags |= D3D11_BIND_RENDER_TARGET;
+#endif
             pd.Width = i == 0 ? width : y4m.chroma_width();
             pd.Height = i == 0 ? height : y4m.chroma_height();
             HR(device5->CreateTexture2D(&pd, nullptr, &plane_tex[i]));
@@ -475,7 +496,14 @@ int main(int argc, char **argv) {
     size_t total_bytes = 0;
 
     std::vector<uint8_t> cb, cr;
-    while (y4m.read_planes(y, cb, cr)) {
+    bool draws_inset = false;
+#ifdef P4PW_SYNTHETIC_INSET
+    InsetCharts inset;
+    draws_inset = getenv("P4PW_SYNTH_INSET_EYE") != nullptr;
+    if (draws_inset && (width != pico_inset::Width || height != pico_inset::Height
+        || !three_plane || !y4m.chroma444 || frame_limit < 2 || inset.Initialize(device, plane_tex))) return 1;
+#endif
+    while (draws_inset ? frames < frame_limit : y4m.read_planes(y, cb, cr)) {
         // NV12 can only carry 4:2:0, so build it from the planes and only upload it when the
         // source is subsampled. The 3-plane path handles both.
         if (!y4m.chroma444) {
@@ -504,7 +532,11 @@ int main(int argc, char **argv) {
         context->Unmap(staging_tex, 0);
         }
 
-        if (three_plane) {
+#ifdef P4PW_SYNTHETIC_INSET
+        const auto atlas_started = ProbeClock::now();
+        if (draws_inset && !inset.Render(context)) return 1;
+#endif
+        if (three_plane && !draws_inset) {
             const int chroma_w = y4m.chroma_width(), chroma_h = y4m.chroma_height();
             const uint8_t *srcs[3] = { y.data(), cb.data(), cr.data() };
             for (int i = 0; i < 3; i++) {
@@ -523,7 +555,24 @@ int main(int argc, char **argv) {
         HR(context4->Signal(fence, ++fence_value));
         context->Flush();
         HR(fence->SetEventOnCompletion(fence_value, fence_event));
-        WaitForSingleObject(fence_event, INFINITE);
+        if (WaitForSingleObject(fence_event, 10'000) != WAIT_OBJECT_0) {
+            fprintf(stderr, "FAILED waiting for D3D11 fence\n");
+            return 1;
+        }
+#ifdef P4PW_SYNTHETIC_INSET
+        if (draws_inset) {
+            const auto fence_ms = probe_ms(atlas_started);
+            const auto gpu_ms = inset.GpuMilliseconds(context);
+            if (gpu_ms < 0.0) {
+                fprintf(stderr, "FAILED reading D3D11 Atlas timers\n");
+                return 1;
+            }
+            printf("P4PW_GPU_ATLAS {\"frame\":%d,\"gpu_ms\":%.4f,\"fence_ms\":%.4f}\n",
+                   frames, gpu_ms, fence_ms);
+            if (frames + 1 == frame_limit &&
+                save_planes(device, context, plane_tex, std::string(out_path) + ".y4m")) return 1;
+        }
+#endif
 
         if (readback_mode) {
             context->CopyResource(readback_tex, shared_tex);
