@@ -1,0 +1,3256 @@
+diff --git a/alvr/dashboard/src/dashboard/mod.rs b/alvr/dashboard/src/dashboard/mod.rs
+index e7173a6..23d5be0 100644
+--- a/alvr/dashboard/src/dashboard/mod.rs
++++ b/alvr/dashboard/src/dashboard/mod.rs
+@@ -84,6 +84,11 @@ impl Dashboard {
+ 
+     // This call may block
+     fn restart_steamvr(&self, requests: &mut Vec<ServerRequest>) {
++        #[cfg(windows)]
++        if self.data_sources.pico_windows() {
++            self.data_sources.request_pico_steamvr_exit(ServerRequest::RestartSteamvr);
++            return;
++        }
+         requests.push(ServerRequest::RestartSteamvr);
+ 
+         let mut server_restarting_lock = self.server_restarting.lock();
+@@ -153,7 +158,15 @@ impl eframe::App for Dashboard {
+ 
+                     self.session = Some(*session);
+                 }
+-                EventType::ServerRequestsSelfRestart => self.restart_steamvr(&mut requests),
++                EventType::ServerRequestsSelfRestart => {
++                    #[cfg(windows)]
++                    if self.data_sources.pico_windows() {
++                        // The matched PICO driver uses its own native coordinator.
++                        alvr_common::warn!("[P4PW_RESTART] Legacy restart event ignored. Update both Windows streamer components.");
++                        continue;
++                    }
++                    self.restart_steamvr(&mut requests);
++                }
+                 EventType::AudioDevices(list) => self.settings_tab.update_audio_devices(list),
+                 #[cfg(not(target_arch = "wasm32"))]
+                 EventType::DriversList(list) => self.installation_tab.update_drivers(list),
+@@ -234,6 +247,11 @@ impl eframe::App for Dashboard {
+                                     self.restart_steamvr(&mut requests);
+                                 }
+                             } else if ui.button("Launch SteamVR").clicked() {
++                                #[cfg(windows)]
++                                if self.data_sources.pico_windows() {
++                                    self.data_sources.launch_pico_steamvr();
++                                    return;
++                                }
+                                 crate::steamvr_launcher::LAUNCHER.lock().launch_steamvr();
+                             }
+ 
+@@ -254,7 +272,7 @@ impl eframe::App for Dashboard {
+                                             .size(13.0),
+                                     );
+                                 }
+-                            })
++                            });
+                         },
+                     )
+                 });
+@@ -319,6 +337,14 @@ impl eframe::App for Dashboard {
+                 })
+                 .unwrap_or(false)
+         {
++            #[cfg(windows)]
++            if self.data_sources.pico_windows() {
++                if connected_to_server {
++                    self.data_sources.request_pico_steamvr_exit(ServerRequest::ShutdownSteamvr);
++                }
++                return;
++            }
++
+             self.data_sources.request(ServerRequest::ShutdownSteamvr);
+ 
+             crate::steamvr_launcher::LAUNCHER
+diff --git a/alvr/dashboard/src/data_sources.rs b/alvr/dashboard/src/data_sources.rs
+index 6944708..7d18728 100644
+--- a/alvr/dashboard/src/data_sources.rs
++++ b/alvr/dashboard/src/data_sources.rs
+@@ -66,9 +66,19 @@ pub struct PolledEvent {
+     pub from_dashboard: bool,
+ }
+ 
++enum DashboardCommand {
++    Request(ServerRequest),
++    #[cfg(windows)]
++    LaunchPicoSteamvr,
++}
++
+ pub struct DataSources {
++    #[cfg(windows)]
++    pico_windows: bool,
++    #[cfg(windows)]
++    web_port: u16,
+     running: Arc<RelaxedAtomic>,
+-    requests_sender: mpsc::Sender<ServerRequest>,
++    requests_sender: mpsc::Sender<DashboardCommand>,
+     events_receiver: mpsc::Receiver<PolledEvent>,
+     server_connected: Arc<RelaxedAtomic>,
+     requests_thread: Option<JoinHandle<()>>,
+@@ -88,6 +98,8 @@ impl DataSources {
+ 
+         let session_manager = get_local_session_source();
+         let port = session_manager.settings().connection.web_server_port;
++        #[cfg(windows)]
++        let pico_windows = alvr_server_io::openvr_config::pico_windows(session_manager.settings());
+         let session_source = Arc::new(Mutex::new(SessionSource::Local(Box::new(session_manager))));
+ 
+         let requests_thread = thread::spawn({
+@@ -103,13 +115,38 @@ impl DataSources {
+                     .into();
+ 
+                 while running.value() {
+-                    while let Ok(request) = requests_receiver.try_recv() {
++                    while let Ok(command) = requests_receiver.try_recv() {
++                        let request = match command {
++                            DashboardCommand::Request(request) => request,
++                            #[cfg(windows)]
++                            DashboardCommand::LaunchPicoSteamvr => {
++                                // Same FIFO and local session as preceding offline edits.
++                                if let SessionSource::Local(manager) = &mut *session_source.lock() {
++                                    crate::steamvr_launcher::LAUNCHER.lock().launch_with_session(manager);
++                                }
++                                continue;
++                            }
++                        };
+                         debug!(
+                             "Dashboard request: {}",
+                             serde_json::to_string(&request).unwrap()
+                         );
+ 
+                         if let SessionSource::Local(session_manager) = &mut *session_source.lock() {
++                            #[cfg(windows)]
++                            if pico_windows && matches!(&request,
++                                ServerRequest::UpdateSession(_) | ServerRequest::SetValues(_)
++                                | ServerRequest::UpdateClientList { .. }
++                            ) && crate::steamvr_launcher::pico_runtime_present() {
++                                // Never let the stale local manager overwrite the driver-owned
++                                // snapshot while the ping thread is catching up with a launch.
++                                if request_agent.post(&uri).header("X-ALVR", "true")
++                                    .send_json(&request).is_err()
++                                {
++                                    warn!("[P4PW_RESTART] SteamVR is changing state. Edit was not saved; retry when it is ready.");
++                                }
++                                continue;
++                            }
+                             match request {
+                                 ServerRequest::Log(_) => (),
+                                 ServerRequest::GetSession => {
+@@ -350,6 +387,10 @@ impl DataSources {
+         });
+ 
+         Self {
++            #[cfg(windows)]
++            pico_windows,
++            #[cfg(windows)]
++            web_port: port,
+             requests_sender,
+             events_receiver,
+             server_connected,
+@@ -361,7 +402,31 @@ impl DataSources {
+     }
+ 
+     pub fn request(&self, request: ServerRequest) {
+-        self.requests_sender.send(request).ok();
++        self.requests_sender.send(DashboardCommand::Request(request)).ok();
++    }
++
++    #[cfg(windows)]
++    pub fn pico_windows(&self) -> bool {
++        self.pico_windows
++    }
++
++    #[cfg(windows)]
++    pub fn launch_pico_steamvr(&self) {
++        self.requests_sender.send(DashboardCommand::LaunchPicoSteamvr).ok();
++    }
++
++    #[cfg(windows)]
++    pub fn request_pico_steamvr_exit(&self, request: ServerRequest) {
++        // Bounded direct dispatch: this command must survive a Dashboard close,
++        // and must never be retried against a different server generation.
++        let agent: ureq::Agent = ureq::Agent::config_builder()
++            .timeout_global(Some(Duration::from_millis(750)))
++            .build().into();
++        if let Err(err) = agent.post(&format!("http://127.0.0.1:{}/api/dashboard-request", self.web_port))
++            .header("X-ALVR", "true").send_json(&request)
++        {
++            warn!("[P4PW_RESTART] SteamVR exit request not acknowledged ({err}). Use the SteamVR menu if still running.");
++        }
+     }
+ 
+     pub fn poll_event(&self) -> Option<PolledEvent> {
+diff --git a/alvr/dashboard/src/main.rs b/alvr/dashboard/src/main.rs
+index bc71824..2cdb07c 100644
+--- a/alvr/dashboard/src/main.rs
++++ b/alvr/dashboard/src/main.rs
+@@ -36,7 +36,14 @@ fn main() {
+     {
+         let mut session_manager = data_sources::get_local_session_source();
+ 
+-        session_manager.clean_client_list();
++        #[cfg(windows)]
++        let own_session_file = !(alvr_server_io::openvr_config::pico_windows(session_manager.settings())
++            && steamvr_launcher::pico_runtime_present());
++        #[cfg(not(windows))]
++        let own_session_file = true;
++        if own_session_file {
++            session_manager.clean_client_list();
++        }
+ 
+         #[cfg(target_os = "linux")]
+         {
+@@ -58,7 +65,7 @@ fn main() {
+             }
+         }
+ 
+-        if session_manager.session().server_version != *ALVR_VERSION {
++        if own_session_file && session_manager.session().server_version != *ALVR_VERSION {
+             let mut session_ref = session_manager.session_mut();
+             session_ref.server_version = ALVR_VERSION.clone();
+             session_ref.client_connections.clear();
+diff --git a/alvr/dashboard/src/steamvr_launcher/mod.rs b/alvr/dashboard/src/steamvr_launcher/mod.rs
+index 6c01f01..a24e6fb 100644
+--- a/alvr/dashboard/src/steamvr_launcher/mod.rs
++++ b/alvr/dashboard/src/steamvr_launcher/mod.rs
+@@ -36,6 +36,13 @@ pub fn is_steamvr_running() -> bool {
+         != 0
+ }
+ 
++#[cfg(windows)]
++pub fn pico_runtime_present() -> bool {
++    let mut system = System::new();
++    system.refresh_processes(ProcessesToUpdate::All, true);
++    windows_steamvr::pico_runtime_present(system.processes().values().map(|p| p.name()))
++}
++
+ pub fn maybe_kill_steamvr() {
+     let mut system = System::new_all();
+ 
+@@ -118,7 +125,23 @@ impl Launcher {
+         #[cfg(target_os = "linux")]
+         linux_steamvr::linux_hardware_checks();
+ 
+-        let mut data_source = data_sources::get_local_session_source();
++        self.launch_with_session(&mut data_sources::get_local_session_source());
++    }
++
++    pub fn launch_with_session(&self, data_source: &mut alvr_server_io::ServerSessionManager) {
++        let pico = alvr_server_io::openvr_config::pico_windows(data_source.settings());
++        #[cfg(windows)]
++        if pico {
++            // vrserver can be between generations while vrmonitor owns a restart.
++            if pico_runtime_present() {
++                warn!("[P4PW_RESTART] SteamVR is running or restarting; not launching a second instance.");
++                return;
++            }
++            if let Err(err) = data_source.sync_pico_openvr_startup() {
++                warn!("[P4PW_RESTART] SteamVR launch cancelled: could not save OpenVR settings: {err}");
++                return;
++            }
++        }
+ 
+         let launch_action = &data_source
+             .settings()
+@@ -146,10 +169,12 @@ impl Launcher {
+ 
+             alvr_server_io::driver_registration(&[alvr_driver_dir.clone()], true).ok();
+ 
+-            data_source.session_mut().drivers_backup = Some(DriversBackup {
+-                alvr_path: alvr_driver_dir,
+-                other_paths: other_drivers_paths,
+-            });
++            if !pico || data_source.session().drivers_backup.is_none() {
++                data_source.session_mut().drivers_backup = Some(DriversBackup {
++                    alvr_path: alvr_driver_dir,
++                    other_paths: other_drivers_paths,
++                });
++            }
+         }
+ 
+         if let Err(err) = unblock_alvr_driver() {
+@@ -165,6 +190,10 @@ impl Launcher {
+             }
+         }
+ 
++        #[cfg(windows)]
++        if pico && pico_runtime_present() {
++            return;
++        }
+         if !is_steamvr_running() {
+             debug!("SteamVR is dead. Launching...");
+ 
+diff --git a/alvr/dashboard/src/steamvr_launcher/windows_steamvr.rs b/alvr/dashboard/src/steamvr_launcher/windows_steamvr.rs
+index f95b546..5e11bcf 100644
+--- a/alvr/dashboard/src/steamvr_launcher/windows_steamvr.rs
++++ b/alvr/dashboard/src/steamvr_launcher/windows_steamvr.rs
+@@ -1,3 +1,4 @@
++use std::ffi::OsStr;
+ use std::os::windows::process::CommandExt;
+ use std::process::Command;
+ 
+@@ -18,3 +19,18 @@ pub fn kill_process(pid: u32) {
+         .output()
+         .ok();
+ }
++
++// During a native restart, vrmonitor may still be up with no vrserver PID.
++pub fn pico_runtime_present<'a>(names: impl IntoIterator<Item = &'a OsStr>) -> bool {
++    names.into_iter().any(|name| name.eq_ignore_ascii_case("vrserver.exe")
++        || name.eq_ignore_ascii_case("vrmonitor.exe"))
++}
++
++#[cfg(test)]
++#[test]
++fn only_steamvr_processes_block_a_pico_launch() {
++    let running = |names: &[&str]| pico_runtime_present(names.iter().copied().map(OsStr::new));
++    assert!(!running(&["ALVR Dashboard.exe", "steam.exe", "not-vrserver.exe"]));
++    assert!(running(&["VrMonitor.EXE"]));
++    assert!(running(&["vrserver.exe"]));
++}
+diff --git a/alvr/server_core/src/connection.rs b/alvr/server_core/src/connection.rs
+index ecae569..39ac776 100644
+--- a/alvr/server_core/src/connection.rs
++++ b/alvr/server_core/src/connection.rs
+@@ -11,7 +11,7 @@ use crate::{
+ use alvr_adb::{WiredConnection, WiredConnectionStatus};
+ use alvr_common::{
+     con_bail, dbg_connection, debug, error,
+-    glam::{Quat, UVec2, Vec2, Vec3},
++    glam::{Quat, Vec2, Vec3},
+     info,
+     parking_lot::{Condvar, Mutex, RwLock},
+     settings_schema::Switch,
+@@ -26,11 +26,14 @@ use alvr_packets::{
+     Tracking, VideoPacketHeader, AUDIO, HAPTICS, STATISTICS, TRACKING, VIDEO,
+ };
+ use alvr_session::{
+-    BitrateMode, BodyTrackingBDConfig, BodyTrackingSinkConfig, CodecType, ControllersEmulationMode,
+-    FrameSize, H264Profile, OpenvrConfig, SessionConfig, SocketProtocol,
++    BitrateMode, CodecType, H264Profile, OpenvrConfig, SessionConfig,
++    SocketProtocol,
++};
++use alvr_server_io::openvr_config::{
++    get_unpadded_view_res, get_view_res, negotiated_config, openvr_config_with_env, select_refresh_rate, VideoChoice,
+ };
+ use alvr_sockets::{
+-    PeerType, ProtoControlSocket, StreamSocketBuilder, CONTROL_PORT, KEEPALIVE_INTERVAL,
++    ControlSocketSender, PeerType, ProtoControlSocket, StreamSocketBuilder, CONTROL_PORT, KEEPALIVE_INTERVAL,
+     KEEPALIVE_TIMEOUT, WIRED_CLIENT_HOSTNAME,
+ };
+ use std::{
+@@ -302,22 +305,6 @@ impl UdpVideoSender {
+     }
+ }
+ 
+-fn checked_eye_res(config: &FrameSize, recommended: UVec2) -> Option<alvr_common::glam::Vec2> {
+-    let res = alvr_session::beta::requested_eye_size(config, recommended);
+-    let limit = alvr_session::beta::MAX_ABSOLUTE_EYE as f32;
+-    (res.is_finite() && res.min_element() > 0. && res.max_element() <= limit).then_some(res)
+-}
+-
+-fn get_view_res(config: &FrameSize, recommended: UVec2) -> Option<UVec2> {
+-    // Align up without changing the saved dimensions (e.g. 5500 -> 5504).
+-    Some((checked_eye_res(config, recommended)? / 32.).ceil().as_uvec2() * 32)
+-}
+-
+-fn get_unpadded_view_res(config: &FrameSize, recommended: UVec2) -> Option<UVec2> {
+-    let size = checked_eye_res(config, recommended)?.round().as_uvec2();
+-    (size.min_element() != 0).then_some(size)
+-}
+-
+ /// Validates a headset menu request and saves it to the session, as a dashboard edit would.
+ fn apply_headset_settings(
+     request: &alvr_session::headset_settings::HeadsetSettingsRequest,
+@@ -423,6 +410,15 @@ fn stream_start_settings(session: &SessionConfig) -> serde_json::Map<String, ser
+     ] {
+         map.insert(format!("video.{key}"), value.unwrap_or_default());
+     }
++    if alvr_server_io::openvr_config::pico_windows(&settings) {
++        let e = &video.encoder_config;
++        map.insert("video.encoding_overrides".into(), serde_json::json!((
++            e.server_overrides_use_10bit.then_some(e.use_10bit),
++            e.server_overrides_use_full_range.then_some(e.use_full_range),
++            e.server_overrides_enable_hdr.then_some(e.enable_hdr),
++            e.server_overrides_encoding_gamma.then_some(e.encoding_gamma)
++        )));
++    }
+     if video.pyrowave.uses_pws2() {
+         // Unlike static video, the active bitrate mode is negotiated into the
+         // PWS2 epoch. Ignore the saved fields of inactive modes.
+@@ -468,204 +464,58 @@ fn changed_settings(
+     keys
+ }
+ 
+-fn openvr_config_with_env(
+-    session: &SessionConfig,
+-    env: &dyn Fn(&str) -> Option<String>,
+-) -> OpenvrConfig {
+-    let old_config = session.openvr_config.clone();
+-    let settings = session.to_settings();
+-    // Before the matches below move fields out of `settings`
+-    let pyrowave = alvr_session::beta::pyrowave_effective(&settings, env);
+-
+-    let mut controller_is_tracker = false;
+-    let mut _controller_profile = 0;
+-    let mut use_separate_hand_trackers = false;
+-    let controllers_enabled = if let Switch::Enabled(config) = settings.headset.controllers {
+-        controller_is_tracker =
+-            matches!(config.emulation_mode, ControllersEmulationMode::ViveTracker);
+-        // These numbers don't mean anything, they're just for triggering SteamVR resets.
+-        // Gaps are included in the numbering to make adding other controllers
+-        // a bit easier though.
+-        _controller_profile = match config.emulation_mode {
+-            ControllersEmulationMode::RiftSTouch => 0,
+-            ControllersEmulationMode::Quest2Touch => 1,
+-            ControllersEmulationMode::Quest3Plus => 2,
+-            ControllersEmulationMode::QuestPro => 3,
+-            ControllersEmulationMode::Pico4 => 10,
+-            ControllersEmulationMode::ValveIndex => 20,
+-            ControllersEmulationMode::ViveWand => 40,
+-            ControllersEmulationMode::ViveTracker => 41,
+-            ControllersEmulationMode::Custom { .. } => 500,
+-        };
+-        use_separate_hand_trackers = config
+-            .hand_skeleton
+-            .as_option()
+-            .map(|c| c.steamvr_input_2_0)
+-            .unwrap_or(false);
++// Condvar notifications alone can be lost between dropping the session lock and
++// parking. Latch cancellation on PICO so teardown can always join the pipeline.
++struct DisconnectSignal {
++    condvar: Condvar,
++    latched: Option<Mutex<bool>>,
++}
+ 
+-        true
+-    } else {
+-        false
+-    };
++impl DisconnectSignal {
++    fn new(pico: bool) -> Self {
++        Self { condvar: Condvar::new(), latched: pico.then(|| Mutex::new(false)) }
++    }
+ 
+-    let body_tracking_vive_enabled =
+-        if let Switch::Enabled(config) = &settings.headset.body_tracking {
+-            matches!(config.sink, BodyTrackingSinkConfig::FakeViveTracker)
++    fn notify_one(&self) {
++        if let Some(flag) = &self.latched {
++            *flag.lock() = true;
++        }
++        self.condvar.notify_one();
++    }
++
++    fn wait<T>(&self, session: &mut alvr_common::parking_lot::RwLockWriteGuard<'_, T>) {
++        if let Some(flag) = &self.latched {
++            alvr_common::parking_lot::RwLockWriteGuard::unlocked(session, || {
++                let mut signalled = flag.lock();
++                while !*signalled {
++                    self.condvar.wait(&mut signalled);
++                }
++            });
+         } else {
+-            false
+-        };
++            alvr_common::wait_rwlock(&self.condvar, session);
++        }
++    }
++}
+ 
+-    // Should be true if using full body tracking
+-    let body_tracking_has_legs = settings
+-        .headset
+-        .body_tracking
+-        .as_option()
+-        .and_then(|c| c.sources.body_tracking_fb.as_option().cloned())
+-        .map(|c| c.full_body)
+-        .or_else(|| {
+-            settings.headset.body_tracking.as_option().map(|c| {
+-                matches!(
+-                    c.sources.body_tracking_bd.as_option(),
+-                    Some(BodyTrackingBDConfig::BodyTracking { .. })
+-                )
+-            })
+-        })
+-        .unwrap_or(false);
+-
+-    // Only the selected fixed profile can set the encoder dimensions here.
+-    // For PWS2, PDF1 later sets the per-eye shifts, not the legacy gaze override.
+-    let light = (!settings.video.pyrowave.pico_inset
+-        && alvr_session::pyrowave_light_foveation_enabled(settings.video.preferred_codec,
+-            settings.video.pyrowave.light_foveated_encoding, true))
+-        .then(|| {
+-            let pw = &settings.video.pyrowave;
+-            if pw.pico_dfe {
+-                alvr_session::pico_dfe_foveation(pw.foveation_profile)
+-            } else {
+-                alvr_session::pyrowave_foveation(pw.foveation_profile)
+-            }
+-        });
+-    let enable_foveated_encoding = light.is_some();
+-    let foveation_center_size_x = light.as_ref().map_or(0.0, |c| c.center_size_x);
+-    let foveation_center_size_y = light.as_ref().map_or(0.0, |c| c.center_size_y);
+-    let foveation_center_shift_x = light.as_ref().map_or(0.0, |c| c.center_shift_x);
+-    let foveation_center_shift_y = light.as_ref().map_or(0.0, |c| c.center_shift_y);
+-    let foveation_edge_ratio_x = light.as_ref().map_or(1.0, |c| c.edge_ratio_x);
+-    let foveation_edge_ratio_y = light.as_ref().map_or(1.0, |c| c.edge_ratio_y);
+-
+-    let mut brightness = 0.0;
+-    let mut contrast = 0.0;
+-    let mut saturation = 0.0;
+-    let mut gamma = 0.0;
+-    let mut sharpening = 0.0;
+-    let enable_color_correction = if let Switch::Enabled(config) = settings.video.color_correction {
+-        brightness = config.brightness;
+-        contrast = config.contrast;
+-        saturation = config.saturation;
+-        gamma = config.gamma;
+-        sharpening = config.sharpening;
+-        true
+-    } else {
+-        false
+-    };
++impl ConnectionContext {
++    fn with_admission<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
++        if let Some(gate) = &self.pico_openvr {
++            gate.with_admission(f)
++        } else {
++            Some(f())
++        }
++    }
+ 
+-    let nvenc_overrides = settings.video.encoder_config.nvenc;
+-    let amf_controls = settings.video.encoder_config.amf;
+-
+-    OpenvrConfig {
+-        tracking_ref_only: settings.headset.tracking_ref_only,
+-        enable_vive_tracker_proxy: settings.headset.enable_vive_tracker_proxy,
+-        minimum_idr_interval_ms: settings.connection.minimum_idr_interval_ms,
+-        adapter_index: settings.video.adapter_index,
+-        codec: settings.video.preferred_codec as _,
+-        h264_profile: settings.video.encoder_config.h264_profile as u32,
+-        rate_control_mode: settings.video.encoder_config.rate_control_mode as u32,
+-        filler_data: settings.video.encoder_config.filler_data,
+-        entropy_coding: settings.video.encoder_config.entropy_coding as u32,
+-        force_hdr_srgb_correction: settings.video.encoder_config.force_hdr_srgb_correction,
+-        clamp_hdr_extended_range: settings.video.encoder_config.clamp_hdr_extended_range,
+-        enable_pre_analysis: amf_controls.enable_pre_analysis,
+-        enable_vbaq: amf_controls.enable_vbaq,
+-        enable_hmqb: amf_controls.enable_hmqb,
+-        use_preproc: amf_controls.use_preproc,
+-        preproc_sigma: amf_controls.preproc_sigma,
+-        preproc_tor: amf_controls.preproc_tor,
+-        nvenc_quality_preset: nvenc_overrides.quality_preset as u32,
+-        amd_encoder_quality_preset: amf_controls.quality_preset as u32,
+-        force_sw_encoding: settings
+-            .video
+-            .encoder_config
+-            .software
+-            .force_software_encoding,
+-        sw_thread_count: settings.video.encoder_config.software.thread_count,
+-        controllers_enabled,
+-        controller_is_tracker,
+-        body_tracking_vive_enabled,
+-        body_tracking_has_legs,
+-        enable_foveated_encoding,
+-        foveation_center_size_x,
+-        foveation_center_size_y,
+-        foveation_center_shift_x,
+-        foveation_center_shift_y,
+-        foveation_edge_ratio_x,
+-        foveation_edge_ratio_y,
+-        enable_color_correction,
+-        brightness,
+-        contrast,
+-        saturation,
+-        gamma,
+-        sharpening,
+-        linux_async_compute: settings.extra.patches.linux_async_compute,
+-        linux_async_reprojection: settings.extra.patches.linux_async_reprojection,
+-        nvenc_tuning_preset: nvenc_overrides.tuning_preset as u32,
+-        nvenc_multi_pass: nvenc_overrides.multi_pass as u32,
+-        nvenc_adaptive_quantization_mode: nvenc_overrides.adaptive_quantization_mode as u32,
+-        nvenc_low_delay_key_frame_scale: nvenc_overrides.low_delay_key_frame_scale,
+-        nvenc_refresh_rate: nvenc_overrides.refresh_rate,
+-        enable_intra_refresh: nvenc_overrides.enable_intra_refresh,
+-        intra_refresh_period: nvenc_overrides.intra_refresh_period,
+-        intra_refresh_count: nvenc_overrides.intra_refresh_count,
+-        max_num_ref_frames: nvenc_overrides.max_num_ref_frames,
+-        gop_length: nvenc_overrides.gop_length,
+-        p_frame_strategy: nvenc_overrides.p_frame_strategy,
+-        nvenc_rate_control_mode: nvenc_overrides.rate_control_mode,
+-        rc_buffer_size: nvenc_overrides.rc_buffer_size,
+-        rc_initial_delay: nvenc_overrides.rc_initial_delay,
+-        rc_max_bitrate: nvenc_overrides.rc_max_bitrate,
+-        rc_average_bitrate: nvenc_overrides.rc_average_bitrate,
+-        nvenc_enable_weighted_prediction: nvenc_overrides.enable_weighted_prediction,
+-        capture_frame_dir: settings.extra.capture.capture_frame_dir,
+-        amd_bitrate_corruption_fix: settings.video.bitrate.image_corruption_fix,
+-        use_separate_hand_trackers,
+-        pyrowave_enabled: pyrowave.enabled,
+-        pico_inset: settings.video.pyrowave.pico_inset,
+-        pyrowave_wavelet_53: pyrowave.wavelet_53,
+-        pyrowave_wavelet_haar: pyrowave.wavelet_haar,
+-        pyrowave_decode_path: pyrowave.decode_path as u32,
+-        pyrowave_chroma_444: settings.video.pyrowave.chroma_444,
+-        render_downsample_filter: settings.video.pyrowave.render_downsample_filter as u32,
+-        pyrowave_latency_stamp: settings.video.pyrowave.latency_stamp,
+-        pyrowave_game_frames_only: settings.video.pyrowave.game_frames_only,
+-        pyrowave_quality_floor: if settings.video.pyrowave.skip_invisible_detail { 56 } else { 0 },
+-        pyrowave_pc_sharpening: if settings.video.pyrowave.sharpening_location
+-            == alvr_session::SharpeningLocation::Pc
+-        {
+-            settings.video.pyrowave.sharpening.min(100)
++    fn accepting_connections(&self) -> bool {
++        self.with_admission(|| ()).is_some()
++    }
++
++    fn wait_for_connection_retry(&self) {
++        if let Some(gate) = &self.pico_openvr {
++            gate.wait_for_retry(RETRY_CONNECT_MIN_INTERVAL);
+         } else {
+-            0
+-        },
+-        _controller_profile,
+-        _server_impl_debug: settings.extra.logging.debug_groups.server_impl,
+-        _client_impl_debug: settings.extra.logging.debug_groups.client_impl,
+-        _server_core_debug: settings.extra.logging.debug_groups.server_core,
+-        _client_core_debug: settings.extra.logging.debug_groups.client_core,
+-        _conncection_debug: settings.extra.logging.debug_groups.connection,
+-        _sockets_debug: settings.extra.logging.debug_groups.sockets,
+-        _server_gfx_debug: settings.extra.logging.debug_groups.server_gfx,
+-        _client_gfx_debug: settings.extra.logging.debug_groups.client_gfx,
+-        _encoder_debug: settings.extra.logging.debug_groups.encoder,
+-        _decoder_debug: settings.extra.logging.debug_groups.decoder,
+-        ..old_config
++            thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
++        }
+     }
+ }
+ 
+@@ -673,6 +523,9 @@ fn openvr_config_with_env(
+ pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<LifecycleState>>) {
+     dbg_connection!("handshake_loop: Begin");
+ 
++    if !ctx.accepting_connections() {
++        return;
++    }
+     let mut welcome_socket = match WelcomeSocket::new() {
+         Ok(socket) => socket,
+         Err(e) => {
+@@ -683,7 +536,7 @@ pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
+ 
+     let mut wired_connection = None;
+ 
+-    while *lifecycle_state.read() != LifecycleState::ShuttingDown {
++    while ctx.accepting_connections() && *lifecycle_state.read() != LifecycleState::ShuttingDown {
+         dbg_connection!("handshake_loop: Try connect to wired device");
+ 
+         let mut wired_client_ips = HashMap::new();
+@@ -782,7 +635,7 @@ pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
+             )
+             .is_ok()
+         {
+-            thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
++            ctx.wait_for_connection_retry();
+             continue;
+         }
+ 
+@@ -815,7 +668,7 @@ pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
+             )
+             .is_ok()
+         {
+-            thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
++            ctx.wait_for_connection_retry();
+             continue;
+         }
+ 
+@@ -833,17 +686,20 @@ pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
+                 Err(e) => {
+                     warn!("UDP handshake listening error: {e:?}");
+ 
+-                    thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
++                    ctx.wait_for_connection_retry();
+                     continue;
+                 }
+             };
+ 
+             if clients.is_empty() {
+-                thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
++                ctx.wait_for_connection_retry();
+                 continue;
+             }
+ 
+             for (client_hostname, client_ip) in clients {
++                if !ctx.accepting_connections() {
++                    break;
++                }
+                 let trusted = {
+                     let mut session_manager = SESSION_MANAGER.write();
+ 
+@@ -876,25 +732,25 @@ pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
+                         .map(|c| c.connection_state == ConnectionState::Disconnected)
+                         .unwrap_or(false)
+                 {
+-                    if let Err(e) = try_connect(
++                    if try_connect(
+                         Arc::clone(&ctx),
+                         Arc::clone(&lifecycle_state),
+                         [(client_ip, client_hostname.clone())].into_iter().collect(),
+-                    ) {
++                    ).is_err() && ctx.accepting_connections() {
+                         error!("Could not initiate paired connection");
+                     }
+                 }
+ 
+-                thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
++                ctx.wait_for_connection_retry();
+             }
+         } else {
+-            thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
++            ctx.wait_for_connection_retry();
+         }
+     }
+ 
+     alvr_common::dbg_connection!("handshake_loop: Joining connection threads");
+ 
+-    // At this point, LIFECYCLE_STATE == ShuttingDown, so all threads are already terminating
++    // Admission is closed on PICO, or the core is shutting down. Join the workers.
+     for thread in ctx.connection_threads.lock().drain(..) {
+         thread.join().ok();
+     }
+@@ -919,11 +775,31 @@ fn try_connect(
+ ) -> ConResult {
+     dbg_connection!("try_connect: Finding client and creating control socket");
+ 
+-    let (proto_socket, client_ip) = ProtoControlSocket::connect_to(
+-        Duration::from_secs(1),
+-        PeerType::AnyClient(client_ips.keys().cloned().collect()),
+-    )?;
++    if !ctx.accepting_connections() {
++        return Ok(());
++    }
++    let timeout = Duration::from_secs(1);
++    let (proto_socket, client_ip) = if ctx.pico_openvr.is_some() {
++        let mut dial = alvr_common::try_again();
++        let per_address = timeout / (client_ips.len() as u32).max(1);
++        for &ip in client_ips.keys() {
++            if !ctx.accepting_connections() {
++                return Ok(());
++            }
++            dial = ProtoControlSocket::connect_to(per_address, PeerType::AnyClient(vec![ip]));
++            if dial.is_ok() {
++                break;
++            }
++        }
++        dial?
++    } else {
++        ProtoControlSocket::connect_to(timeout, PeerType::AnyClient(client_ips.keys().copied().collect()))?
++    };
+ 
++    // A TCP dial already in flight at the time of a restart must not start a handshake.
++    if !ctx.accepting_connections() {
++        return Ok(());
++    }
+     let Some(client_hostname) = client_ips.remove(&client_ip) else {
+         con_bail!("unreachable");
+     };
+@@ -940,32 +816,70 @@ fn try_connect(
+                 client_hostname.clone(),
+                 client_ip,
+             ) {
+-                // A headset app still starting answers late; the server tries again.
+-                if matches!(e, ConnectionError::TryAgain(_)) {
++                // Cancellation while a socket operation was pending is not a pairing error.
++                if !ctx.accepting_connections() {
++                    debug!("Handshake cancelled during SteamVR teardown");
++                } else if matches!(e, ConnectionError::TryAgain(_)) {
+                     info!("Paired handshake timed out");
+                 } else {
+                     error!("Paired handshake failed");
+                 }
+             }
+ 
+-            let mut clients_to_be_removed = ctx.clients_to_be_removed.lock();
+-
+-            let action = if clients_to_be_removed.contains(&client_hostname) {
+-                clients_to_be_removed.remove(&client_hostname);
++            // Match web_server's lock order when removing a connected client.
++            let mut manager = SESSION_MANAGER.write();
++            let action = if ctx.clients_to_be_removed.lock().remove(&client_hostname) {
+ 
+                 ClientListAction::RemoveEntry
+             } else {
+                 ClientListAction::SetConnectionState(ConnectionState::Disconnected)
+             };
+-            SESSION_MANAGER
+-                .write()
+-                .update_client_list(client_hostname, action);
++            manager.update_client_list(client_hostname, action);
+         }
+     }));
+ 
+     Ok(())
+ }
+ 
++/// Complete the existing control handshake. A restart is a successful terminal
++/// outcome, not a StartStream failure or a handshake to be retried in this process.
++fn begin_control_stream(
++    gate: Option<&crate::pico_restart::PicoOpenvr>,
++    manager: &mut alvr_server_io::ServerSessionManager,
++    control: &mut ControlSocketSender<ServerControlPacket>,
++    next: OpenvrConfig,
++    caps: &alvr_packets::VideoStreamingCapabilities,
++) -> ConResult<bool> {
++    if let Some(gate) = gate {
++        let accepted = gate.accept_config(
++            &next,
++            || manager.commit_openvr(next.clone(), Some(caps))
++                .inspect_err(|err| error!("[P4PW_RESTART] Could not save negotiated OpenVR config: {err}")),
++            || {
++                info!("[P4PW_RESTART] Next OpenVR snapshot saved; ending handshake and closing admission");
++                if let Err(err) = control.send(&ServerControlPacket::Restarting) {
++                    debug!("[P4PW_RESTART] Peer left before the restart notice: {err}");
++                }
++            },
++        ).to_con()?;
++        if !accepted {
++            return Ok(false);
++        }
++        let Some(sent) = gate.with_admission(|| control.send(&ServerControlPacket::StartStream)) else {
++            return Ok(false);
++        };
++        sent.to_con()?;
++    } else {
++        if manager.session().openvr_config != next {
++            manager.session_mut().openvr_config = next;
++            control.send(&ServerControlPacket::Restarting).ok();
++            crate::notify_restart_driver();
++        }
++        control.send(&ServerControlPacket::StartStream).to_con()?;
++    }
++    Ok(true)
++}
++
+ fn connection_pipeline(
+     ctx: Arc<ConnectionContext>,
+     lifecycle_state: Arc<RwLock<LifecycleState>>,
+@@ -980,6 +894,14 @@ fn connection_pipeline(
+     // temporarily relocked while shutting down the threads.
+     let mut session_manager_lock = SESSION_MANAGER.write();
+ 
++    if !ctx.accepting_connections() {
++        return Ok(());
++    }
++    if ctx.pico_openvr.is_some() {
++        // A slow or disappearing peer cannot hold the session/gate locks in write_all.
++        proto_socket.set_write_timeout(STREAMING_RECV_TIMEOUT).to_con()?;
++    }
++
+     dbg_connection!("connection_pipeline: Setting client state in session");
+     session_manager_lock.update_client_list(
+         client_hostname.clone(),
+@@ -990,7 +912,7 @@ fn connection_pipeline(
+         ClientListAction::UpdateCurrentIp(Some(client_ip)),
+     );
+ 
+-    let disconnect_notif = Arc::new(Condvar::new());
++    let disconnect_notif = Arc::new(DisconnectSignal::new(ctx.pico_openvr.is_some()));
+ 
+     dbg_connection!("connection_pipeline: Getting client status packet");
+     let connection_result = match proto_socket.recv(HANDSHAKE_ACTION_TIMEOUT) {
+@@ -1003,6 +925,10 @@ fn connection_pipeline(
+         Err(e) => return Err(e),
+     };
+ 
++    if !ctx.accepting_connections() {
++        return Ok(());
++    }
++
+     let (maybe_streaming_caps, pico_client) = if let ClientConnectionResult::ConnectionAccepted {
+         client_protocol_id,
+         display_name,
+@@ -1082,7 +1008,12 @@ fn connection_pipeline(
+         con_bail!("Quest3-Pyrowave: requested {} Hz unsupported; client-confirmed rates {:?}. Reopen the app to probe rates; choose a confirmed mode.{hint}",
+             initial_settings.video.preferred_fps, streaming_caps.supported_refresh_rates);
+     }
+-    let fps = {
++    let fps = if ctx.pico_openvr.is_some() {
++        select_refresh_rate(initial_settings.video.preferred_fps, &streaming_caps.supported_refresh_rates)
++            .ok_or_else(|| alvr_common::anyhow::anyhow!("No usable preferred/runtime display period"))
++            .to_con()?
++    } else {
++        // Preserve the existing Quest/Linux display-rate negotiation.
+         let mut best_match = 0_f32;
+         let mut min_diff = f32::MAX;
+         for rate in &streaming_caps.supported_refresh_rates {
+@@ -1102,87 +1033,23 @@ fn connection_pipeline(
+         warn!("Chosen refresh rate not supported. Using {fps}Hz");
+     }
+ 
+-    let enable_foveated_encoding = !inset && alvr_session::pyrowave_light_foveation_enabled(
+-        initial_settings.video.preferred_codec, initial_settings.video.pyrowave.light_foveated_encoding,
+-        streaming_caps.supports_foveated_encoding);
+-
+-    let encoder_profile = if initial_settings.video.encoder_config.h264_profile == H264Profile::High
+-    {
+-        let profile = if streaming_caps.encoder_high_profile {
+-            H264Profile::High
+-        } else {
+-            H264Profile::Main
+-        };
+-
+-        if profile != H264Profile::High {
+-            warn!("High profile encoding is not supported by the client.");
+-        }
+-
+-        profile
+-    } else {
+-        initial_settings.video.encoder_config.h264_profile
+-    };
+-
+-    let mut enable_10_bits_encoding = if initial_settings
+-        .video
+-        .encoder_config
+-        .server_overrides_use_10bit
++    let video = VideoChoice::for_client(&initial_settings, Some(&streaming_caps));
++    let codec = video.codec;
++    let enable_foveated_encoding = video.enable_foveated_encoding;
++    let use_full_range = video.use_full_range;
++    let enable_hdr = video.enable_hdr;
++    let encoding_gamma = video.encoding_gamma;
++    if initial_settings.video.encoder_config.h264_profile == H264Profile::High
++        && video.h264_profile != H264Profile::High
+     {
+-        initial_settings.video.encoder_config.use_10bit
+-    } else {
+-        streaming_caps.prefer_10bit
+-    };
+-
+-    if enable_10_bits_encoding && !streaming_caps.encoder_10_bits {
++        warn!("High profile encoding is not supported by the client.");
++    }
++    if video.requested_10bit && !video.enable_10bit {
+         warn!("10 bits encoding is not supported by the client.");
+-        enable_10_bits_encoding = false
+     }
+-
+-    let use_full_range = if initial_settings
+-        .video
+-        .encoder_config
+-        .server_overrides_use_full_range
+-    {
+-        initial_settings.video.encoder_config.use_full_range
+-    } else {
+-        streaming_caps.prefer_full_range
+-    };
+-
+-    let enable_hdr = if initial_settings
+-        .video
+-        .encoder_config
+-        .server_overrides_enable_hdr
+-    {
+-        initial_settings.video.encoder_config.enable_hdr
+-    } else {
+-        streaming_caps.prefer_hdr
+-    };
+-
+-    let encoding_gamma = if initial_settings
+-        .video
+-        .encoder_config
+-        .server_overrides_encoding_gamma
+-    {
+-        initial_settings.video.encoder_config.encoding_gamma
+-    } else {
+-        streaming_caps.preferred_encoding_gamma
+-    };
+-
+-    let codec = if initial_settings.video.preferred_codec == CodecType::AV1 {
+-        let codec = if streaming_caps.encoder_av1 {
+-            CodecType::AV1
+-        } else {
+-            CodecType::Hevc
+-        };
+-
+-        if codec != CodecType::AV1 {
+-            warn!("AV1 encoding is not supported by the client.");
+-        }
+-
+-        codec
+-    } else {
+-        initial_settings.video.preferred_codec
+-    };
++    if initial_settings.video.preferred_codec == CodecType::AV1 && video.codec != CodecType::AV1 {
++        warn!("AV1 encoding is not supported by the client.");
++    }
+ 
+     #[cfg_attr(target_os = "linux", allow(unused_variables))]
+     let game_audio_sample_rate = if let Switch::Enabled(game_audio_config) =
+@@ -1265,7 +1132,7 @@ fn connection_pipeline(
+             );
+             if !cfg!(windows) || !streaming_caps.dfe.pico_inset_v2 || codec != CodecType::PyroWave
+                 || !effective.wavelet_53 || effective.decode_path == alvr_session::PyroWaveDecodePath::Fragment
+-                || !use_full_range || enable_hdr || enable_10_bits_encoding
++                || !use_full_range || enable_hdr || video.enable_10bit
+             {
+                 error!("[P4PW_INSET] requires a matched PDF2 client and Windows SDR/full-range 8-bit CDF 5/3 Compute");
+                 con_bail!("Inset negotiation unsupported; select the matching preset/client or a legacy mode");
+@@ -1325,40 +1192,30 @@ fn connection_pipeline(
+         },
+     )
+     .to_con()?;
+-    proto_socket.send(&stream_config_packet).to_con()?;
++    let Some(sent) = ctx.with_admission(|| proto_socket.send(&stream_config_packet)) else {
++        return Ok(());
++    };
++    sent.to_con()?;
+ 
+     let (mut control_sender, mut control_receiver) =
+         proto_socket.split(STREAMING_RECV_TIMEOUT).to_con()?;
+ 
+-    let mut new_openvr_config = contruct_openvr_config(session_manager_lock.session());
+-    new_openvr_config.eye_resolution_width = stream_view_resolution.x;
+-    new_openvr_config.eye_resolution_height = stream_view_resolution.y;
+-    new_openvr_config.target_eye_resolution_width = target_view_resolution.x;
+-    new_openvr_config.target_eye_resolution_height = target_view_resolution.y;
+-    new_openvr_config.refresh_rate = fps as _;
+-    new_openvr_config.enable_foveated_encoding = enable_foveated_encoding;
+-    new_openvr_config.h264_profile = encoder_profile as _;
+-    new_openvr_config.use_10bit_encoder = enable_10_bits_encoding;
+-    new_openvr_config.use_full_range_encoding = use_full_range;
+-    new_openvr_config.enable_hdr = enable_hdr;
+-    new_openvr_config.encoding_gamma = encoding_gamma;
+-    new_openvr_config.codec = codec as _;
+-
+-    if session_manager_lock.session().openvr_config != new_openvr_config {
+-        session_manager_lock.session_mut().openvr_config = new_openvr_config;
+-
+-        control_sender.send(&ServerControlPacket::Restarting).ok();
+-
+-        crate::notify_restart_driver();
++    let new_openvr_config = negotiated_config(
++        session_manager_lock.session(), &video, stream_view_resolution, target_view_resolution,
++        fps, &alvr_session::beta::process_env,
++    );
++    if !begin_control_stream(
++        ctx.pico_openvr.as_ref(), &mut session_manager_lock, &mut control_sender,
++        new_openvr_config, &streaming_caps,
++    )? {
++        return Ok(());
+     }
+     let stream_start_baseline = stream_start_settings(session_manager_lock.session());
+ 
+-    dbg_connection!("connection_pipeline: Send StartStream packet");
+-    control_sender
+-        .send(&ServerControlPacket::StartStream)
+-        .to_con()?;
+-
+     let signal = control_receiver.recv(HANDSHAKE_ACTION_TIMEOUT)?;
++    if !ctx.accepting_connections() {
++        return Ok(());
++    }
+     if !matches!(signal, ClientControlPacket::StreamReady) {
+         con_bail!("Got unexpected packet waiting for stream ack");
+     }
+@@ -1430,6 +1287,9 @@ fn connection_pipeline(
+         initial_settings.connection.packet_size as _,
+     )?;
+ 
++    if !ctx.accepting_connections() {
++        return Ok(());
++    }
+     let mut video_sender = stream_socket.request_stream(VIDEO);
+ 
+     // PyroWave over UDP, Wi-Fi only: adb forwards TCP alone, and USB has the wired connections.
+@@ -1467,6 +1327,12 @@ fn connection_pipeline(
+             if udp_video.is_some() { "wifi-udp" } else { "stream-socket" }, pyrowave.enabled,
+             target_view_resolution.x, target_view_resolution.y, stream_view_resolution.x, stream_view_resolution.y);
+     }
++    // Resolve the fallible audio device setup before spawning any stream workers.
++    // A disappeared virtual mic must not abandon live video/audio JoinHandles.
++    #[cfg(not(target_os = "linux"))]
++    let microphone_pair = initial_settings.audio.microphone.as_option()
++        .map(|config| alvr_audio::AudioDevice::new_virtual_microphone_pair(config.devices.clone()))
++        .transpose().to_con()?;
+     let wired_video_connections = initial_settings.video.pyrowave.wired_video_connections;
+     let mut wired_video = (wired && pyrowave.enabled && wired_video_connections > 0)
+         .then(|| connect_wired_video(client_ip, wired_video_connections))
+@@ -1614,8 +1480,7 @@ fn connection_pipeline(
+         if let Switch::Enabled(config) = initial_settings.audio.microphone.clone() {
+             #[cfg(not(target_os = "linux"))]
+             #[allow(unused_variables)]
+-            let (sink, source) =
+-                alvr_audio::AudioDevice::new_virtual_microphone_pair(config.devices).to_con()?;
++            let (sink, source) = microphone_pair.expect("enabled microphone was resolved above");
+ 
+             #[cfg(windows)]
+             if let Ok(id) = alvr_audio::get_windows_device_id(&source) {
+@@ -2114,6 +1979,8 @@ fn connection_pipeline(
+     });
+ 
+     let lifecycle_check_thread = thread::spawn({
++        let ctx = Arc::clone(&ctx);
++        let restart_notice = ctx.pico_openvr.as_ref().map(|_| Arc::clone(&control_sender));
+         let disconnect_notif = Arc::clone(&disconnect_notif);
+         let client_hostname = client_hostname.clone();
+         move || {
+@@ -2124,10 +1991,18 @@ fn connection_pipeline(
+                 .map(|c| c.connection_state == ConnectionState::Streaming)
+                 .unwrap_or(false)
+                 && *lifecycle_state.read() == LifecycleState::Resumed
++                && ctx.accepting_connections()
+             {
+-                thread::sleep(STREAMING_RECV_TIMEOUT);
++                if let Some(gate) = &ctx.pico_openvr {
++                    gate.wait_for_retry(STREAMING_RECV_TIMEOUT);
++                } else {
++                    thread::sleep(STREAMING_RECV_TIMEOUT);
++                }
+             }
+ 
++            if let Some(sender) = restart_notice.filter(|_| ctx.pico_openvr.as_ref().is_some_and(|gate| gate.restarting())) {
++                sender.lock().send(&ServerControlPacket::Restarting).ok();
++            }
+             disconnect_notif.notify_one()
+         }
+     });
+@@ -2153,17 +2028,18 @@ fn connection_pipeline(
+         crate::create_recording_file(&ctx, session_manager_lock.settings());
+     }
+ 
+-    session_manager_lock.update_client_list(
+-        client_hostname.clone(),
+-        ClientListAction::SetConnectionState(ConnectionState::Streaming),
+-    );
+-
+-    ctx.events_sender
+-        .send(ServerCoreEvent::ClientConnected)
+-        .ok();
++    let announced = ctx.with_admission(|| {
++        session_manager_lock.update_client_list(
++            client_hostname.clone(),
++            ClientListAction::SetConnectionState(ConnectionState::Streaming),
++        );
++        ctx.events_sender.send(ServerCoreEvent::ClientConnected).ok();
++    }).is_some();
+ 
+-    dbg_connection!("connection_pipeline: handshake finished; unlocking streams");
+-    alvr_common::wait_rwlock(&disconnect_notif, &mut session_manager_lock);
++    if announced {
++        dbg_connection!("connection_pipeline: handshake finished; unlocking streams");
++        disconnect_notif.wait(&mut session_manager_lock);
++    }
+     dbg_connection!("connection_pipeline: Begin connection shutdown");
+ 
+     // This requests shutdown from threads
+@@ -2185,7 +2061,7 @@ fn connection_pipeline(
+         .settings()
+         .connection
+         .enable_on_disconnect_script;
+-    if enable_on_disconnect_script {
++    if announced && enable_on_disconnect_script {
+         let on_disconnect_script = FILESYSTEM_LAYOUT
+             .get()
+             .map(|l| l.disconnect_script())
+@@ -2218,9 +2094,9 @@ fn connection_pipeline(
+     keepalive_thread.join().ok();
+     lifecycle_check_thread.join().ok();
+ 
+-    ctx.events_sender
+-        .send(ServerCoreEvent::ClientDisconnected)
+-        .ok();
++    if announced {
++        ctx.events_sender.send(ServerCoreEvent::ClientDisconnected).ok();
++    }
+ 
+     dbg_connection!("connection_pipeline: End");
+ 
+@@ -2230,6 +2106,74 @@ fn connection_pipeline(
+ #[cfg(test)]
+ mod beta_tests {
+     use super::*;
++    use alvr_common::glam::UVec2;
++    use alvr_session::FrameSize;
++
++    #[test]
++    fn pico_restart_is_terminal_on_the_existing_control_wire() {
++        use std::{io::Read, net::{TcpListener, TcpStream}};
++        use crate::pico_restart::{Intent, PicoOpenvr};
++        use alvr_server_io::ServerSessionManager;
++
++        fn control_pair() -> (ControlSocketSender<ServerControlPacket>, TcpStream) {
++            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
++            let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
++            peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
++            let (socket, _) = ProtoControlSocket::connect_to(
++                Duration::from_secs(1), PeerType::Server(&listener),
++            ).unwrap_or_else(|err| panic!("{err}"));
++            let (control, _) = socket.split::<ServerControlPacket, ClientControlPacket>(
++                Duration::from_secs(1),
++            ).unwrap();
++            (control, peer)
++        }
++        fn read_control(peer: &mut TcpStream) -> ServerControlPacket {
++            let mut len = [0; 4];
++            peer.read_exact(&mut len).unwrap();
++            let mut data = vec![0; u32::from_be_bytes(len) as usize];
++            peer.read_exact(&mut data).unwrap();
++            bincode::deserialize(&data).unwrap()
++        }
++        let caps = alvr_packets::decode_video_streaming_capabilities(
++            &alvr_packets::VideoStreamingCapabilitiesLegacy {
++                default_view_resolution: UVec2::splat(2048),
++                supported_refresh_rates_plus_extra_data: vec![90.0],
++                microphone_sample_rate: 0,
++            }
++        ).unwrap();
++        let mut manager = ServerSessionManager::new(None);
++        let loaded = manager.session().openvr_config.clone();
++        let pending = OpenvrConfig { refresh_rate: 90, ..loaded.clone() };
++        let gate = PicoOpenvr::new(loaded);
++        let (mut control, mut peer) = control_pair();
++        assert!(!begin_control_stream(Some(&gate), &mut manager, &mut control, pending.clone(), &caps).unwrap_or_else(|err| panic!("{err}")));
++        assert!(matches!(read_control(&mut peer), ServerControlPacket::Restarting));
++        drop(control);
++        assert_eq!(peer.read(&mut [0]).unwrap(), 0, "no StartStream follows Restarting");
++        assert_eq!(manager.session().openvr_config, pending);
++
++        // Even though disk now says the new config, this process cannot stream it.
++        let (mut control, mut peer) = control_pair();
++        assert!(!begin_control_stream(Some(&gate), &mut manager, &mut control, pending.clone(), &caps).unwrap_or_else(|err| panic!("{err}")));
++        drop(control);
++        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
++        assert_eq!(gate.poll(Instant::now(), false), crate::PicoSteamvrAction::Restart);
++
++        let next_process = PicoOpenvr::new(pending.clone());
++        let (mut control, mut peer) = control_pair();
++        assert!(begin_control_stream(Some(&next_process), &mut manager, &mut control, pending.clone(), &caps).unwrap_or_else(|err| panic!("{err}")));
++        assert!(matches!(read_control(&mut peer), ServerControlPacket::StartStream));
++        next_process.request(Intent::Shutdown);
++        assert!(!next_process.accepting());
++    }
++
++    #[test]
++    fn pico_disconnect_notification_is_retained_before_the_waiter_parks() {
++        let signal = DisconnectSignal::new(true);
++        let session = RwLock::new(());
++        signal.notify_one();
++        signal.wait(&mut session.write());
++    }
+ 
+     #[test]
+     fn dfe_views_use_the_same_normalized_cants_for_projection_and_openvr() {
+diff --git a/alvr/server_core/src/lib.rs b/alvr/server_core/src/lib.rs
+index 825cc1a..f66b463 100644
+--- a/alvr/server_core/src/lib.rs
++++ b/alvr/server_core/src/lib.rs
+@@ -5,6 +5,7 @@ mod hand_gestures;
+ mod haptics;
+ mod input_mapping;
+ mod logging_backend;
++mod pico_restart;
+ mod pws2_send;
+ mod sockets;
+ mod statistics;
+@@ -13,6 +14,7 @@ mod web_server;
+ 
+ pub use c_api::*;
+ pub use logging_backend::init_logging;
++pub use pico_restart::PicoSteamvrAction;
+ pub use tracking::{extrapolate_head_motion, HandType};
+ 
+ use crate::connection::VideoPacket;
+@@ -32,7 +34,7 @@ use alvr_packets::{
+     VideoPacketHeader,
+ };
+ use alvr_server_io::ServerSessionManager;
+-use alvr_session::{CodecType, OpenvrProperty, Settings};
++use alvr_session::{CodecType, OpenvrConfig, OpenvrProperty, Settings};
+ use alvr_sockets::StreamSender;
+ use bitrate::{BitrateManager, DynamicEncoderParams};
+ use statistics::StatisticsManager;
+@@ -107,6 +109,7 @@ pub enum ServerCoreEvent {
+ 
+ pub mod dfe;
+ pub struct ConnectionContext {
++    pico_openvr: Option<pico_restart::PicoOpenvr>,
+     dfe: Mutex<dfe::Producer>,
+     events_sender: mpsc::Sender<ServerCoreEvent>,
+     statistics_manager: RwLock<Option<StatisticsManager>>,
+@@ -189,7 +192,23 @@ pub struct ServerCoreContext {
+ }
+ 
+ impl ServerCoreContext {
++    /// Only the PICO Windows OpenVR driver uses the native restart lifecycle.
++    pub fn prepare_pico_openvr_startup() -> Option<OpenvrConfig> {
++        let mut manager = SESSION_MANAGER.write();
++        if !alvr_server_io::openvr_config::pico_windows(manager.settings()) {
++            return None;
++        }
++        if let Err(err) = manager.sync_pico_openvr_startup() {
++            error!("[P4PW_RESTART] Could not save OpenVR startup snapshot: {err}");
++        }
++        Some(manager.session().openvr_config.clone())
++    }
++
+     pub fn new() -> (Self, mpsc::Receiver<ServerCoreEvent>) {
++        Self::new_openvr(None)
++    }
++
++    pub fn new_openvr(loaded: Option<OpenvrConfig>) -> (Self, mpsc::Receiver<ServerCoreEvent>) {
+         dbg_server_core!("Creating");
+ 
+         if SESSION_MANAGER
+@@ -219,6 +238,7 @@ impl ServerCoreContext {
+         );
+ 
+         let connection_context = Arc::new(ConnectionContext {
++            pico_openvr: loaded.map(pico_restart::PicoOpenvr::new),
+             dfe: Mutex::new(Default::default()),
+             events_sender,
+             statistics_manager: RwLock::new(Some(stats)),
+@@ -254,9 +274,26 @@ impl ServerCoreContext {
+         )
+     }
+ 
++    pub fn pico_steamvr_action(&self, exiting: bool) -> PicoSteamvrAction {
++        self.connection_context.pico_openvr.as_ref().map_or(
++            PicoSteamvrAction::None,
++            |lifecycle| lifecycle.poll(Instant::now(), exiting),
++        )
++    }
++
++    pub fn begin_pico_runtime_exit(&self) {
++        if let Some(gate) = &self.connection_context.pico_openvr {
++            gate.runtime_exiting();
++        }
++    }
++
+     pub fn start_connection(&self) {
+         dbg_server_core!("start_connection");
+ 
++        if self.connection_context.pico_openvr.as_ref().is_some_and(|gate| !gate.accepting()) {
++            return;
++        }
++
+         // Note: Idle state is not used on the server side
+         *self.lifecycle_state.write() = LifecycleState::Resumed;
+ 
+@@ -595,6 +632,10 @@ impl Drop for ServerCoreContext {
+     fn drop(&mut self) {
+         dbg_server_core!("Drop");
+ 
++        let pico = self.connection_context.pico_openvr.as_ref();
++        if let Some(gate) = pico {
++            gate.runtime_exiting();
++        }
+         // Invoke connection runtimes shutdown
+         *self.lifecycle_state.write() = LifecycleState::ShuttingDown;
+ 
+@@ -627,28 +668,37 @@ impl Drop for ServerCoreContext {
+             thread.join().ok();
+         }
+ 
+-        // apply openvr config for the next launch
+-        dbg_server_core!("Setting restart settings chache");
+-        {
+-            let mut session_manager_lock = SESSION_MANAGER.write();
+-            session_manager_lock.session_mut().openvr_config =
+-                connection::contruct_openvr_config(session_manager_lock.session());
++        if pico.is_none() {
++            // Legacy (Quest/Linux) restart settings cache.
++            let mut manager = SESSION_MANAGER.write();
++            manager.session_mut().openvr_config = connection::contruct_openvr_config(manager.session());
++        } else {
++            // Do not recalculate the persisted driver snapshot on a PICO restart.
++            // Every worker was joined above. Clear stale bookkeeping once rather
++            // than polling a state that has no remaining worker to change it.
++            self.webserver_runtime.take();
++            SESSION_MANAGER.write().finish_disconnecting_clients();
+         }
+ 
+-        dbg_server_core!("Restore drivers registration backup");
+-        if let Some(backup) = SESSION_MANAGER.write().session_mut().drivers_backup.take() {
+-            alvr_server_io::driver_registration(&backup.other_paths, true).ok();
+-            alvr_server_io::driver_registration(&[backup.alvr_path], false).ok();
++        // SteamVR owns PICO's restart. Its replacement process must find the
++        // same driver registered; restore the previous set only on a real stop.
++        if !pico.is_some_and(pico_restart::PicoOpenvr::restarting) {
++            dbg_server_core!("Restore drivers registration backup");
++            if let Some(backup) = SESSION_MANAGER.write().session_mut().drivers_backup.take() {
++                alvr_server_io::driver_registration(&backup.other_paths, true).ok();
++                alvr_server_io::driver_registration(&[backup.alvr_path], false).ok();
++            }
+         }
+ 
+-        // todo: check if this is still needed
+-        while SESSION_MANAGER
+-            .read()
+-            .client_list()
+-            .iter()
+-            .any(|(_, info)| info.connection_state != ConnectionState::Disconnected)
+-        {
+-            thread::sleep(Duration::from_millis(100));
++        if pico.is_none() {
++            while SESSION_MANAGER
++                .read()
++                .client_list()
++                .values()
++                .any(|info| info.connection_state != ConnectionState::Disconnected)
++            {
++                thread::sleep(Duration::from_millis(100));
++            }
+         }
+ 
+         // Dropping the webserver runtime is bugged on linux and will prevent StemVR shutdown
+diff --git a/alvr/server_core/src/pico_restart.rs b/alvr/server_core/src/pico_restart.rs
+new file mode 100644
+index 0000000..37b32ad
+--- /dev/null
++++ b/alvr/server_core/src/pico_restart.rs
+@@ -0,0 +1,228 @@
++use alvr_common::parking_lot::{Condvar, Mutex};
++use alvr_session::OpenvrConfig;
++use std::time::{Duration, Instant};
++
++const EXIT_GRACE: Duration = Duration::from_secs(3);
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) enum Intent {
++    Restart,
++    Shutdown,
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum PicoSteamvrAction {
++    None,
++    Restart,
++    Shutdown,
++    TimedOut,
++}
++
++#[derive(Default)]
++struct State {
++    intent: Option<Intent>,
++    dispatched_at: Option<Instant>,
++    runtime_exiting: bool,
++    timeout_reported: bool,
++}
++
++pub(crate) struct PicoOpenvr {
++    /// What this process actually passed to native OpenVR initialization.
++    loaded: OpenvrConfig,
++    state: Mutex<State>,
++    changed: Condvar,
++}
++
++impl PicoOpenvr {
++    pub fn new(loaded: OpenvrConfig) -> Self {
++        Self {
++            loaded,
++            state: Mutex::new(State::default()),
++            changed: Condvar::new(),
++        }
++    }
++
++    pub fn accepting(&self) -> bool {
++        self.with_admission(|| ()).is_some()
++    }
++
++    pub fn with_admission<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
++        let state = self.state.lock();
++        (state.intent.is_none() && !state.runtime_exiting).then(f)
++    }
++
++    pub fn wait_for_retry(&self, timeout: Duration) {
++        let mut state = self.state.lock();
++        if state.intent.is_none() && !state.runtime_exiting {
++            self.changed.wait_for(&mut state, timeout);
++        }
++    }
++
++    /// The session lock precedes the gate lock. Publish the persisted config, close
++    /// admission and send the existing Restarting packet before RunFrame dispatches.
++    /// False means the handshake must end successfully, without StartStream.
++    pub fn accept_config<E>(
++        &self,
++        next: &OpenvrConfig,
++        persist: impl FnOnce() -> Result<(), E>,
++        tell_client_restarting: impl FnOnce(),
++    ) -> Result<bool, E> {
++        let mut state = self.state.lock();
++        if state.intent.is_some() || state.runtime_exiting {
++            return Ok(false);
++        }
++        persist()?;
++        if &self.loaded == next {
++            return Ok(true);
++        }
++        state.intent = Some(Intent::Restart);
++        self.changed.notify_all();
++        tell_client_restarting();
++        Ok(false)
++    }
++
++    pub fn request(&self, intent: Intent) {
++        let mut state = self.state.lock();
++        if state.intent.is_none() && !state.runtime_exiting {
++            state.intent = Some(intent);
++            self.changed.notify_all();
++        }
++    }
++
++    pub fn restarting(&self) -> bool {
++        self.state.lock().intent == Some(Intent::Restart)
++    }
++
++    pub fn runtime_exiting(&self) {
++        let mut state = self.state.lock();
++        state.runtime_exiting = true;
++        self.changed.notify_all();
++    }
++
++    /// Called from the OpenVR driver frame, never waits for another thread's I/O.
++    pub fn poll(&self, now: Instant, exiting: bool) -> PicoSteamvrAction {
++        let Some(mut state) = self.state.try_lock() else {
++            return PicoSteamvrAction::None;
++        };
++        if exiting {
++            state.runtime_exiting = true;
++            self.changed.notify_all();
++        }
++        if state.runtime_exiting {
++            return PicoSteamvrAction::None;
++        }
++        match (state.intent, state.dispatched_at) {
++            (Some(intent), None) => {
++                state.dispatched_at = Some(now);
++                match intent {
++                    Intent::Restart => PicoSteamvrAction::Restart,
++                    Intent::Shutdown => PicoSteamvrAction::Shutdown,
++                }
++            }
++            (Some(_), Some(start)) if !state.timeout_reported && now - start >= EXIT_GRACE => {
++                state.timeout_reported = true;
++                PicoSteamvrAction::TimedOut
++            }
++            _ => PicoSteamvrAction::None,
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::sync::{Arc, Barrier};
++
++    #[test]
++    fn restart_and_shutdown_are_one_shot_even_with_concurrent_dashboard_requests() {
++        let gate = PicoOpenvr::new(OpenvrConfig::default());
++        gate.request(Intent::Restart);
++        let now = Instant::now();
++        std::thread::scope(|scope| {
++            for _ in 0..16 {
++                scope.spawn(|| {
++                    gate.request(Intent::Shutdown);
++                    gate.request(Intent::Restart);
++                    assert!(!gate.accepting());
++                });
++            }
++        });
++        assert_eq!(gate.poll(now, false), PicoSteamvrAction::Restart);
++        assert_eq!(gate.poll(now, false), PicoSteamvrAction::None);
++        assert_eq!(
++            gate.poll(now + EXIT_GRACE, false),
++            PicoSteamvrAction::TimedOut
++        );
++        assert_eq!(
++            gate.poll(now + 2 * EXIT_GRACE, false),
++            PicoSteamvrAction::None
++        );
++        assert!(!gate.accepting());
++        assert!(gate.restarting());
++        assert_eq!(
++            gate.poll(now + 2 * EXIT_GRACE, true),
++            PicoSteamvrAction::None
++        );
++    }
++
++    #[test]
++    fn shutdown_closes_admission_and_preempts_restart_without_reopening_on_timeout() {
++        let gate = PicoOpenvr::new(OpenvrConfig::default());
++        gate.request(Intent::Shutdown);
++        gate.request(Intent::Restart);
++        let now = Instant::now();
++        assert_eq!(gate.poll(now, false), PicoSteamvrAction::Shutdown);
++        assert!(!gate.restarting());
++        assert_eq!(
++            gate.poll(now + EXIT_GRACE, false),
++            PicoSteamvrAction::TimedOut
++        );
++        assert!(!gate.accepting());
++        let externally_closed = PicoOpenvr::new(OpenvrConfig::default());
++        assert_eq!(externally_closed.poll(now, true), PicoSteamvrAction::None);
++        externally_closed.request(Intent::Restart);
++        assert_eq!(externally_closed.poll(now, false), PicoSteamvrAction::None);
++        assert!(!externally_closed.accepting());
++        assert!(!externally_closed.restarting());
++    }
++
++    #[test]
++    fn an_attempt_already_dialing_cannot_enter_after_the_restart_gate_closes() {
++        let gate = Arc::new(PicoOpenvr::new(OpenvrConfig::default()));
++        let dialed = Barrier::new(2);
++        let restart_requested = Barrier::new(2);
++        std::thread::scope(|scope| {
++            scope.spawn(|| {
++                assert!(gate.accepting());
++                dialed.wait();
++                restart_requested.wait();
++                assert!(gate
++                    .with_admission(|| panic!("admitted on dying process"))
++                    .is_none());
++            });
++            dialed.wait();
++            gate.request(Intent::Restart);
++            restart_requested.wait();
++        });
++    }
++
++    #[test]
++    fn a_failed_persist_never_notifies_client_or_restarts_runtime() {
++        let config = OpenvrConfig::default();
++        let gate = PicoOpenvr::new(config.clone());
++        let next = OpenvrConfig {
++            refresh_rate: 90,
++            ..config
++        };
++        assert_eq!(
++            gate.accept_config(
++                &next,
++                || Err("disk unavailable"),
++                || panic!("client notified")
++            ),
++            Err("disk unavailable")
++        );
++        assert!(gate.accepting());
++        assert_eq!(gate.poll(Instant::now(), false), PicoSteamvrAction::None);
++    }
++}
+diff --git a/alvr/server_core/src/web_server.rs b/alvr/server_core/src/web_server.rs
+index bea6d50..f15be30 100644
+--- a/alvr/server_core/src/web_server.rs
++++ b/alvr/server_core/src/web_server.rs
+@@ -194,8 +194,13 @@ async fn http_api(
+                             crate::SESSION_MANAGER.read().session().clone(),
+                         )));
+                     }
+-                    ServerRequest::UpdateSession(session) => {
+-                        *SESSION_MANAGER.write().session_mut() = *session
++                    ServerRequest::UpdateSession(mut session) => {
++                        let mut manager = SESSION_MANAGER.write();
++                        if connection_context.pico_openvr.is_some() {
++                            session.openvr_config = manager.session().openvr_config.clone();
++                            session.drivers_backup = manager.session().drivers_backup.clone();
++                        }
++                        *manager.session_mut() = *session;
+                     }
+                     ServerRequest::SetValues(descs) => {
+                         SESSION_MANAGER.write().set_values(descs).ok();
+@@ -281,16 +286,18 @@ async fn http_api(
+                         }
+                     }
+                     ServerRequest::RestartSteamvr => {
+-                        connection_context
+-                            .events_sender
+-                            .send(ServerCoreEvent::RestartPending)
+-                            .ok();
++                        if let Some(gate) = &connection_context.pico_openvr {
++                            gate.request(crate::pico_restart::Intent::Restart);
++                        } else {
++                            connection_context.events_sender.send(ServerCoreEvent::RestartPending).ok();
++                        }
+                     }
+                     ServerRequest::ShutdownSteamvr => {
+-                        connection_context
+-                            .events_sender
+-                            .send(ServerCoreEvent::ShutdownPending)
+-                            .ok();
++                        if let Some(gate) = &connection_context.pico_openvr {
++                            gate.request(crate::pico_restart::Intent::Shutdown);
++                        } else {
++                            connection_context.events_sender.send(ServerCoreEvent::ShutdownPending).ok();
++                        }
+                     }
+                 }
+ 
+diff --git a/alvr/server_io/src/lib.rs b/alvr/server_io/src/lib.rs
+index 3bd71b9..ae0f5c0 100644
+--- a/alvr/server_io/src/lib.rs
++++ b/alvr/server_io/src/lib.rs
+@@ -1,4 +1,5 @@
+ mod firewall;
++pub mod openvr_config;
+ mod openvr_drivers;
+ mod openvrpaths;
+ 
+@@ -11,8 +12,8 @@ use alvr_common::{
+     error, info, ConnectionState,
+ };
+ use alvr_events::EventType;
+-use alvr_packets::{AudioDevicesList, ClientListAction, PathSegment, PathValuePair};
+-use alvr_session::{ClientConnectionConfig, SessionConfig, Settings};
++use alvr_packets::{AudioDevicesList, ClientListAction, PathSegment, PathValuePair, VideoStreamingCapabilities};
++use alvr_session::{ClientConnectionConfig, OpenvrConfig, SessionConfig, Settings};
+ use serde_json as json;
+ use std::{
+     collections::{hash_map::Entry, HashMap},
+@@ -23,7 +24,15 @@ use std::{
+     sync::atomic::{AtomicU64, Ordering},
+ };
+ 
+-fn save_session(session: &SessionConfig, path: &Path) -> Result<()> {
++// Disk-only metadata. SessionConfig (used by the dashboard event and stream
++// handshake) and all wire packet types stay unchanged.
++const OPENVR_CAPS_KEY: &str = "pico_openvr_client_caps";
++
++fn save_session(
++    session: &SessionConfig,
++    caps: Option<&VideoStreamingCapabilities>,
++    path: &Path,
++) -> Result<()> {
+     static NEXT_SAVE: AtomicU64 = AtomicU64::new(0);
+     let temporary = path.with_file_name(format!("{}.{}.{}.tmp",
+         path.file_name().unwrap_or_default().to_string_lossy(),
+@@ -31,7 +40,14 @@ fn save_session(session: &SessionConfig, path: &Path) -> Result<()> {
+     // Native initialization and the dashboard read this file concurrently. Writing
+     // directly truncates it first and can make a valid session appear empty/invalid.
+     let result = (|| -> Result<()> {
+-        fs::write(&temporary, json::to_vec_pretty(session)?)?;
++        let bytes = if let Some(caps) = caps {
++            let mut disk = json::to_value(session)?;
++            disk[OPENVR_CAPS_KEY] = json::to_value(caps)?;
++            json::to_vec_pretty(&disk)?
++        } else {
++            json::to_vec_pretty(session)?
++        };
++        fs::write(&temporary, bytes)?;
+         for attempt in 0..5 {
+             match fs::rename(&temporary, path) {
+                 Ok(()) => return Ok(()),
+@@ -49,6 +65,7 @@ fn save_session(session: &SessionConfig, path: &Path) -> Result<()> {
+ pub struct SessionLock<'a> {
+     session_desc: &'a mut SessionConfig,
+     session_path: Option<&'a Path>,
++    openvr_caps: Option<&'a VideoStreamingCapabilities>,
+     settings: &'a mut Settings,
+ }
+ 
+@@ -68,7 +85,7 @@ impl DerefMut for SessionLock<'_> {
+ impl Drop for SessionLock<'_> {
+     fn drop(&mut self) {
+         if let Some(session_path) = self.session_path {
+-            save_session(self.session_desc, session_path).ok();
++            save_session(self.session_desc, self.openvr_caps, session_path).ok();
+         }
+ 
+         *self.settings = self.session_desc.to_settings();
+@@ -85,41 +102,43 @@ pub struct ServerSessionManager {
+     session_config: SessionConfig,
+     settings: Settings,
+     session_path: Option<PathBuf>,
++    openvr_caps: Option<VideoStreamingCapabilities>,
+ }
+ 
+ impl ServerSessionManager {
+     pub fn new(session_path: Option<PathBuf>) -> Self {
+-        let session_config = if let Some(session_path) = &session_path {
++        let (session_config, openvr_caps, usable_file) = if let Some(session_path) = &session_path {
+             let config_dir = session_path.parent().unwrap();
+             fs::create_dir_all(config_dir).ok();
+             Self::load_session(session_path, config_dir)
+         } else {
+-            SessionConfig::default()
++            (SessionConfig::default(), None, false)
+         };
++        let settings = session_config.to_settings();
+ 
+-        // The native OpenVR driver reads session.json during its own initialization, before
+-        // the dashboard has made any edits. A fresh portable install must persist defaults now.
++        // Persist portable defaults before the native driver loads them. A PICO
++        // Dashboard loading an existing file must not rewrite it during server handover.
+         if let Some(path) = &session_path {
+-            if let Err(err) = save_session(&session_config, path) {
+-                error!("Could not initialize session configuration: {err}");
++            if !usable_file || !openvr_config::pico_windows(&settings) {
++                if let Err(err) = save_session(&session_config, openvr_caps.as_ref(), path) {
++                    error!("Could not initialize session configuration: {err}");
++                }
+             }
+         }
+ 
+-        Self {
+-            session_config: session_config.clone(),
+-            settings: session_config.to_settings(),
+-            session_path: session_path.to_owned(),
+-        }
++        Self { session_config, settings, session_path, openvr_caps }
+     }
+ 
+-    fn load_session(session_path: &Path, config_dir: &Path) -> SessionConfig {
++    fn load_session(
++        session_path: &Path,
++        config_dir: &Path,
++    ) -> (SessionConfig, Option<VideoStreamingCapabilities>, bool) {
+         let session_string = fs::read_to_string(session_path).unwrap_or_default();
+-
+         if session_string.is_empty() {
+-            return SessionConfig::default();
++            return (SessionConfig::default(), None, false);
+         }
+ 
+-        let session_json = json::from_str::<json::Value>(&session_string)
++        let mut session_json = json::from_str::<json::Value>(&session_string)
+             .unwrap_or_else(|e| {
+                 error!(
+                     "{} {} {}\n{}",
+@@ -133,10 +152,13 @@ impl ServerSessionManager {
+ 
+         if session_json.is_null() {
+             fs::write(config_dir.join("session_invalid.json"), &session_string).ok();
+-            return SessionConfig::default();
++            return (SessionConfig::default(), None, false);
+         }
+ 
+-        json::from_value(session_json.clone()).unwrap_or_else(|_| {
++        let openvr_caps = session_json.as_object_mut()
++            .and_then(|object| object.remove(OPENVR_CAPS_KEY))
++            .and_then(|value| json::from_value(value).ok());
++        let Ok(session) = json::from_value(session_json.clone()) else {
+             fs::write(config_dir.join("session_old.json"), &session_string).ok();
+             let mut session_desc = SessionConfig::default();
+             match session_desc.merge_from_json(&session_json) {
+@@ -152,11 +174,9 @@ impl ServerSessionManager {
+                     e
+                 ),
+             }
+-            // not essential, but useful to avoid duplicated errors
+-            save_session(&session_desc, session_path).ok();
+-
+-            session_desc
+-        })
++            return (session_desc, openvr_caps, false);
++        };
++        (session, openvr_caps, true)
+     }
+ 
+     // prefer settings()
+@@ -168,6 +188,7 @@ impl ServerSessionManager {
+         SessionLock {
+             session_desc: &mut self.session_config,
+             session_path: self.session_path.as_deref(),
++            openvr_caps: self.openvr_caps.as_ref(),
+             settings: &mut self.settings,
+         }
+     }
+@@ -176,6 +197,42 @@ impl ServerSessionManager {
+         &self.settings
+     }
+ 
++    /// Synchronize the next launch snapshot without touching negotiated Scale sizes.
++    pub fn sync_pico_openvr_startup(&mut self) -> Result<()> {
++        let config = openvr_config::pico_startup_config(
++            &self.session_config, self.openvr_caps.as_ref(), &alvr_session::beta::process_env,
++        );
++        self.commit_openvr(config, None)
++    }
++
++    /// Cache the confirmed runtime capabilities and the next snapshot in a single
++    /// atomic replacement. If saving fails, the caller must not request a restart.
++    pub fn commit_openvr(
++        &mut self,
++        config: OpenvrConfig,
++        caps: Option<&VideoStreamingCapabilities>,
++    ) -> Result<()> {
++        let mut cached = caps.cloned().or_else(|| self.openvr_caps.clone());
++        if let Some(caps) = &mut cached {
++            caps.supported_refresh_rates.retain(|&rate| openvr_config::valid_refresh_rate(rate));
++        }
++        let changed = self.session_config.openvr_config != config;
++        if !changed && json::to_value(&cached)? == json::to_value(&self.openvr_caps)? {
++            return Ok(());
++        }
++        let mut session = self.session_config.clone();
++        session.openvr_config = config;
++        if let Some(path) = &self.session_path {
++            save_session(&session, cached.as_ref(), path)?;
++        }
++        self.openvr_caps = cached;
++        self.session_config = session;
++        if changed {
++            alvr_events::send_event(EventType::Session(Box::new(self.session_config.clone())));
++        }
++        Ok(())
++    }
++
+     // Note: "value" can be any session subtree, in json format.
+     pub fn set_values(&mut self, descs: Vec<PathValuePair>) -> Result<()> {
+         let mut session_json = serde_json::to_value(self.session_config.clone()).unwrap();
+@@ -208,7 +265,7 @@ impl ServerSessionManager {
+         self.settings = self.session_config.to_settings();
+ 
+         if let Some(session_path) = &self.session_path {
+-            save_session(&self.session_config, session_path)?;
++            save_session(&self.session_config, self.openvr_caps.as_ref(), session_path)?;
+         }
+ 
+         alvr_events::send_event(EventType::Session(Box::new(self.session_config.clone())));
+@@ -296,7 +353,7 @@ impl ServerSessionManager {
+             self.session_config.client_connections = client_connections;
+ 
+             if let Some(session_path) = &self.session_path {
+-                save_session(&self.session_config, session_path).ok();
++                save_session(&self.session_config, self.openvr_caps.as_ref(), session_path).ok();
+             }
+             alvr_events::send_event(EventType::Session(Box::new(self.session_config.clone())));
+         }
+@@ -310,6 +367,15 @@ impl ServerSessionManager {
+             .collect()
+     }
+ 
++    /// All connection workers are gone. Reset bookkeeping, never the driver snapshot.
++    pub fn finish_disconnecting_clients(&mut self) {
++        if self.session_config.client_connections.values().any(|c| c.connection_state != ConnectionState::Disconnected) {
++            for client in self.session_mut().client_connections.values_mut() {
++                client.connection_state = ConnectionState::Disconnected;
++            }
++        }
++    }
++
+     // Run at the start of dashboard or server
+     pub fn clean_client_list(&mut self) {
+         let connections = self.client_list().clone();
+@@ -367,6 +433,58 @@ impl Debug for ServerSessionManager {
+ mod initialization_tests {
+     use super::*;
+ 
++    #[test]
++    fn negotiated_snapshot_and_host_only_caps_survive_client_cleanup_and_disk_reload() {
++        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
++        let dir = std::env::temp_dir().join(format!("p4pw-openvr-{}-{unique}", std::process::id()));
++        let path = dir.join("session.json");
++        let mut manager = ServerSessionManager::new(Some(path.clone()));
++        assert!(manager.openvr_caps.is_none(), "old sessions need no migration");
++        let caps = alvr_packets::decode_video_streaming_capabilities(
++            &alvr_packets::VideoStreamingCapabilitiesLegacy {
++                default_view_resolution: alvr_common::glam::UVec2::splat(2304),
++                supported_refresh_rates_plus_extra_data: vec![80.0],
++                microphone_sample_rate: 0,
++            }
++        ).unwrap();
++        let next = OpenvrConfig { codec: 1, refresh_rate: 80, eye_resolution_width: 5600,
++            eye_resolution_height: 5176, use_full_range_encoding: true, encoding_gamma: 1.25,
++            ..manager.session().openvr_config.clone() };
++        manager.commit_openvr(next.clone(), Some(&caps)).unwrap();
++        manager.update_client_list("test-client".into(), ClientListAction::AddIfMissing {
++            trusted: true, manual_ips: vec![],
++        });
++        manager.update_client_list("test-client".into(), ClientListAction::SetConnectionState(ConnectionState::Disconnecting));
++        manager.finish_disconnecting_clients();
++        drop(manager);
++
++        let manager = ServerSessionManager::new(Some(path.clone()));
++        assert_eq!(manager.session().openvr_config, next);
++        assert_eq!(manager.client_list()["test-client"].connection_state, ConnectionState::Disconnected);
++        assert_eq!(manager.openvr_caps.as_ref().unwrap().supported_refresh_rates, vec![80.0]);
++        assert!(json::to_value(manager.session()).unwrap().get(OPENVR_CAPS_KEY).is_none());
++        let old_reader: SessionConfig = json::from_slice(&fs::read(&path).unwrap()).unwrap();
++        assert_eq!(old_reader.openvr_config, next);
++        fs::remove_file(path).unwrap();
++        fs::remove_dir(dir).unwrap();
++    }
++
++    #[test]
++    fn an_unwritable_session_does_not_commit_a_new_driver_snapshot_in_memory() {
++        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
++        let dir = std::env::temp_dir().join(format!("p4pw-unsaved-{}-{unique}", std::process::id()));
++        let path = dir.join("session.json");
++        let mut manager = ServerSessionManager::new(Some(path.clone()));
++        let prior = manager.session().openvr_config.clone();
++        fs::remove_file(&path).unwrap();
++        fs::create_dir(&path).unwrap();
++        let next = OpenvrConfig { refresh_rate: 90, ..prior.clone() };
++        assert!(manager.commit_openvr(next, None).is_err());
++        assert_eq!(manager.session().openvr_config, prior);
++        fs::remove_dir(path).unwrap();
++        fs::remove_dir(dir).unwrap();
++    }
++
+     #[test]
+     fn readers_never_observe_a_truncated_session_during_updates() {
+         let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+@@ -374,7 +492,7 @@ mod initialization_tests {
+         fs::create_dir_all(&dir).unwrap();
+         let path = dir.join("session.json");
+         let config = SessionConfig::default();
+-        save_session(&config, &path).unwrap();
++        save_session(&config, None, &path).unwrap();
+         std::thread::scope(|scope| {
+             scope.spawn(|| {
+                 for _ in 0..100 {
+@@ -382,7 +500,7 @@ mod initialization_tests {
+                     json::from_slice::<SessionConfig>(&data).unwrap();
+                 }
+             });
+-            for _ in 0..100 { save_session(&config, &path).unwrap(); }
++            for _ in 0..100 { save_session(&config, None, &path).unwrap(); }
+         });
+         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+         fs::remove_file(path).unwrap();
+diff --git a/alvr/server_io/src/openvr_config.rs b/alvr/server_io/src/openvr_config.rs
+new file mode 100644
+index 0000000..59bc94b
+--- /dev/null
++++ b/alvr/server_io/src/openvr_config.rs
+@@ -0,0 +1,729 @@
++//! The OpenVR driver snapshot, built once for a cold launch and again at handshake.
++use alvr_common::{glam::UVec2, settings_schema::Switch};
++use alvr_packets::VideoStreamingCapabilities;
++use alvr_session::{
++    BodyTrackingBDConfig, BodyTrackingSinkConfig, CodecType, ControllersEmulationMode, FrameSize,
++    H264Profile, OpenvrConfig, SessionConfig, Settings,
++};
++
++pub fn pico_windows(settings: &Settings) -> bool {
++    cfg!(windows) && settings.connection.wired_client_type.pico_wifi_only()
++}
++
++fn checked_eye_res(config: &FrameSize, recommended: UVec2) -> Option<alvr_common::glam::Vec2> {
++    let res = alvr_session::beta::requested_eye_size(config, recommended);
++    let limit = alvr_session::beta::MAX_ABSOLUTE_EYE as f32;
++    (res.is_finite() && res.min_element() > 0. && res.max_element() <= limit).then_some(res)
++}
++
++pub fn get_view_res(config: &FrameSize, recommended: UVec2) -> Option<UVec2> {
++    // Align up without changing the saved dimensions (e.g. 5500 -> 5504).
++    Some(
++        (checked_eye_res(config, recommended)? / 32.)
++            .ceil()
++            .as_uvec2()
++            * 32,
++    )
++}
++
++pub fn get_unpadded_view_res(config: &FrameSize, recommended: UVec2) -> Option<UVec2> {
++    let size = checked_eye_res(config, recommended)?.round().as_uvec2();
++    (size.min_element() != 0).then_some(size)
++}
++
++pub fn openvr_config_with_env(
++    session: &SessionConfig,
++    env: &dyn Fn(&str) -> Option<String>,
++) -> OpenvrConfig {
++    let old_config = &session.openvr_config;
++    let settings = session.to_settings();
++    // Before the matches below move fields out of `settings`
++    let pyrowave = alvr_session::beta::pyrowave_effective(&settings, env);
++
++    let mut controller_is_tracker = false;
++    let mut _controller_profile = 0;
++    let mut use_separate_hand_trackers = false;
++    let controllers_enabled = if let Switch::Enabled(config) = settings.headset.controllers {
++        controller_is_tracker =
++            matches!(config.emulation_mode, ControllersEmulationMode::ViveTracker);
++        // These numbers don't mean anything, they're just for triggering SteamVR resets.
++        // Gaps are included in the numbering to make adding other controllers
++        // a bit easier though.
++        _controller_profile = match config.emulation_mode {
++            ControllersEmulationMode::RiftSTouch => 0,
++            ControllersEmulationMode::Quest2Touch => 1,
++            ControllersEmulationMode::Quest3Plus => 2,
++            ControllersEmulationMode::QuestPro => 3,
++            ControllersEmulationMode::Pico4 => 10,
++            ControllersEmulationMode::ValveIndex => 20,
++            ControllersEmulationMode::ViveWand => 40,
++            ControllersEmulationMode::ViveTracker => 41,
++            ControllersEmulationMode::Custom { .. } => 500,
++        };
++        use_separate_hand_trackers = config
++            .hand_skeleton
++            .as_option()
++            .map(|c| c.steamvr_input_2_0)
++            .unwrap_or(false);
++
++        true
++    } else {
++        false
++    };
++
++    let body_tracking_vive_enabled =
++        if let Switch::Enabled(config) = &settings.headset.body_tracking {
++            matches!(config.sink, BodyTrackingSinkConfig::FakeViveTracker)
++        } else {
++            false
++        };
++
++    // Should be true if using full body tracking
++    let body_tracking_has_legs = settings
++        .headset
++        .body_tracking
++        .as_option()
++        .and_then(|c| c.sources.body_tracking_fb.as_option().cloned())
++        .map(|c| c.full_body)
++        .or_else(|| {
++            settings.headset.body_tracking.as_option().map(|c| {
++                matches!(
++                    c.sources.body_tracking_bd.as_option(),
++                    Some(BodyTrackingBDConfig::BodyTracking { .. })
++                )
++            })
++        })
++        .unwrap_or(false);
++
++    // Only the selected fixed profile can set the encoder dimensions here.
++    // For PWS2, PDF1 later sets the per-eye shifts, not the legacy gaze override.
++    let light = (!settings.video.pyrowave.pico_inset
++        && alvr_session::pyrowave_light_foveation_enabled(
++            settings.video.preferred_codec,
++            settings.video.pyrowave.light_foveated_encoding,
++            true,
++        ))
++    .then(|| {
++        let pw = &settings.video.pyrowave;
++        if pw.pico_dfe {
++            alvr_session::pico_dfe_foveation(pw.foveation_profile)
++        } else {
++            alvr_session::pyrowave_foveation(pw.foveation_profile)
++        }
++    });
++    let enable_foveated_encoding = light.is_some();
++    let foveation_center_size_x = light.as_ref().map_or(0.0, |c| c.center_size_x);
++    let foveation_center_size_y = light.as_ref().map_or(0.0, |c| c.center_size_y);
++    let foveation_center_shift_x = light.as_ref().map_or(0.0, |c| c.center_shift_x);
++    let foveation_center_shift_y = light.as_ref().map_or(0.0, |c| c.center_shift_y);
++    let foveation_edge_ratio_x = light.as_ref().map_or(1.0, |c| c.edge_ratio_x);
++    let foveation_edge_ratio_y = light.as_ref().map_or(1.0, |c| c.edge_ratio_y);
++
++    let mut brightness = 0.0;
++    let mut contrast = 0.0;
++    let mut saturation = 0.0;
++    let mut gamma = 0.0;
++    let mut sharpening = 0.0;
++    let enable_color_correction = if let Switch::Enabled(config) = settings.video.color_correction {
++        brightness = config.brightness;
++        contrast = config.contrast;
++        saturation = config.saturation;
++        gamma = config.gamma;
++        sharpening = config.sharpening;
++        true
++    } else {
++        false
++    };
++
++    let nvenc_overrides = settings.video.encoder_config.nvenc;
++    let amf_controls = settings.video.encoder_config.amf;
++
++    OpenvrConfig {
++        tracking_ref_only: settings.headset.tracking_ref_only,
++        enable_vive_tracker_proxy: settings.headset.enable_vive_tracker_proxy,
++        minimum_idr_interval_ms: settings.connection.minimum_idr_interval_ms,
++        adapter_index: settings.video.adapter_index,
++        codec: settings.video.preferred_codec as _,
++        h264_profile: settings.video.encoder_config.h264_profile as u32,
++        rate_control_mode: settings.video.encoder_config.rate_control_mode as u32,
++        filler_data: settings.video.encoder_config.filler_data,
++        entropy_coding: settings.video.encoder_config.entropy_coding as u32,
++        force_hdr_srgb_correction: settings.video.encoder_config.force_hdr_srgb_correction,
++        clamp_hdr_extended_range: settings.video.encoder_config.clamp_hdr_extended_range,
++        enable_pre_analysis: amf_controls.enable_pre_analysis,
++        enable_vbaq: amf_controls.enable_vbaq,
++        enable_hmqb: amf_controls.enable_hmqb,
++        use_preproc: amf_controls.use_preproc,
++        preproc_sigma: amf_controls.preproc_sigma,
++        preproc_tor: amf_controls.preproc_tor,
++        nvenc_quality_preset: nvenc_overrides.quality_preset as u32,
++        amd_encoder_quality_preset: amf_controls.quality_preset as u32,
++        force_sw_encoding: settings
++            .video
++            .encoder_config
++            .software
++            .force_software_encoding,
++        sw_thread_count: settings.video.encoder_config.software.thread_count,
++        controllers_enabled,
++        controller_is_tracker,
++        body_tracking_vive_enabled,
++        body_tracking_has_legs,
++        enable_foveated_encoding,
++        foveation_center_size_x,
++        foveation_center_size_y,
++        foveation_center_shift_x,
++        foveation_center_shift_y,
++        foveation_edge_ratio_x,
++        foveation_edge_ratio_y,
++        enable_color_correction,
++        brightness,
++        contrast,
++        saturation,
++        gamma,
++        sharpening,
++        linux_async_compute: settings.extra.patches.linux_async_compute,
++        linux_async_reprojection: settings.extra.patches.linux_async_reprojection,
++        nvenc_tuning_preset: nvenc_overrides.tuning_preset as u32,
++        nvenc_multi_pass: nvenc_overrides.multi_pass as u32,
++        nvenc_adaptive_quantization_mode: nvenc_overrides.adaptive_quantization_mode as u32,
++        nvenc_low_delay_key_frame_scale: nvenc_overrides.low_delay_key_frame_scale,
++        nvenc_refresh_rate: nvenc_overrides.refresh_rate,
++        enable_intra_refresh: nvenc_overrides.enable_intra_refresh,
++        intra_refresh_period: nvenc_overrides.intra_refresh_period,
++        intra_refresh_count: nvenc_overrides.intra_refresh_count,
++        max_num_ref_frames: nvenc_overrides.max_num_ref_frames,
++        gop_length: nvenc_overrides.gop_length,
++        p_frame_strategy: nvenc_overrides.p_frame_strategy,
++        nvenc_rate_control_mode: nvenc_overrides.rate_control_mode,
++        rc_buffer_size: nvenc_overrides.rc_buffer_size,
++        rc_initial_delay: nvenc_overrides.rc_initial_delay,
++        rc_max_bitrate: nvenc_overrides.rc_max_bitrate,
++        rc_average_bitrate: nvenc_overrides.rc_average_bitrate,
++        nvenc_enable_weighted_prediction: nvenc_overrides.enable_weighted_prediction,
++        capture_frame_dir: settings.extra.capture.capture_frame_dir,
++        amd_bitrate_corruption_fix: settings.video.bitrate.image_corruption_fix,
++        use_separate_hand_trackers,
++        pyrowave_enabled: pyrowave.enabled,
++        pico_inset: settings.video.pyrowave.pico_inset,
++        pyrowave_wavelet_53: pyrowave.wavelet_53,
++        pyrowave_wavelet_haar: pyrowave.wavelet_haar,
++        pyrowave_decode_path: pyrowave.decode_path as u32,
++        pyrowave_chroma_444: settings.video.pyrowave.chroma_444,
++        render_downsample_filter: settings.video.pyrowave.render_downsample_filter as u32,
++        pyrowave_latency_stamp: settings.video.pyrowave.latency_stamp,
++        pyrowave_game_frames_only: settings.video.pyrowave.game_frames_only,
++        pyrowave_quality_floor: if settings.video.pyrowave.skip_invisible_detail {
++            56
++        } else {
++            0
++        },
++        pyrowave_pc_sharpening: if settings.video.pyrowave.sharpening_location
++            == alvr_session::SharpeningLocation::Pc
++        {
++            settings.video.pyrowave.sharpening.min(100)
++        } else {
++            0
++        },
++        _controller_profile,
++        _server_impl_debug: settings.extra.logging.debug_groups.server_impl,
++        _client_impl_debug: settings.extra.logging.debug_groups.client_impl,
++        _server_core_debug: settings.extra.logging.debug_groups.server_core,
++        _client_core_debug: settings.extra.logging.debug_groups.client_core,
++        _conncection_debug: settings.extra.logging.debug_groups.connection,
++        _sockets_debug: settings.extra.logging.debug_groups.sockets,
++        _server_gfx_debug: settings.extra.logging.debug_groups.server_gfx,
++        _client_gfx_debug: settings.extra.logging.debug_groups.client_gfx,
++        _encoder_debug: settings.extra.logging.debug_groups.encoder,
++        _decoder_debug: settings.extra.logging.debug_groups.decoder,
++        // The client-dependent values are assigned by VideoChoice and the view/rate
++        // resolvers. The configured-only legacy path retains them as before.
++        eye_resolution_width: old_config.eye_resolution_width,
++        eye_resolution_height: old_config.eye_resolution_height,
++        target_eye_resolution_width: old_config.target_eye_resolution_width,
++        target_eye_resolution_height: old_config.target_eye_resolution_height,
++        refresh_rate: old_config.refresh_rate,
++        use_10bit_encoder: old_config.use_10bit_encoder,
++        use_full_range_encoding: old_config.use_full_range_encoding,
++        enable_hdr: old_config.enable_hdr,
++        encoding_gamma: old_config.encoding_gamma,
++    }
++}
++
++pub fn valid_refresh_rate(rate: f32) -> bool {
++    rate.is_finite() && rate >= 1.0 && rate < u32::MAX as f32
++}
++
++pub fn select_refresh_rate(preferred: f32, rates: &[f32]) -> Option<f32> {
++    if !valid_refresh_rate(preferred) {
++        return None;
++    }
++    // Keep wire order for ties, as in the original handshake.
++    rates
++        .iter()
++        .copied()
++        .filter(|&rate| valid_refresh_rate(rate))
++        .min_by(|a, b| (a - preferred).abs().total_cmp(&(b - preferred).abs()))
++}
++
++/// These are the only non-resolution/rate fields negotiated with the video client.
++/// With no cache, use the installed PICO OpenXR client's defaults; a different
++/// runtime or headset is still free to correct that prediction in its handshake.
++pub struct VideoChoice {
++    pub codec: CodecType,
++    pub h264_profile: H264Profile,
++    pub enable_foveated_encoding: bool,
++    pub requested_10bit: bool,
++    pub enable_10bit: bool,
++    pub use_full_range: bool,
++    pub enable_hdr: bool,
++    pub encoding_gamma: f32,
++}
++
++impl VideoChoice {
++    pub fn for_client(settings: &Settings, caps: Option<&VideoStreamingCapabilities>) -> Self {
++        let video = &settings.video;
++        let encoder = &video.encoder_config;
++        let requested_10bit = if encoder.server_overrides_use_10bit {
++            encoder.use_10bit
++        } else {
++            caps.is_some_and(|c| c.prefer_10bit)
++        };
++        Self {
++            codec: if video.preferred_codec == CodecType::AV1
++                && !caps.is_some_and(|c| c.encoder_av1)
++            {
++                CodecType::Hevc
++            } else {
++                video.preferred_codec
++            },
++            h264_profile: if encoder.h264_profile == H264Profile::High
++                && caps.is_some_and(|c| !c.encoder_high_profile)
++            {
++                H264Profile::Main
++            } else {
++                encoder.h264_profile
++            },
++            enable_foveated_encoding: !video.pyrowave.pico_inset
++                && alvr_session::pyrowave_light_foveation_enabled(
++                    video.preferred_codec,
++                    video.pyrowave.light_foveated_encoding,
++                    caps.is_none_or(|c| c.supports_foveated_encoding),
++                ),
++            requested_10bit,
++            enable_10bit: requested_10bit && caps.is_none_or(|c| c.encoder_10_bits),
++            use_full_range: if encoder.server_overrides_use_full_range {
++                encoder.use_full_range
++            } else {
++                caps.is_none_or(|c| c.prefer_full_range)
++            },
++            enable_hdr: if encoder.server_overrides_enable_hdr {
++                encoder.enable_hdr
++            } else {
++                caps.is_some_and(|c| c.prefer_hdr)
++            },
++            encoding_gamma: if encoder.server_overrides_encoding_gamma {
++                encoder.encoding_gamma
++            } else {
++                caps.map_or(1.0, |c| c.preferred_encoding_gamma)
++            },
++        }
++    }
++
++    pub fn apply(&self, config: &mut OpenvrConfig) {
++        config.codec = self.codec as u8;
++        config.h264_profile = self.h264_profile as u32;
++        config.enable_foveated_encoding = self.enable_foveated_encoding;
++        config.use_10bit_encoder = self.enable_10bit;
++        config.use_full_range_encoding = self.use_full_range;
++        config.enable_hdr = self.enable_hdr;
++        config.encoding_gamma = self.encoding_gamma;
++    }
++}
++
++pub fn negotiated_config(
++    session: &SessionConfig,
++    video: &VideoChoice,
++    stream: UVec2,
++    target: UVec2,
++    fps: f32,
++    env: &dyn Fn(&str) -> Option<String>,
++) -> OpenvrConfig {
++    let mut config = openvr_config_with_env(session, env);
++    video.apply(&mut config);
++    (config.eye_resolution_width, config.eye_resolution_height) = (stream.x, stream.y);
++    (
++        config.target_eye_resolution_width,
++        config.target_eye_resolution_height,
++    ) = (target.x, target.y);
++    config.refresh_rate = fps as u32;
++    config
++}
++
++pub fn pico_startup_config(
++    session: &SessionConfig,
++    caps: Option<&VideoStreamingCapabilities>,
++    env: &dyn Fn(&str) -> Option<String>,
++) -> OpenvrConfig {
++    let settings = session.to_settings();
++    let video = &settings.video;
++    let recommended = caps.map_or(UVec2::ZERO, |c| c.default_view_resolution);
++    let resolve = |size: &FrameSize| {
++        if !matches!(size, FrameSize::Absolute { .. }) {
++            // Scale is intentionally not recomputed offline, even with cached capabilities.
++            return None;
++        }
++        if video.pyrowave.pico_inset {
++            get_unpadded_view_res(size, recommended)
++        } else {
++            get_view_res(size, recommended)
++        }
++    };
++    let mut config = openvr_config_with_env(session, env);
++    VideoChoice::for_client(&settings, caps).apply(&mut config);
++    if let Some(eye) = resolve(&video.transcoding_view_resolution) {
++        (config.eye_resolution_width, config.eye_resolution_height) = (eye.x, eye.y);
++    }
++    if let Some(eye) = resolve(&video.emulated_headset_view_resolution) {
++        (
++            config.target_eye_resolution_width,
++            config.target_eye_resolution_height,
++        ) = (eye.x, eye.y);
++    }
++    let preferred = video.preferred_fps;
++    if let Some(rate) = caps
++        .and_then(|c| select_refresh_rate(preferred, &c.supported_refresh_rates))
++        .or_else(|| valid_refresh_rate(preferred).then_some(preferred))
++    {
++        config.refresh_rate = rate as u32;
++    }
++    config
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::ServerSessionManager;
++    use alvr_packets::{parse_path, PathValuePair};
++    use alvr_session::beta::{
++        self, PICO_4K_DFE_BALANCED, PICO_4K_DFE_STRONG, PICO_WIFI_4K, PICO_WIFI_4K_DFE,
++        PICO_WIFI_INSET,
++    };
++    use serde_json::{json, Value};
++
++    fn caps() -> VideoStreamingCapabilities {
++        VideoStreamingCapabilities {
++            default_view_resolution: UVec2::new(2240, 2080),
++            supported_refresh_rates: vec![72., 90., 120.],
++            microphone_sample_rate: 0,
++            dfe: Default::default(),
++            supports_foveated_encoding: true,
++            encoder_high_profile: true,
++            encoder_10_bits: true,
++            encoder_av1: false,
++            multimodal_protocol: true,
++            prefer_10bit: false,
++            prefer_full_range: true,
++            preferred_encoding_gamma: 1.0,
++            prefer_hdr: false,
++        }
++    }
++
++    fn edit(
++        manager: &mut ServerSessionManager,
++        entries: impl IntoIterator<Item = (String, Value)>,
++    ) {
++        manager
++            .set_values(
++                entries
++                    .into_iter()
++                    .map(|(key, value)| PathValuePair {
++                        path: parse_path(&format!("session_settings.{key}")),
++                        value,
++                    })
++                    .collect(),
++            )
++            .unwrap();
++    }
++
++    fn handshake(session: &SessionConfig, caps: &VideoStreamingCapabilities) -> OpenvrConfig {
++        let settings = session.to_settings();
++        let video = &settings.video;
++        let resolve = if video.pyrowave.pico_inset {
++            get_unpadded_view_res
++        } else {
++            get_view_res
++        };
++        negotiated_config(
++            session,
++            &VideoChoice::for_client(&settings, Some(caps)),
++            resolve(
++                &video.transcoding_view_resolution,
++                caps.default_view_resolution,
++            )
++            .unwrap(),
++            resolve(
++                &video.emulated_headset_view_resolution,
++                caps.default_view_resolution,
++            )
++            .unwrap(),
++            select_refresh_rate(video.preferred_fps, &caps.supported_refresh_rates).unwrap(),
++            &|_| None,
++        )
++    }
++
++    #[test]
++    fn pico_presets_take_offline_edits_on_the_first_connect_and_stay_stable() {
++        let caps = caps();
++        for (profile, size, ffr) in [
++            (PICO_WIFI_4K, (3840, 3840), None),
++            (PICO_WIFI_4K_DFE, (3840, 3840), Some(0.8)),
++            (PICO_4K_DFE_BALANCED, (3840, 3840), Some(0.68)),
++            (PICO_4K_DFE_STRONG, (3840, 3840), Some(0.60)),
++            (PICO_WIFI_INSET, (5120, 5120), None),
++            (PICO_WIFI_INSET, (5600, 5176), None),
++        ] {
++            for separate_hands in [false, true] {
++                let mut manager = ServerSessionManager::new(None);
++                let profile = beta::streaming_profiles()
++                    .into_iter()
++                    .find(|p| p.name == profile)
++                    .unwrap();
++                edit(&mut manager, profile.assignments);
++                edit(
++                    &mut manager,
++                    beta::eye_size_assignments("transcoding_view_resolution", size),
++                );
++                edit(
++                    &mut manager,
++                    beta::eye_size_assignments("emulated_headset_view_resolution", size),
++                );
++                edit(
++                    &mut manager,
++                    [
++                        ("headset.controllers.enabled".into(), json!(true)),
++                        (
++                            "headset.controllers.content.hand_skeleton.enabled".into(),
++                            json!(true),
++                        ),
++                        (
++                            "headset.controllers.content.hand_skeleton.content.steamvr_input_2_0"
++                                .into(),
++                            json!(separate_hands),
++                        ),
++                    ],
++                );
++                let fresh = pico_startup_config(manager.session(), None, &|_| None);
++                assert_eq!(
++                    fresh,
++                    handshake(manager.session(), &caps),
++                    "{}",
++                    profile.name
++                );
++                assert_eq!(fresh.use_separate_hand_trackers, separate_hands);
++                assert_eq!(fresh.pico_inset, profile.name == PICO_WIFI_INSET);
++                assert_eq!(fresh.enable_foveated_encoding, ffr.is_some());
++                assert_eq!(fresh.foveation_center_size_x, ffr.unwrap_or(0.0));
++                assert!(fresh.pyrowave_enabled && fresh.pyrowave_chroma_444);
++                assert_eq!(
++                    (fresh.eye_resolution_width, fresh.eye_resolution_height),
++                    size
++                );
++                for mbps in [650, 850, 900, 950, 1000] {
++                    edit(
++                        &mut manager,
++                        [("video.bitrate.mode.ConstantMbps".into(), json!(mbps))],
++                    );
++                    let next = handshake(manager.session(), &caps);
++                    assert_eq!(next, fresh);
++                    manager.commit_openvr(next, Some(&caps)).unwrap();
++                    assert_eq!(
++                        pico_startup_config(manager.session(), Some(&caps), &|_| None),
++                        fresh
++                    );
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn cold_start_uses_legacy_padding_and_inset_exact_sizes_independently_for_both_eyes() {
++        let mut manager = ServerSessionManager::new(None);
++        manager
++            .session_mut()
++            .openvr_config
++            .target_eye_resolution_width = 5120;
++        manager
++            .session_mut()
++            .openvr_config
++            .target_eye_resolution_height = 5120;
++        edit(
++            &mut manager,
++            beta::eye_size_assignments("transcoding_view_resolution", (5600, 5176)),
++        );
++        edit(
++            &mut manager,
++            beta::eye_size_assignments("emulated_headset_view_resolution", (4096, 4096)),
++        );
++        for (inset, size) in [(false, (5600, 5184)), (true, (5600, 5176))] {
++            edit(
++                &mut manager,
++                [("video.pyrowave.pico_inset".into(), json!(inset))],
++            );
++            let startup = pico_startup_config(manager.session(), None, &|_| None);
++            assert_eq!(
++                (startup.eye_resolution_width, startup.eye_resolution_height),
++                size
++            );
++            assert_eq!(
++                (
++                    startup.target_eye_resolution_width,
++                    startup.target_eye_resolution_height
++                ),
++                (4096, 4096)
++            );
++            assert_eq!(startup, handshake(manager.session(), &caps()));
++        }
++    }
++
++    #[test]
++    fn scale_is_preserved_and_width_only_absolute_needs_the_client_aspect_ratio() {
++        let caps = caps();
++        let mut manager = ServerSessionManager::new(None);
++        let base = manager.session().openvr_config.clone();
++        edit(
++            &mut manager,
++            beta::eye_size_assignments("emulated_headset_view_resolution", (5600, 5176)),
++        );
++        edit(
++            &mut manager,
++            [
++                ("video.pyrowave.pico_inset".into(), json!(true)),
++                (
++                    "video.transcoding_view_resolution.variant".into(),
++                    json!("Scale"),
++                ),
++                ("video.transcoding_view_resolution.Scale".into(), json!(1.5)),
++                (
++                    "video.emulated_headset_view_resolution.Absolute.height.set".into(),
++                    json!(false),
++                ),
++            ],
++        );
++        let with_caps = pico_startup_config(manager.session(), Some(&caps), &|_| None);
++        let no_caps = pico_startup_config(manager.session(), None, &|_| None);
++        for result in [&with_caps, &no_caps] {
++            assert_eq!(result.eye_resolution_width, base.eye_resolution_width);
++            assert_eq!(result.eye_resolution_height, base.eye_resolution_height);
++        }
++        assert_eq!(
++            (
++                with_caps.target_eye_resolution_width,
++                with_caps.target_eye_resolution_height
++            ),
++            (5600, 5200)
++        );
++        assert_eq!(
++            no_caps.target_eye_resolution_width,
++            base.target_eye_resolution_width
++        );
++        assert_eq!(
++            no_caps.target_eye_resolution_height,
++            base.target_eye_resolution_height
++        );
++        let negotiated = handshake(manager.session(), &caps);
++        assert_eq!(
++            (
++                negotiated.eye_resolution_width,
++                negotiated.eye_resolution_height
++            ),
++            (3360, 3120)
++        );
++        manager
++            .commit_openvr(negotiated.clone(), Some(&caps))
++            .unwrap();
++        assert_eq!(
++            pico_startup_config(manager.session(), Some(&caps), &|_| None),
++            negotiated
++        );
++    }
++
++    #[test]
++    fn known_capability_fallbacks_and_encoder_overrides_do_not_ping_pong_on_restart() {
++        let mut manager = ServerSessionManager::new(None);
++        let mut caps = caps();
++        caps.supported_refresh_rates = vec![80., 90.];
++        caps.encoder_high_profile = false;
++        caps.encoder_10_bits = false;
++        caps.prefer_full_range = false;
++        caps.prefer_hdr = true;
++        caps.preferred_encoding_gamma = 1.25;
++        edit(
++            &mut manager,
++            [
++                ("video.preferred_fps".into(), json!(88.0)),
++                ("video.preferred_codec.variant".into(), json!("AV1")),
++                (
++                    "video.encoder_config.h264_profile.variant".into(),
++                    json!("High"),
++                ),
++                (
++                    "video.encoder_config.server_overrides_use_10bit".into(),
++                    json!(true),
++                ),
++                ("video.encoder_config.use_10bit".into(), json!(true)),
++                (
++                    "video.encoder_config.server_overrides_use_full_range".into(),
++                    json!(false),
++                ),
++                (
++                    "video.encoder_config.server_overrides_enable_hdr".into(),
++                    json!(false),
++                ),
++                (
++                    "video.encoder_config.server_overrides_encoding_gamma".into(),
++                    json!(false),
++                ),
++            ],
++        );
++        let negotiated = handshake(manager.session(), &caps);
++        assert_eq!(negotiated.refresh_rate, 90);
++        assert_eq!(negotiated.codec, CodecType::Hevc as u8);
++        assert_eq!(negotiated.h264_profile, H264Profile::Main as u32);
++        assert!(!negotiated.use_10bit_encoder && !negotiated.use_full_range_encoding);
++        assert!(negotiated.enable_hdr);
++        assert_eq!(negotiated.encoding_gamma, 1.25);
++        manager
++            .commit_openvr(negotiated.clone(), Some(&caps))
++            .unwrap();
++        assert_eq!(
++            negotiated,
++            pico_startup_config(manager.session(), Some(&caps), &|_| None)
++        );
++        assert_eq!(negotiated, handshake(manager.session(), &caps));
++        assert_eq!(
++            select_refresh_rate(85., &[f32::NAN, -85., 90., 80.]),
++            Some(90.)
++        );
++        assert!(select_refresh_rate(-1., &[90.]).is_none());
++    }
++
++    #[test]
++    fn a_client_without_ffr_keeps_the_confirmed_foveation_disable_on_the_next_launch() {
++        let mut manager = ServerSessionManager::new(None);
++        let mut caps = caps();
++        caps.supports_foveated_encoding = false;
++        edit(
++            &mut manager,
++            [("video.pyrowave.light_foveated_encoding".into(), json!(true))],
++        );
++        let negotiated = handshake(manager.session(), &caps);
++        assert!(!negotiated.enable_foveated_encoding);
++        manager
++            .commit_openvr(negotiated.clone(), Some(&caps))
++            .unwrap();
++        assert_eq!(
++            negotiated,
++            pico_startup_config(manager.session(), Some(&caps), &|_| None)
++        );
++    }
++}
+diff --git a/alvr/server_openvr/cpp/alvr_server/HMD.cpp b/alvr/server_openvr/cpp/alvr_server/HMD.cpp
+index 045f01e..9d5ef44 100644
+--- a/alvr/server_openvr/cpp/alvr_server/HMD.cpp
++++ b/alvr/server_openvr/cpp/alvr_server/HMD.cpp
+@@ -237,8 +237,7 @@ void Hmd::OnPoseUpdated(uint64_t targetTimestampNs, FfiDeviceMotion motion) {
+ void Hmd::StartStreaming() {
+     Debug("Hmd::StartStreaming");
+ 
+-    m_streaming = true;
+-    vr::VRDriverInput()->UpdateBooleanComponent(m_proximity, true, 0.0);
++    SetStreamingProximity(true);
+ 
+     if (m_streamComponentsInitialized) {
+         return;
+@@ -282,6 +281,16 @@ void Hmd::on_standby() {
+         return;
+     }
+     Warn("[Q3PW_STANDBY] headset entered standby while streaming; waking it\n");
++#ifdef _WIN32
++    if (Settings::Instance().m_picoWindowsLifecycle) {
++        std::lock_guard lock(m_proximityMutex);
++        if (m_streaming && m_proximityPulse == ProximityPulse::Idle) {
++            m_proximityPulse = ProximityPulse::Lower;
++            m_proximityAt = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
++        }
++        return;
++    }
++#endif
+     std::thread([this] {
+         std::this_thread::sleep_for(std::chrono::milliseconds(100));
+         if (m_streaming.load()) {
+@@ -295,10 +304,34 @@ void Hmd::on_standby() {
+ void Hmd::StopStreaming() {
+     Debug("Hmd::StopStreaming");
+ 
+-    m_streaming = false;
+-    vr::VRDriverInput()->UpdateBooleanComponent(m_proximity, false, 0.0);
++    SetStreamingProximity(false);
++}
++
++void Hmd::SetStreamingProximity(bool streaming) {
++#ifdef _WIN32
++    std::unique_lock lock(m_proximityMutex, std::defer_lock);
++    if (Settings::Instance().m_picoWindowsLifecycle) {
++        lock.lock();
++        m_proximityPulse = ProximityPulse::Idle;
++    }
++#endif
++    m_streaming = streaming;
++    vr::VRDriverInput()->UpdateBooleanComponent(m_proximity, streaming, 0.0);
+ }
+ 
++#ifdef _WIN32
++void Hmd::TickProximityPulse() {
++    std::unique_lock lock(m_proximityMutex, std::try_to_lock);
++    if (!lock || m_proximityPulse == ProximityPulse::Idle || !m_streaming) return;
++    const auto now = std::chrono::steady_clock::now();
++    if (now < m_proximityAt) return;
++    const bool raise = m_proximityPulse == ProximityPulse::Raise;
++    vr::VRDriverInput()->UpdateBooleanComponent(m_proximity, raise, 0.0);
++    m_proximityPulse = raise ? ProximityPulse::Idle : ProximityPulse::Raise;
++    m_proximityAt = now + std::chrono::milliseconds(50);
++}
++#endif
++
+ void Hmd::SetViewsConfig(FfiViewsConfig config) {
+     Debug("Hmd::SetViewsConfig");
+ 
+diff --git a/alvr/server_openvr/cpp/alvr_server/HMD.h b/alvr/server_openvr/cpp/alvr_server/HMD.h
+index 1bc6dd5..f70fbad 100644
+--- a/alvr/server_openvr/cpp/alvr_server/HMD.h
++++ b/alvr/server_openvr/cpp/alvr_server/HMD.h
+@@ -6,6 +6,8 @@
+ #include <atomic>
+ #include <memory>
+ #ifdef _WIN32
++#include <chrono>
++#include <mutex>
+ #include "platform/win32/OvrDirectModeComponent.h"
+ #endif
+ 
+@@ -29,6 +31,9 @@ public:
+     void OnPoseUpdated(uint64_t targetTimestampNs, FfiDeviceMotion motion);
+     void StartStreaming();
+     void StopStreaming();
++#ifdef _WIN32
++    void TickProximityPulse();
++#endif
+     void SetViewsConfig(FfiViewsConfig config);
+ 
+ private:
+@@ -38,6 +43,14 @@ private:
+     // proximity change wakes it again, as a stream start does.
+     std::atomic<bool> m_streaming { false };
+     void on_standby() override;
++    void SetStreamingProximity(bool streaming);
++
++#ifdef _WIN32
++    enum class ProximityPulse { Idle, Lower, Raise };
++    std::mutex m_proximityMutex;
++    ProximityPulse m_proximityPulse = ProximityPulse::Idle;
++    std::chrono::steady_clock::time_point m_proximityAt;
++#endif
+ 
+     FfiViewsConfig views_config;
+ 
+diff --git a/alvr/server_openvr/cpp/alvr_server/Settings.cpp b/alvr/server_openvr/cpp/alvr_server/Settings.cpp
+index a2a467e..76a108c 100644
+--- a/alvr/server_openvr/cpp/alvr_server/Settings.cpp
++++ b/alvr/server_openvr/cpp/alvr_server/Settings.cpp
+@@ -21,13 +21,15 @@ Settings::Settings()
+ 
+ Settings::~Settings() { }
+ 
+-void Settings::Load() {
++void Settings::Load(const char* picoOpenvrSnapshot) {
+     try {
+-        auto sessionFile = std::ifstream(g_sessionPath);
+-
+-        auto json = std::string(
+-            std::istreambuf_iterator<char>(sessionFile), std::istreambuf_iterator<char>()
+-        );
++        std::string json;
++        if (picoOpenvrSnapshot) {
++            json = picoOpenvrSnapshot;
++        } else {
++            auto sessionFile = std::ifstream(g_sessionPath);
++            json.assign(std::istreambuf_iterator<char>(sessionFile), {});
++        }
+ 
+         picojson::value v;
+         std::string err = picojson::parse(v, json);
+@@ -36,7 +38,7 @@ void Settings::Load() {
+             return;
+         }
+ 
+-        auto config = v.get("openvr_config");
++        auto config = picoOpenvrSnapshot ? v : v.get("openvr_config");
+ 
+         m_refreshRate = (int)config.get("refresh_rate").get<int64_t>();
+         m_renderWidth = config.get("eye_resolution_width").get<int64_t>() * 2;
+diff --git a/alvr/server_openvr/cpp/alvr_server/Settings.h b/alvr/server_openvr/cpp/alvr_server/Settings.h
+index 3510f93..1628925 100644
+--- a/alvr/server_openvr/cpp/alvr_server/Settings.h
++++ b/alvr/server_openvr/cpp/alvr_server/Settings.h
+@@ -11,7 +11,8 @@ class Settings {
+     virtual ~Settings();
+ 
+ public:
+-    void Load();
++    void Load(const char* picoOpenvrSnapshot = nullptr);
++    bool m_picoWindowsLifecycle = false;
+     static Settings& Instance() { return m_Instance; }
+ 
+     bool IsLoaded() { return m_loaded; }
+diff --git a/alvr/server_openvr/cpp/alvr_server/alvr_server.cpp b/alvr/server_openvr/cpp/alvr_server/alvr_server.cpp
+index 55a6462..af3e026 100644
+--- a/alvr/server_openvr/cpp/alvr_server/alvr_server.cpp
++++ b/alvr/server_openvr/cpp/alvr_server/alvr_server.cpp
+@@ -21,6 +21,7 @@
+ #include <atomic>
+ #include <cmath>
+ #include <cstring>
++#include <iterator>
+ #include <map>
+ #include <mutex>
+ #include <optional>
+@@ -79,6 +80,50 @@ static void load_debug_privilege(void) {
+ #endif
+ }
+ 
++#ifdef _WIN32
++// Only close a visible primary window owned by vrmonitor from this installation.
++// Never send a system-wide message or terminate a process if shutdown is refused.
++struct MonitorCloseRequest {
++    const wchar_t* expectedPath;
++    bool posted = false;
++};
++
++static BOOL CALLBACK CloseMonitorWindow(HWND window, LPARAM request) {
++    auto& close = *reinterpret_cast<MonitorCloseRequest*>(request);
++    if (!IsWindowVisible(window) || GetWindow(window, GW_OWNER)) return TRUE;
++    DWORD pid = 0;
++    if (!GetWindowThreadProcessId(window, &pid)) return TRUE;
++    auto process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
++    if (!process) return TRUE;
++    wchar_t image[32768];
++    DWORD len = static_cast<DWORD>(std::size(image));
++    DWORD stillOwnedBy = 0;
++    close.posted = QueryFullProcessImageNameW(process, 0, image, &len)
++        && CompareStringOrdinal(image, len, close.expectedPath, -1, TRUE) == CSTR_EQUAL
++        && GetWindowThreadProcessId(window, &stillOwnedBy) && pid == stillOwnedBy
++        && PostMessageW(window, WM_CLOSE, 0, 0);
++    CloseHandle(process);
++    return !close.posted;
++}
++
++static void RequestSteamvrMonitorClose() {
++    wchar_t image[32768];
++    const auto len = GetModuleFileNameW(nullptr, image, static_cast<DWORD>(std::size(image)));
++    const std::wstring server(image, len);
++    const auto separator = server.find_last_of(L"\\/");
++    if (len && len < std::size(image) && separator != std::wstring::npos) {
++        const auto monitor = server.substr(0, separator + 1) + L"vrmonitor.exe";
++        MonitorCloseRequest request { monitor.c_str() };
++        EnumWindows(CloseMonitorWindow, reinterpret_cast<LPARAM>(&request));
++        if (request.posted) {
++            Info("[P4PW_RESTART] Posted WM_CLOSE to SteamVR monitor");
++            return;
++        }
++    }
++    Warn("[P4PW_RESTART] No closable SteamVR monitor window. Use Exit in SteamVR; no process will be killed.");
++}
++#endif
++
+ class DriverProvider : public vr::IServerTrackedDeviceProvider {
+ public:
+     std::unique_ptr<Hmd> hmd;
+@@ -181,6 +226,11 @@ public:
+     virtual void Cleanup() override {
+         Debug("DriverProvider::Cleanup");
+ 
++        if (Settings::Instance().m_picoWindowsLifecycle) {
++            ShutdownRuntime();
++            this->tracked_devices.clear();
++            this->generic_trackers.clear();
++        }
+         this->left_hand_tracker.reset();
+         this->right_hand_tracker.reset();
+         this->left_controller.reset();
+@@ -197,6 +247,27 @@ public:
+         return vr::ITrackedDeviceServerDriver_Version;
+     }
+     virtual void RunFrame() override {
++#ifdef _WIN32
++        if (Settings::Instance().m_picoWindowsLifecycle) {
++            auto host = vr::VRServerDriverHost();
++            const bool exiting = host->IsExiting();
++            const auto action = PicoSteamvrPoll(exiting);
++            if (exiting) return; // Cleanup owns the worker joins.
++            if (action == PICO_STEAMVR_RESTART) {
++                Info("[P4PW_RESTART] Requesting native SteamVR restart");
++                host->RequestRestart("PICO streaming driver settings changed", nullptr, nullptr, nullptr);
++                return;
++            }
++            if (action == PICO_STEAMVR_SHUTDOWN) {
++                RequestSteamvrMonitorClose();
++                return;
++            }
++            if (action == PICO_STEAMVR_TIMEOUT) {
++                Warn("[P4PW_RESTART] SteamVR has not begun exiting. Accept its restart prompt or Exit and relaunch from SteamVR; no force-kill will occur.");
++            }
++            if (hmd) hmd->TickProximityPulse();
++        }
++#endif
+         vr::VREvent_t event;
+         while (vr::VRServerDriverHost()->PollNextEvent(&event, sizeof(vr::VREvent_t))) {
+             if (event.eventType == vr::VREvent_Input_HapticVibration) {
+@@ -233,7 +304,8 @@ public:
+             }
+ #endif
+         }
+-        if (vr::VRServerDriverHost()->IsExiting() && !shutdown_called) {
++        if (!Settings::Instance().m_picoWindowsLifecycle
++            && vr::VRServerDriverHost()->IsExiting() && !shutdown_called) {
+             Debug("DriverProvider: Received shutdown event");
+ 
+             shutdown_called = true;
+@@ -302,6 +374,7 @@ void (*VideoSend)(
+ );
+ void (*HapticsSend)(unsigned long long path, float duration_s, float frequency, float amplitude);
+ void (*ShutdownRuntime)();
++FfiPicoSteamvrAction (*PicoSteamvrPoll)(bool exiting);
+ unsigned long long (*PathStringToHash)(const char* path);
+ void (*ReportPresent)(unsigned long long timestamp_ns, unsigned long long offset_ns);
+ void (*ReportComposed)(unsigned long long timestamp_ns, unsigned long long offset_ns);
+@@ -311,13 +384,16 @@ void (*SetOpenvrProps)(unsigned long long deviceID);
+ void (*RegisterButtons)(unsigned long long deviceID);
+ void (*WaitForVSync)();
+ 
+-void CppInit() {
+-    HookCrashHandler();
++void CppInit(const char* picoOpenvrSnapshot) {
++    Settings::Instance().m_picoWindowsLifecycle = picoOpenvrSnapshot != nullptr;
++    // Leave SteamVR's own exception filter installed. A pointer into an
++    // unloadable driver is not a safe process-wide exception handler.
++    if (!picoOpenvrSnapshot) HookCrashHandler();
+ 
+     // Initialize path constants
+     init_paths();
+ 
+-    Settings::Instance().Load();
++    Settings::Instance().Load(picoOpenvrSnapshot);
+ 
+     load_debug_privilege();
+ }
+@@ -333,7 +409,7 @@ void* CppOpenvrEntryPoint(const char* interface_name, int* return_code) {
+ }
+ 
+ void InitializeStreaming() {
+-    Settings::Instance().Load();
++    if (!Settings::Instance().m_picoWindowsLifecycle) Settings::Instance().Load();
+ 
+     g_driver_provider.connections++;
+     if (g_driver_provider.hmd) {
+diff --git a/alvr/server_openvr/cpp/alvr_server/bindings.h b/alvr/server_openvr/cpp/alvr_server/bindings.h
+index 703e33c..1892b81 100644
+--- a/alvr/server_openvr/cpp/alvr_server/bindings.h
++++ b/alvr/server_openvr/cpp/alvr_server/bindings.h
+@@ -159,7 +159,15 @@ extern "C" void (*SetOpenvrProps)(unsigned long long deviceID);
+ extern "C" void (*RegisterButtons)(unsigned long long deviceID);
+ extern "C" void (*WaitForVSync)();
+ 
+-extern "C" void CppInit();
++enum FfiPicoSteamvrAction {
++    PICO_STEAMVR_NONE,
++    PICO_STEAMVR_RESTART,
++    PICO_STEAMVR_SHUTDOWN,
++    PICO_STEAMVR_TIMEOUT,
++};
++
++extern "C" FfiPicoSteamvrAction (*PicoSteamvrPoll)(bool exiting);
++extern "C" void CppInit(const char* picoOpenvrSnapshot);
+ extern "C" void* CppOpenvrEntryPoint(const char* pInterfaceName, int* pReturnCode);
+ extern "C" void InitializeStreaming();
+ extern "C" void DeinitializeStreaming();
+diff --git a/alvr/server_openvr/src/lib.rs b/alvr/server_openvr/src/lib.rs
+index fdd2891..30d7591 100644
+--- a/alvr/server_openvr/src/lib.rs
++++ b/alvr/server_openvr/src/lib.rs
+@@ -24,12 +24,15 @@ use alvr_common::{
+ };
+ use alvr_filesystem as afs;
+ use alvr_packets::{ButtonValue, Haptics};
+-use alvr_server_core::{HandType, ServerCoreContext, ServerCoreEvent};
++use alvr_server_core::{HandType, PicoSteamvrAction, ServerCoreContext, ServerCoreEvent};
+ use alvr_session::{CodecType, ControllersConfig};
+ use std::{
+     ffi::{c_char, c_void, CString},
+     ptr,
+-    sync::{mpsc, Once},
++    sync::{
++        atomic::{AtomicBool, Ordering},
++        mpsc, Once, OnceLock,
++    },
+     thread,
+     time::{Duration, Instant},
+ };
+@@ -244,8 +247,35 @@ static SERVER_CORE_CONTEXT: Lazy<RwLock<Option<ServerCoreContext>>> =
+ static EVENTS_RECEIVER: Lazy<Mutex<Option<mpsc::Receiver<ServerCoreEvent>>>> =
+     Lazy::new(|| Mutex::new(None));
+ 
++static PICO_WINDOWS_DRIVER: OnceLock<bool> = OnceLock::new();
++static PICO_STOP_DRIVER_EVENTS: AtomicBool = AtomicBool::new(false);
++static PICO_DRIVER_EVENTS: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
++
++extern "C" fn pico_steamvr_poll(exiting: bool) -> FfiPicoSteamvrAction {
++    // Stop native callbacks as soon as the runtime announces exit, before
++    // Cleanup joins the event worker and destroys its devices.
++    if exiting {
++        PICO_STOP_DRIVER_EVENTS.store(true, Ordering::Release);
++    }
++    // The native provider asks once per frame. Do not block its frame on Rust teardown.
++    match SERVER_CORE_CONTEXT.try_read()
++        .and_then(|guard| guard.as_ref().map(|ctx| ctx.pico_steamvr_action(exiting)))
++        .unwrap_or(PicoSteamvrAction::None)
++    {
++        PicoSteamvrAction::None => FfiPicoSteamvrAction_PICO_STEAMVR_NONE,
++        PicoSteamvrAction::Restart => FfiPicoSteamvrAction_PICO_STEAMVR_RESTART,
++        PicoSteamvrAction::Shutdown => FfiPicoSteamvrAction_PICO_STEAMVR_SHUTDOWN,
++        PicoSteamvrAction::TimedOut => FfiPicoSteamvrAction_PICO_STEAMVR_TIMEOUT,
++    }
++}
++
+ extern "C" fn driver_ready_idle(set_default_chap: bool) {
+-    thread::spawn(move || {
++    let pico = PICO_WINDOWS_DRIVER.get().copied().unwrap_or(false);
++    let mut worker = pico.then(|| PICO_DRIVER_EVENTS.lock());
++    if worker.as_ref().is_some_and(|guard| guard.is_some() || PICO_STOP_DRIVER_EVENTS.load(Ordering::Acquire)) {
++        return;
++    }
++    let thread = thread::spawn(move || {
+         let events_receiver = EVENTS_RECEIVER.lock().take().unwrap();
+ 
+         unsafe { InitOpenvrClient() };
+@@ -263,13 +293,16 @@ extern "C" fn driver_ready_idle(set_default_chap: bool) {
+         }
+ 
+         let mut last_resync = Instant::now();
+-        loop {
++        while !pico || !PICO_STOP_DRIVER_EVENTS.load(Ordering::Acquire) {
+             let event = match events_receiver.recv_timeout(Duration::from_millis(5)) {
+                 Ok(event) => event,
+                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
+             };
+ 
++            if pico && PICO_STOP_DRIVER_EVENTS.load(Ordering::Acquire) {
++                break;
++            }
+             match event {
+                 ServerCoreEvent::SetOpenvrProperty { device_id, prop } => {
+                     props::set_openvr_prop(device_id, prop)
+@@ -549,6 +582,9 @@ extern "C" fn driver_ready_idle(set_default_chap: bool) {
+ 
+         unsafe { ShutdownOpenvrClient() };
+     });
++    if let Some(worker) = &mut worker {
++        **worker = Some(thread);
++    }
+ }
+ 
+ pub extern "C" fn register_buttons(device_id: u64) {
+@@ -873,7 +909,22 @@ extern "C" fn wait_for_vsync() {
+ }
+ 
+ pub extern "C" fn shutdown_driver() {
+-    SERVER_CORE_CONTEXT.write().take();
++    if PICO_WINDOWS_DRIVER.get() == Some(&true) {
++        PICO_STOP_DRIVER_EVENTS.store(true, Ordering::Release);
++        let context = SERVER_CORE_CONTEXT.write().take();
++        if let Some(context) = &context {
++            context.begin_pico_runtime_exit();
++        }
++        let worker = PICO_DRIVER_EVENTS.lock().take();
++        if let Some(worker) = worker {
++            worker.join().ok();
++        }
++        // Neither the event worker nor the core may outlive native Cleanup, and
++        // none of the joins may run with the core context lock held.
++        drop(context);
++    } else {
++        SERVER_CORE_CONTEXT.write().take();
++    }
+ }
+ 
+ /// This is the SteamVR/OpenVR entry point
+@@ -883,6 +934,18 @@ pub unsafe extern "C" fn HmdDriverFactory(
+     interface_name: *const c_char,
+     return_code: *mut i32,
+ ) -> *mut c_void {
++    // Steam also loads the DLL to probe IVRWatchdogProvider on shutdown.
++    // This driver does not implement that interface. Reject it before creating
++    // a web runtime, worker threads or a process-wide Windows crash callback.
++    let windows_provider = if cfg!(windows) {
++        let provider = unsafe { CppOpenvrEntryPoint(interface_name, return_code) };
++        if provider.is_null() {
++            return provider;
++        }
++        Some(provider)
++    } else {
++        None
++    };
+     static ONCE: Once = Once::new();
+     ONCE.call_once(|| {
+         alvr_server_core::initialize_environment(FILESYSTEM_LAYOUT.clone());
+@@ -894,6 +957,13 @@ pub unsafe extern "C" fn HmdDriverFactory(
+             Some(FILESYSTEM_LAYOUT.crash_log()),
+         );
+ 
++        let loaded = ServerCoreContext::prepare_pico_openvr_startup();
++        let snapshot = loaded.as_ref().map(|config| {
++            CString::new(serde_json::to_vec(config).expect("serializable OpenVR config"))
++                .expect("JSON escapes interior NULs")
++        });
++        PICO_WINDOWS_DRIVER.set(snapshot.is_some()).ok();
++
+         unsafe {
+             g_sessionPath = CString::new(FILESYSTEM_LAYOUT.session().to_string_lossy().to_string())
+                 .unwrap()
+@@ -932,15 +1002,16 @@ pub unsafe extern "C" fn HmdDriverFactory(
+             ReportPresent = Some(report_present);
+             WaitForVSync = Some(wait_for_vsync);
+             ShutdownRuntime = Some(shutdown_driver);
++            PicoSteamvrPoll = Some(pico_steamvr_poll);
+ 
+-            CppInit();
++            CppInit(snapshot.as_ref().map_or(ptr::null(), |json| json.as_ptr()));
+         }
+ 
+-        let (context, events_receiver) = ServerCoreContext::new();
++        let (context, events_receiver) = ServerCoreContext::new_openvr(loaded);
+ 
+         *SERVER_CORE_CONTEXT.write() = Some(context);
+         *EVENTS_RECEIVER.lock() = Some(events_receiver);
+     });
+ 
+-    CppOpenvrEntryPoint(interface_name, return_code)
++    windows_provider.unwrap_or_else(|| unsafe { CppOpenvrEntryPoint(interface_name, return_code) })
+ }
+diff --git a/alvr/sockets/src/control_socket.rs b/alvr/sockets/src/control_socket.rs
+index d5f5240..038d9b8 100644
+--- a/alvr/sockets/src/control_socket.rs
++++ b/alvr/sockets/src/control_socket.rs
+@@ -169,6 +169,11 @@ impl ProtoControlSocket {
+         Ok((Self { inner: socket }, peer_ip))
+     }
+ 
++    pub fn set_write_timeout(&self, timeout: Duration) -> Result<()> {
++        self.inner.set_write_timeout(Some(timeout))?;
++        Ok(())
++    }
++
+     pub fn send<S: Serialize>(&mut self, packet: &S) -> Result<()> {
+         framed_send(&mut self.inner, &mut vec![], packet)
+     }

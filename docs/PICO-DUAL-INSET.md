@@ -161,3 +161,48 @@ python tools/pico/roi_probe.py --inset --frames 6
   the actual Wi-Fi link. Validate binocular comfort, no visible feather halo, text,
   saturation and peripheral clarity. Neither RX results nor xrEndFrame success
   establish sustained headset performance or optical latency.
+
+## December 7: Windows-only SteamVR restart
+
+The user observed two post-connect restarts on `c74c038`: a stale 5120 to 4096 game render
+size and a change to SteamVR Input 2.0. The old handshake sent `Restarting` and then
+`StartStream`, and discovery admitted another connection to the same driver. The Dashboard
+could discard its quit request on its early restart-screen return while still starting a
+10-second timer that force-killed vrmonitor first. The old pending handlers also dropped
+the core before asking SteamVR to exit: worker removal and the HTTP handler took two locks
+in opposite order, and a stale connection state or a missed disconnect signal could stall
+teardown. The old shutdown call used `VendorSpecificEvent` for quit event **704**; the
+reported event **111** matches ALVR's separate property-change event, not proof that
+SteamVR rejected 704. The application crash log identifies the unloaded DLL, not the
+faulting function. The old Windows factory could start Tokio and install an exception
+filter before rejecting Steam's watchdog-interface probe; neither is safe after DLL unload.
+
+- A negotiated restart saves the config and client capability hints atomically, sends
+  the existing `Restarting` packet and ends the handshake without `StartStream`. The
+  old process rejects new or in-flight admissions. One OpenVR `RequestRestart` is
+  dispatched from `RunFrame` before joins. Explicit Dashboard shutdown uses a
+  cooperative close of a visible vrmonitor from the same install. After 3 seconds
+  without exit, the driver logs a warning, keeps admission closed and never force-kills
+  or starts a second runtime. If SteamVR does not act, confirm its restart prompt or
+  use its Exit command and relaunch. The Dashboard must be updated with the driver.
+- One startup/negotiation calculation covers preferences and encoder fallbacks. Explicit
+  per-eye dimensions align up to 32 in Static/PDF1 and stay exact in PDF2 Inset (e.g.
+  5600x5176). Scale retains the last negotiated axes at launch; an unknown headset aspect,
+  new capabilities or a changed Scale may still need one negotiation restart. The
+  last PICO capabilities are stored in `session.json` on the host only. The running
+  native snapshot is immutable and no SteamVR render slider is read into it.
+- Cleanup joins the Rust driver event worker before freeing native devices, keeps the
+  driver registered through a SteamVR-owned restart, and does not keep a detached
+  standby pulse or an exception callback into an unloaded DLL. Linux and the Quest
+  recipe do not use the PICO Windows restart path.
+
+**Acceptance on SteamVR 2.18.4 (not run here):** with the existing `c74c038` APK, set both
+size fields and toggle Input 2.0 offline, then launch once from the Dashboard and once
+from Steam. Confirm the first headset connection streams without a restart. While
+streaming, change a driver-backed setting and confirm exactly one
+`[P4PW_RESTART] Requesting native SteamVR restart`, no second connection to the old
+process, no pairing error or force-kill, and no new Steam Application Event Log crash.
+Check a manual Dashboard restart, Dashboard-linked Exit and a SteamVR-only render
+resolution change. For an IP-cap-only change in PDF1/PDF2, expect a PWS2 reconnect
+without a SteamVR restart. Validate those paths with SteamVR logs; the offline suite
+cannot measure shutdown time or monitor-window behavior.

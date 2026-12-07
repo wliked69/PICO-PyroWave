@@ -3,6 +3,18 @@
 Prepared October 4, 2026, with dated updates below. Read [AGENTS.md](../AGENTS.md) first.
 Machine-specific state, raw captures, signing material and rollback snapshots stay outside this repo.
 
+## December 7: PICO Windows SteamVR restart (streamer only)
+
+The old ALVR process kept admitting headsets after a config-triggered restart, and the
+Dashboard could discard its own quit request while still starting the 10-second force-kill
+timer. The PICO Windows driver now closes admission before dispatching one native SteamVR
+restart. Offline Dashboard/Steam launches seed the driver snapshot; teardown never rebuilds
+it from preferences. Unsupported OpenVR interface probes no longer start the Windows driver
+runtime. The existing `c74c038` APK and PDF1/PDF2/PWS2 are unchanged. Offline: 276 Python
+tests plus 111 subtests, pinned patch replay, and 288 Rust tests (two ignored). SteamVR and
+the headset were not started. See the
+[Windows restart acceptance checklist](PICO-DUAL-INSET.md#december-7-windows-only-steamvr-restart).
+
 ## December 7: PICO 5K Dual-Projection Inset (host acceptance only)
 
 An opt-in 900 Mbps 4:4:4 Wi-Fi profile uses one PDF2/PWS2 atlas and two OpenXR projections
