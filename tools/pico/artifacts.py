@@ -19,6 +19,14 @@ LOADER = "libopenxr_loader.so"
 BROKERS = "org.khronos.openxr.runtime_broker;org.khronos.openxr.system_runtime_broker"
 SERVICES = {"org.khronos.openxr.OpenXRRuntimeService", "org.khronos.openxr.OpenXRApiLayerService"}
 META = {"pvr.app.type": "vr", "pvr.sdk.version": "OpenXR", "picovr.software.eye_tracking": "1"}
+# ActivityInfo.CONFIG_* bits as emitted in the binary NativeActivity manifest.
+ACTIVITY_CONFIG = {
+    "mcc": 0x0001, "mnc": 0x0002, "locale": 0x0004, "touchscreen": 0x0008,
+    "keyboard": 0x0010, "keyboardHidden": 0x0020, "navigation": 0x0040,
+    "orientation": 0x0080, "screenLayout": 0x0100, "uiMode": 0x0200,
+    "screenSize": 0x0400, "smallestScreenSize": 0x0800, "density": 0x1000,
+    "layoutDirection": 0x2000, "colorMode": 0x4000, "fontScale": 0x40000000,
+}
 
 
 def digest(data):
@@ -114,6 +122,7 @@ def check_manifest(m):
     require(m.get("package") == PACKAGE, "wrong application ID")
     app = m.find("application")
     require(app is not None and app.get("label") == "PICO PyroWave", "wrong application label")
+    require(app.get("hasCode") in ("true", "4294967295", "1"), "permission bridge code disabled")
     require({e.get("name"): e.get("value") for e in app.findall("meta-data")}.items() >= META.items(),
             "missing application-level PICO metadata")
     require(all(not any(v.lower().startswith(("com.oculus.", "oculus.", "com.yvr.")) for v in e.attrib.values())
@@ -126,6 +135,14 @@ def check_manifest(m):
     require(SERVICES <= {p.get("name") for p in m.findall("queries/intent/action")}, "missing broker intent")
     act = app.find("activity[@name='android.app.NativeActivity']")
     require(act is not None and act.get("exported") in ("true", "4294967295", "1"), "no exported NativeActivity")
+    require(act.get("launchMode") in ("singleTask", "2"), "NativeActivity must be singleTask")
+    flags = act.get("configChanges", "")
+    if flags.isdecimal():
+        included = {name for name, mask in ACTIVITY_CONFIG.items() if int(flags) & mask}
+    else:
+        included = set(flags.split("|"))
+    missing = ACTIVITY_CONFIG.keys() - included
+    require(not missing, "NativeActivity missing configChanges: " + ", ".join(sorted(missing)))
     require(act.find("meta-data[@name='android.app.lib_name'][@value='alvr_client_openxr']") is not None,
             "wrong NativeActivity library")
     require(any(f.find("action[@name='android.intent.action.MAIN']") is not None and

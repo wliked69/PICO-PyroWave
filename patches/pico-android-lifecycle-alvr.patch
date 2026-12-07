@@ -1,0 +1,4168 @@
+diff --git a/alvr/client_core/src/connection.rs b/alvr/client_core/src/connection.rs
+index 5f5342e..1ca2f9f 100644
+--- a/alvr/client_core/src/connection.rs
++++ b/alvr/client_core/src/connection.rs
+@@ -67,6 +67,8 @@ pub type DecoderCallback = dyn FnMut(Duration, &[u8], Option<alvr_packets::pws2:
+ 
+ #[derive(Default)]
+ pub struct ConnectionContext {
++    pub pico_openxr: bool,
++    pub pico_drained: std::sync::atomic::AtomicBool,
+     pub dfe_stream:Mutex<Option<alvr_packets::pws2::StreamV2>>,
+     pub dfe_peer:Mutex<Option<std::net::IpAddr>>,
+     pub consent_peer:Mutex<Option<std::net::IpAddr>>,
+@@ -93,6 +95,10 @@ pub struct ConnectionContext {
+ }
+ 
+ impl ConnectionContext {
++    pub fn new(pico_openxr: bool) -> Self {
++        Self { pico_openxr, pico_drained: std::sync::atomic::AtomicBool::new(true), ..Self::default() }
++    }
++
+     /// Drop everything tied to the stream that just ended.
+     fn end_stream(&self) {
+         *self.dfe_stream.lock()=None;
+@@ -108,6 +114,34 @@ impl ConnectionContext {
+     }
+ }
+ 
++/// A latched disconnect: a worker may signal before the pipeline can park.
++struct Disconnect {
++    condvar: Condvar,
++    pico: Option<Mutex<bool>>,
++}
++
++impl Disconnect {
++    fn new(pico: bool) -> Self {
++        Self { condvar: Condvar::new(), pico: pico.then(|| Mutex::new(false)) }
++    }
++
++    fn notify_one(&self) {
++        if let Some(latch) = &self.pico { *latch.lock() = true; }
++        self.condvar.notify_one();
++    }
++
++    fn wait(&self, connection: &mut alvr_common::parking_lot::RwLockWriteGuard<'_, ConnectionState>) {
++        if let Some(latch) = &self.pico {
++            alvr_common::parking_lot::RwLockWriteGuard::unlocked(connection, || {
++                let mut pending = latch.lock();
++                while !*pending { self.condvar.wait(&mut pending); }
++            });
++        } else {
++            wait_rwlock(&self.condvar, connection);
++        }
++    }
++}
++
+ fn set_hud_message(event_queue: &Mutex<VecDeque<ClientCoreEvent>>, message: &str) {
+     let message = format!("ALVR v{}\n\n{message}", *ALVR_VERSION);
+ 
+@@ -130,8 +164,16 @@ pub fn connection_lifecycle_loop(
+ 
+     set_hud_message(&event_queue, INITIAL_MESSAGE);
+ 
++    #[cfg(target_os = "android")]
++    let mut wifi = None;
+     while *lifecycle_state.read() != LifecycleState::ShuttingDown {
+         if *lifecycle_state.read() == LifecycleState::Resumed {
++            #[cfg(target_os = "android")]
++            if ctx.pico_openxr && wifi.is_none() {
++                // Android Binder work must not sit on the OpenXR startup or STOPPING path.
++                wifi = Some(alvr_system_info::WifiLock::acquire()
++                    .inspect_err(|err| warn!("[P4PW_LIFE] Wi-Fi lock unavailable: {err}")).ok());
++            }
+             let connection_capabilities = capabilities.read().clone();
+             if let Err(e) = connection_pipeline(
+                 connection_capabilities,
+@@ -150,7 +192,16 @@ pub fn connection_lifecycle_loop(
+         *ctx.state.write() = ConnectionState::Disconnected;
+         ctx.disconnected_notif.notify_all();
+ 
+-        thread::sleep(CONNECTION_RETRY_INTERVAL);
++        if ctx.pico_openxr {
++            if *lifecycle_state.read() != LifecycleState::Resumed {
++                #[cfg(target_os = "android")]
++                { wifi = None; } // Release the actual lock before acknowledging Suspend.
++                ctx.pico_drained.store(true, std::sync::atomic::Ordering::Release);
++            }
++            thread::park_timeout(CONNECTION_RETRY_INTERVAL);
++        } else {
++            thread::sleep(CONNECTION_RETRY_INTERVAL);
++        }
+     }
+ 
+     dbg_connection!("connection_lifecycle_loop: End");
+@@ -164,11 +215,12 @@ fn connection_pipeline(
+ ) -> ConResult {
+     dbg_connection!("connection_pipeline: Begin");
+ 
++    let still_active = |life: &RwLock<LifecycleState>| !ctx.pico_openxr || *life.read() == LifecycleState::Resumed;
+     let (mut proto_control_socket, server_ip) = {
+         let config = Config::load();
+         let announcer_socket = AnnouncerSocket::new(&config.hostname).to_con()?;
+-        let listener_socket =
+-            alvr_sockets::get_server_listener(HANDSHAKE_ACTION_TIMEOUT).to_con()?;
++        let timeout = if ctx.pico_openxr { DISCOVERY_RETRY_PAUSE } else { HANDSHAKE_ACTION_TIMEOUT };
++        let listener_socket = alvr_sockets::get_server_listener(timeout).to_con()?;
+ 
+         loop {
+             if *lifecycle_state.write() != LifecycleState::Resumed {
+@@ -204,15 +256,18 @@ fn connection_pipeline(
+         }
+     };
+ 
++    if !still_active(&lifecycle_state) { return Ok(()); }
++    if ctx.pico_openxr { proto_control_socket.set_write_timeout(STREAMING_RECV_TIMEOUT).to_con()?; }
+     let mut connection_state_lock = ctx.state.write();
+-    let disconnect_notif = Arc::new(Condvar::new());
++    let disconnect_notif = Arc::new(Disconnect::new(ctx.pico_openxr));
+ 
+     *connection_state_lock = ConnectionState::Connecting;
+ 
+-    let microphone_sample_rate = AudioDevice::new_input(None)
+-        .to_con()?
+-        .input_sample_rate()
+-        .to_con()?;
++    let microphone_sample_rate = match AudioDevice::new_input(None).and_then(|mic| mic.input_sample_rate()) {
++        Ok(rate) => rate,
++        Err(_) if ctx.pico_openxr => 48_000, // Video is usable with unavailable/denied audio.
++        Err(err) => return Err(err).to_con(),
++    };
+ 
+     dbg_connection!("connection_pipeline: Send stream capabilities");
+     proto_control_socket
+@@ -322,6 +377,7 @@ fn connection_pipeline(
+         }
+     }
+ 
++    if !still_active(&lifecycle_state) { return Ok(()); }
+     let stream_protocol = if negotiated_config.wired {
+         SocketProtocol::Tcp
+     } else {
+@@ -369,6 +425,30 @@ fn connection_pipeline(
+         HANDSHAKE_ACTION_TIMEOUT,
+     )?;
+ 
++    if !still_active(&lifecycle_state) { return Ok(()); }
++
++    // Never return with detached packet workers if an audio device disappears.
++    let game_audio = if let Switch::Enabled(config) = settings.audio.game_audio {
++        match AudioDevice::new_output(None) {
++            Ok(device) => Some((config, device)),
++            Err(err) if ctx.pico_openxr => {
++                warn!("[P4PW_LIFE] audio playback unavailable: {err}");
++                None
++            }
++            Err(err) => return Err(err).to_con(),
++        }
++    } else { None };
++    let microphone = if matches!(settings.audio.microphone, Switch::Enabled(_)) {
++        match AudioDevice::new_input(None) {
++            Ok(device) => Some(device),
++            Err(err) if ctx.pico_openxr => {
++                warn!("[P4PW_LIFE] microphone unavailable: {err}");
++                None
++            }
++            Err(err) => return Err(err).to_con(),
++        }
++    } else { None };
++
+     info!("Connected to server");
+ 
+     let mut video_receiver =
+@@ -456,8 +536,7 @@ fn connection_pipeline(
+     let wired_video_threads = crate::wired_video::spawn_receivers(&ctx, wired_video_listeners);
+     let udp_video_thread = crate::wired_video::spawn_udp_receiver(&ctx, udp_video_socket);
+ 
+-    let game_audio_thread = if let Switch::Enabled(config) = settings.audio.game_audio {
+-        let device = AudioDevice::new_output(None).to_con()?;
++    let game_audio_thread = if let Some((config, device)) = game_audio {
+         thread::spawn({
+             let ctx = Arc::clone(&ctx);
+             move || {
+@@ -477,14 +556,13 @@ fn connection_pipeline(
+         thread::spawn(|| ())
+     };
+ 
+-    let microphone_thread = if matches!(settings.audio.microphone, Switch::Enabled(_)) {
+-        let device = AudioDevice::new_input(None).to_con()?;
+-
++    let microphone_thread = if let Some(device) = microphone {
+         let microphone_sender = stream_socket.request_stream(AUDIO);
+ 
+         thread::spawn({
+             let ctx = Arc::clone(&ctx);
+             move || {
++                let pico = ctx.pico_openxr;
+                 while is_streaming(&ctx) {
+                     let ctx = Arc::clone(&ctx);
+                     match audio::record_audio_blocking(
+@@ -497,6 +575,7 @@ fn connection_pipeline(
+                         Ok(()) => break,
+                         Err(e) => {
+                             error!("Audio record error: {e}");
++                            if pico { break; }
+ 
+                             continue;
+                         }
+@@ -724,7 +803,7 @@ fn connection_pipeline(
+     dbg_connection!("connection_pipeline: Unlock streams");
+ 
+     // Unlock CONNECTION_STATE and block thread
+-    wait_rwlock(&disconnect_notif, &mut connection_state_lock);
++    disconnect_notif.wait(&mut connection_state_lock);
+ 
+     *connection_state_lock = ConnectionState::Disconnecting;
+ 
+@@ -760,6 +839,15 @@ fn connection_pipeline(
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn pico_disconnect_is_not_lost_if_decoder_or_socket_exits_before_wait() {
++        let signal = Disconnect::new(true);
++        let state = RwLock::new(ConnectionState::Streaming);
++        signal.notify_one();
++        signal.wait(&mut state.write());
++        assert!(*signal.pico.as_ref().unwrap().lock());
++    }
++
+     // The video thread asks for the DecoderConfig only while no decoder callback is set, and with
+     // PyroWave over UDP nothing else asks. A callback left over from the previous stream kept a
+     // reconnect (headset sleep/wake, SteamVR restart) waiting forever on a black screen.
+diff --git a/alvr/client_core/src/frame_trace.rs b/alvr/client_core/src/frame_trace.rs
+index ed95297..c7e0735 100644
+--- a/alvr/client_core/src/frame_trace.rs
++++ b/alvr/client_core/src/frame_trace.rs
+@@ -11,11 +11,8 @@
+ 
+ use alvr_common::parking_lot::Mutex;
+ use std::{
+-    sync::{
+-        atomic::{AtomicBool, AtomicU64, Ordering},
+-        Once,
+-    },
+-    thread,
++    sync::atomic::{AtomicBool, AtomicU64, Ordering},
++    thread::{self, JoinHandle},
+     time::Duration,
+ };
+ 
+@@ -26,7 +23,7 @@ const PER_LINE: usize = 40;
+ static ENABLED: AtomicBool = AtomicBool::new(false);
+ static DROPPED: AtomicU64 = AtomicU64::new(0);
+ static RECORDS: Mutex<Vec<Record>> = Mutex::new(Vec::new());
+-static FLUSHER: Once = Once::new();
++static FLUSHER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+ 
+ #[derive(Clone, Copy)]
+ struct Record {
+@@ -52,7 +49,7 @@ pub fn mono_ns() -> u64 {
+ 
+ #[inline]
+ pub fn enabled() -> bool {
+-    ENABLED.load(Ordering::Relaxed)
++    ENABLED.load(Ordering::Acquire)
+ }
+ 
+ /// `kind` is one ASCII letter; see the module documentation.
+@@ -68,6 +65,7 @@ pub fn record_at(kind: u8, t_ns: u64, id: u64, a: i64, b: i64) {
+         return;
+     }
+     let mut records = RECORDS.lock();
++    if !enabled() { return; }
+     if records.len() < MAX_RECORDS {
+         records.push(Record { kind, t_us: t_ns / 1000, id, a, b });
+     } else {
+@@ -75,22 +73,31 @@ pub fn record_at(kind: u8, t_ns: u64, id: u64, a: i64, b: i64) {
+     }
+ }
+ 
+-/// Called when a stream starts. Enabling spawns the logging thread once per process.
++/// The optional log worker is joined on stream/activity teardown.
+ pub fn start(enable: bool) {
+-    RECORDS.lock().clear();
+-    ENABLED.store(enable, Ordering::Relaxed);
+-    if !enable {
+-        return;
++    stop();
++    if !enable { return; }
++    let mut worker = FLUSHER.lock();
++    ENABLED.store(true, Ordering::Release);
++    *worker = Some(thread::spawn(|| loop {
++        thread::park_timeout(Duration::from_millis(250));
++        let batch = std::mem::take(&mut *RECORDS.lock());
++        for (index, chunk) in batch.chunks(PER_LINE).enumerate() {
++            log(&line(chunk, if index == 0 { DROPPED.swap(0, Ordering::Relaxed) } else { 0 }));
++        }
++        if !enabled() { break; }
++    }));
++}
++
++pub fn stop() {
++    let mut worker = FLUSHER.lock();
++    ENABLED.store(false, Ordering::Release);
++    if let Some(worker) = worker.take() {
++        worker.thread().unpark();
++        worker.join().ok();
+     }
+-    FLUSHER.call_once(|| {
+-        thread::spawn(|| loop {
+-            thread::sleep(Duration::from_millis(250));
+-            let batch = std::mem::take(&mut *RECORDS.lock());
+-            for (index, chunk) in batch.chunks(PER_LINE).enumerate() {
+-                log(&line(chunk, if index == 0 { DROPPED.swap(0, Ordering::Relaxed) } else { 0 }));
+-            }
+-        });
+-    });
++    RECORDS.lock().clear();
++    DROPPED.store(0, Ordering::Relaxed);
+ }
+ 
+ fn line(chunk: &[Record], dropped: u64) -> String {
+@@ -116,6 +123,18 @@ fn log(message: &str) {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn tracing_can_close_and_restart_without_an_orphan_worker() {
++        start(true);
++        assert!(enabled() && FLUSHER.lock().is_some());
++        stop();
++        assert!(!enabled() && FLUSHER.lock().is_none());
++        start(true);
++        assert!(enabled() && FLUSHER.lock().is_some());
++        stop();
++        assert!(FLUSHER.lock().is_none());
++    }
++
+     #[test]
+     fn line_lists_records_in_order() {
+         let chunk = [
+diff --git a/alvr/client_core/src/lib.rs b/alvr/client_core/src/lib.rs
+index 88cc426..327644b 100644
+--- a/alvr/client_core/src/lib.rs
++++ b/alvr/client_core/src/lib.rs
+@@ -38,7 +38,7 @@ use alvr_session::CodecType;
+ use connection::{ConnectionContext, DecoderCallback};
+ use std::{
+     collections::{HashSet, VecDeque},
+-    sync::Arc,
++    sync::{atomic::Ordering, Arc},
+     thread::{self, JoinHandle},
+     time::{Duration, Instant},
+ };
+@@ -127,6 +127,14 @@ impl ClientCoreContext {
+             .map(|(snapshot, _)| snapshot.clone())
+     }
+     pub fn new(capabilities: ClientCapabilities) -> Self {
++        Self::new_with_lifecycle(capabilities, false)
++    }
++
++    pub fn new_pico_openxr(capabilities: ClientCapabilities) -> Self {
++        Self::new_with_lifecycle(capabilities, true)
++    }
++
++    fn new_with_lifecycle(capabilities: ClientCapabilities, pico_openxr: bool) -> Self {
+         dbg_client_core!("Create");
+ 
+         // Make sure to reset config in case of version compat mismatch.
+@@ -136,16 +144,16 @@ impl ClientCoreContext {
+         }
+ 
+         #[cfg(target_os = "android")]
+-        {
++        if !pico_openxr {
+             dbg_client_core!("Getting permissions");
+             alvr_system_info::try_get_permission(alvr_system_info::MICROPHONE_PERMISSION);
+             alvr_system_info::set_wifi_lock(true);
+-        }
++        } // PICO defers JNI permission and Wi-Fi work until after initialization.
+ 
+         let capabilities = Arc::new(RwLock::new(capabilities));
+         let lifecycle_state = Arc::new(RwLock::new(LifecycleState::Idle));
+         let event_queue = Arc::new(Mutex::new(VecDeque::new()));
+-        let connection_context = Arc::new(ConnectionContext::default());
++        let connection_context = Arc::new(ConnectionContext::new(pico_openxr));
+         let connection_thread = thread::spawn({
+             let lifecycle_state = Arc::clone(&lifecycle_state);
+             let connection_context = Arc::clone(&connection_context);
+@@ -181,6 +189,40 @@ impl ClientCoreContext {
+         *self.lifecycle_state.write() = LifecycleState::Resumed;
+     }
+ 
++    /// Cancel networking without blocking xrEndSession on I/O or worker joins.
++    pub fn suspend_pico_openxr(&self) {
++        let mut lifecycle = self.lifecycle_state.write();
++        if *lifecycle == LifecycleState::Resumed {
++            self.connection_context.pico_drained.store(false, Ordering::Release);
++            *lifecycle = LifecycleState::Idle;
++        }
++        self.wake_connection();
++    }
++
++    /// The old worker acknowledges only after all of its descendants have exited.
++    /// Once acknowledged, no old DecoderConfig/StreamingStopped can reach the new stream.
++    pub fn resume_pico_openxr(&self, rates: Vec<f32>) -> bool {
++        let mut lifecycle = self.lifecycle_state.write();
++        if *lifecycle == LifecycleState::ShuttingDown
++            || !self.connection_context.pico_drained.load(Ordering::Acquire)
++        {
++            return false;
++        }
++        if *lifecycle == LifecycleState::Idle {
++            self.event_queue.lock().retain(|e| matches!(e, ClientCoreEvent::UpdateHudMessage(_)));
++        }
++        self.set_refresh_rates(rates);
++        *lifecycle = LifecycleState::Resumed;
++        self.wake_connection();
++        true
++    }
++
++    fn wake_connection(&self) {
++        if let Some(worker) = &*self.connection_thread.lock() {
++            worker.thread().unpark();
++        }
++    }
++
+     pub fn pause(&self) {
+         dbg_client_core!("pause");
+ 
+@@ -544,12 +586,21 @@ impl Drop for ClientCoreContext {
+ 
+         *self.lifecycle_state.write() = LifecycleState::ShuttingDown;
+ 
+-        if let Some(thread) = self.connection_thread.lock().take() {
++        let thread = self.connection_thread.lock().take();
++        if let Some(thread) = thread {
++            thread.thread().unpark();
+             thread.join().ok();
+         }
+-
++        if self.connection_context.pico_openxr {
++            logging_backend::reset_stream();
++            *POSE_LOOKUP_COUNTS.lock() = (Instant::now(), [0; 3]);
++            frame_trace::stop();
++            let _ = thread_hints::take_pending();
++        }
+         #[cfg(target_os = "android")]
+-        alvr_system_info::set_wifi_lock(false);
++        if !self.connection_context.pico_openxr {
++            alvr_system_info::set_wifi_lock(false);
++        }
+     }
+ }
+ 
+diff --git a/alvr/client_core/src/logging_backend.rs b/alvr/client_core/src/logging_backend.rs
+index 39dc601..e54447a 100644
+--- a/alvr/client_core/src/logging_backend.rs
++++ b/alvr/client_core/src/logging_backend.rs
+@@ -34,6 +34,14 @@ static LAST_LOG_EVENT: Lazy<Mutex<RepeatedLogEvent>> = Lazy::new(|| {
+     })
+ });
+ 
++pub fn reset_stream() {
++    // No callbacks or live client streams remain during Activity teardown.
++    *LOG_CHANNEL_SENDER.lock() = None;
++    *LAST_LOG_EVENT.lock() = RepeatedLogEvent {
++        message: String::new(), repetition_times: 0, initial_timestamp: Instant::now(),
++    };
++}
++
+ pub fn init_logging() {
+     fn send_log(record: &Record) -> bool {
+         let Some(data) = &*LOG_CHANNEL_SENDER.lock() else {
+diff --git a/alvr/client_openxr/src/android_lifecycle.rs b/alvr/client_openxr/src/android_lifecycle.rs
+new file mode 100644
+index 0000000..0795ef3
+--- /dev/null
++++ b/alvr/client_openxr/src/android_lifecycle.rs
+@@ -0,0 +1,163 @@
++use crate::{
++    lifecycle::{ActivitySignals, AndroidEvent, ANDROID_DESTROY_GRACE, FOREGROUND_STALL_GRACE},
++    pico_eye,
++};
++use alvr_common::{anyhow::{anyhow, Context, Result}, error, info};
++use alvr_system_info::Platform;
++use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
++use jni::objects::{GlobalRef, JObject};
++use openxr as xr;
++use std::{sync::{Arc, OnceLock}, thread, time::{Duration, Instant}};
++
++/// The packaged Khronos loader copies the jobject pointer from LoaderInitInfo.
++/// Give it a process-stable Application reference. openxrs still passes the
++/// current NativeActivity separately in XrInstanceCreateInfoAndroidKHR.
++pub fn initialize_pico_loader(entry: &xr::Entry) -> Result<()> {
++    static APP_CONTEXT: OnceLock<GlobalRef> = OnceLock::new();
++    let vm = alvr_system_info::vm();
++    let context = match APP_CONTEXT.get() {
++        Some(context) => context,
++        None => {
++            let mut env = vm.attach_current_thread()?;
++            let global = env.with_local_frame(4, |env| -> jni::errors::Result<_> {
++                let activity = unsafe { JObject::from_raw(alvr_system_info::context()) };
++                let application = env.call_method(&activity, "getApplicationContext",
++                    "()Landroid/content/Context;", &[])?.l()?;
++                env.new_global_ref(application)
++            });
++            if global.is_err() { let _ = env.exception_clear(); }
++            let _ = APP_CONTEXT.set(global?);
++            APP_CONTEXT.get().ok_or_else(|| anyhow!("Application context unavailable"))?
++        }
++    };
++    let mut address = None;
++    let status = unsafe { (entry.fp().get_instance_proc_addr)(
++        xr::sys::Instance::NULL, c"xrInitializeLoaderKHR".as_ptr(), &mut address,
++    ) };
++    if status != xr::sys::Result::SUCCESS { return Err(status.into()); }
++    let address = address.ok_or_else(|| anyhow!("xrInitializeLoaderKHR entry point unavailable"))?;
++    let initialize: xr::sys::pfn::InitializeLoaderKHR = unsafe { std::mem::transmute(address) };
++    let init = xr::sys::LoaderInitInfoAndroidKHR {
++        ty: xr::sys::LoaderInitInfoAndroidKHR::TYPE, next: std::ptr::null(),
++        application_vm: vm.get_java_vm_pointer().cast(),
++        application_context: context.as_obj().as_raw().cast(),
++    };
++    let status = unsafe { initialize((&raw const init).cast()) };
++    if status == xr::sys::Result::SUCCESS { Ok(()) } else { Err(status.into()) }
++}
++
++fn terminate_unresponsive_process(reason: &str) -> ! {
++    // We cannot safely cancel xrWaitFrame, eglMakeCurrent or a vendor destructor
++    // from another thread. Never detach a worker using ndk_context and let a new
++    // Activity reuse its process. This is a last resort, not normal Suspend/Exit.
++    error!("[P4PW_LIFE] process_reset reason={reason}");
++    unsafe { libc::_exit(1) }
++}
++
++pub fn run(app: AndroidApp) {
++    let generation = pico_eye::begin_activity();
++    let signals = Arc::new(ActivitySignals::default());
++    let mut worker: Option<thread::JoinHandle<Result<()>>> = None;
++    let mut destroy_requested = None::<Instant>;
++    let mut bootstrap = None::<(Instant, u64)>;
++    let mut surface_missing_since = None::<Instant>;
++    let mut previous = signals.snapshot();
++    info!("[P4PW_LIFE] activity_begin generation={generation}");
++    loop {
++        // Keep polling the looper: TerminateWindow and Destroy must not wait
++        // inside their callback for a frame, EGL or the network.
++        app.poll_events(Some(Duration::from_millis(50)), |event| {
++            let action = match event {
++                PollEvent::Main(MainEvent::InitWindow { .. }) if app.native_window().is_some() => {
++                    Some((AndroidEvent::Window, "InitWindow"))
++                }
++                PollEvent::Main(MainEvent::TerminateWindow { .. }) => Some((AndroidEvent::TerminateWindow, "TerminateWindow")),
++                PollEvent::Main(MainEvent::Resume { .. }) => Some((AndroidEvent::Resume, "Resume")),
++                PollEvent::Main(MainEvent::Pause) => Some((AndroidEvent::Pause, "Pause")),
++                PollEvent::Main(MainEvent::Stop) => Some((AndroidEvent::Stop, "Stop")),
++                PollEvent::Main(MainEvent::Destroy) => Some((AndroidEvent::Destroy, "Destroy")),
++                PollEvent::Main(MainEvent::InputAvailable) => {
++                    if let Ok(mut iter) = app.input_events_iter() {
++                        while iter.next(|_| InputStatus::Unhandled) {}
++                    }
++                    None
++                }
++                _ => None,
++            };
++            if let Some((event, name)) = action {
++                signals.update(event);
++                let current = signals.snapshot();
++                pico_eye::resumed(current.ready());
++                info!("[P4PW_LIFE] android={name} ready={} generation={}", current.ready(), current.generation());
++                if let Some(worker) = &worker { worker.thread().unpark(); }
++            }
++        });
++        let current = signals.snapshot();
++        if worker.as_ref().is_some_and(thread::JoinHandle::is_finished) {
++            match worker.take().expect("worker was just observed").join() {
++                Ok(Ok(())) => info!("[P4PW_LIFE] XR worker and all resources stopped"),
++                Ok(Err(err)) => {
++                    error!("[P4PW_LIFE] XR worker failed: {err:#}");
++                    // PICO's runtime is opaque. After a prior Activity, an active
++                    // instance reported by the loader is not safe to reuse.
++                    if generation > 1 && matches!(
++                        err.downcast_ref::<xr::sys::Result>(),
++                        Some(&xr::sys::Result::ERROR_LIMIT_REACHED | &xr::sys::Result::ERROR_INITIALIZATION_FAILED)
++                    ) {
++                        terminate_unresponsive_process("runtime still initialized after Activity teardown");
++                    }
++                }
++                Err(_) => error!("[P4PW_LIFE] XR worker unwound; finishing NativeActivity"),
++            }
++            break; // android-activity calls ANativeActivity_finish, then releases ndk_context.
++        }
++        if current.destroyed() {
++            if worker.is_none() { break; }
++            if destroy_requested.get_or_insert_with(Instant::now).elapsed() >= ANDROID_DESTROY_GRACE {
++                terminate_unresponsive_process("Destroy deadline expired while XR teardown was in progress");
++            }
++            continue;
++        }
++        if worker.is_none() && current.ready() {
++            info!("[P4PW_LIFE] first_window_ready starting OpenXR worker");
++            let signals = Arc::clone(&signals);
++            match thread::Builder::new().name("p4pw-openxr".into()).spawn(move || {
++                let vm = alvr_system_info::vm();
++                let _attached = vm.attach_current_thread().context("Attach OpenXR worker to Android JVM")?;
++                crate::run_openxr(Platform::PicoSpacePro, Some(&signals))
++            }) {
++                Ok(started) => { worker = Some(started); }
++                Err(err) => {
++                    error!("[P4PW_LIFE] could not start OpenXR worker: {err}");
++                    break;
++                }
++            }
++        }
++        if current.ready() {
++            surface_missing_since = None;
++            if !previous.ready() || current.generation() != previous.generation() {
++                bootstrap = Some((Instant::now(), signals.heartbeat()));
++            }
++            if let Some((since, mark)) = bootstrap {
++                if signals.heartbeat() != mark {
++                    bootstrap = None;
++                } else if since.elapsed() >= FOREGROUND_STALL_GRACE {
++                    terminate_unresponsive_process("no XR worker progress after a foreground window became available");
++                }
++            }
++        } else {
++            bootstrap = None;
++            if current.resumed() && worker.is_none() {
++                if surface_missing_since.get_or_insert_with(Instant::now).elapsed() >= FOREGROUND_STALL_GRACE {
++                    error!("[P4PW_LIFE] resumed without InitWindow; finishing NativeActivity");
++                    break;
++                }
++            } else {
++                surface_missing_since = None;
++            }
++        }
++        previous = current;
++    }
++    pico_eye::finish_activity();
++    info!("[P4PW_LIFE] activity_end generation={generation}");
++}
+diff --git a/alvr/client_openxr/src/graphics.rs b/alvr/client_openxr/src/graphics.rs
+index 5fa572f..7c280c2 100644
+--- a/alvr/client_openxr/src/graphics.rs
++++ b/alvr/client_openxr/src/graphics.rs
+@@ -20,22 +20,109 @@ pub fn swapchain_format(
+     gfx_ctx: &GraphicsContext,
+     session: &xr::Session<xr::OpenGlEs>,
+     enable_hdr: bool,
+-) -> u32 {
+-    gfx_ctx.make_current();
++) -> alvr_common::anyhow::Result<u32> {
++    gfx_ctx.try_make_current()?;
++    let formats = session.enumerate_swapchain_formats()?;
++    Ok(alvr_graphics::choose_swapchain_format(&formats, enable_hdr))
++}
++
++pub type EyeSwapchains = [xr::Swapchain<xr::OpenGlEs>; 2];
+ 
+-    let formats = session.enumerate_swapchain_formats().unwrap();
+-    alvr_graphics::choose_swapchain_format(&formats, enable_hdr)
++pub fn swapchain_images(swapchain: &xr::Swapchain<xr::OpenGlEs>) -> alvr_common::anyhow::Result<Vec<u32>> {
++    let images = swapchain.enumerate_images()?;
++    if images.is_empty() || images.contains(&0) {
++        alvr_common::anyhow::bail!("OpenXR returned missing GLES swapchain textures");
++    }
++    Ok(images)
+ }
+ 
+-#[allow(unused_variables)]
+-pub fn create_swapchain(
+-    session: &xr::Session<xr::OpenGlEs>,
+-    gfx_ctx: &GraphicsContext,
+-    resolution: UVec2,
+-    format: u32,
+-    foveation: Option<&xr::FoveationProfileFB>,
+-) -> xr::Swapchain<xr::OpenGlEs> {
+-    try_create_swapchain(session, gfx_ctx, resolution, format, foveation).unwrap()
++// openxrs 9270509 treats XR_TIMEOUT_EXPIRED as a successful wait (and sets
++// its private 'waited' bit). For finite PICO waits use the raw acquire/wait/
++// release trio and retain the index after timeout. Never write a timed-out image.
++const IMAGE_WAIT_NS: i64 = 2_000_000;
++
++#[derive(Default)]
++pub struct ImageSlot {
++    index: Option<u32>,
++    ready: bool,
++}
++
++fn completed_wait(status: xr::sys::Result) -> xr::Result<bool> {
++    match status {
++        xr::sys::Result::SUCCESS => Ok(true),
++        xr::sys::Result::TIMEOUT_EXPIRED => Ok(false),
++        other => Err(other),
++    }
++}
++
++impl ImageSlot {
++    pub fn image(&mut self, swapchain: &mut xr::Swapchain<xr::OpenGlEs>, bounded: bool) -> xr::Result<Option<u32>> {
++        let index = if let Some(index) = self.index {
++            index
++        } else {
++            let index = if bounded {
++                let mut index = 0;
++                let status = unsafe {
++                    (swapchain.instance().fp().acquire_swapchain_image)(
++                        swapchain.as_raw(), std::ptr::null(), &mut index,
++                    )
++                };
++                if status != xr::sys::Result::SUCCESS { return Err(status); }
++                index
++            } else {
++                swapchain.acquire_image()?
++            };
++            self.index = Some(index);
++            index
++        };
++        if !self.ready {
++            self.ready = if bounded {
++                let wait = xr::sys::SwapchainImageWaitInfo {
++                    ty: xr::sys::SwapchainImageWaitInfo::TYPE, next: std::ptr::null_mut(),
++                    timeout: xr::Duration::from_nanos(IMAGE_WAIT_NS),
++                };
++                completed_wait(unsafe {
++                    (swapchain.instance().fp().wait_swapchain_image)(swapchain.as_raw(), &wait)
++                })?
++            } else {
++                swapchain.wait_image(xr::Duration::INFINITE)?;
++                true
++            };
++        }
++        Ok(self.ready.then_some(index))
++    }
++
++    pub fn release(&mut self, swapchain: &mut xr::Swapchain<xr::OpenGlEs>, bounded: bool) -> xr::Result<()> {
++        if !self.ready { return Err(xr::sys::Result::ERROR_CALL_ORDER_INVALID); }
++        if bounded {
++            let status = unsafe {
++                (swapchain.instance().fp().release_swapchain_image)(swapchain.as_raw(), std::ptr::null())
++            };
++            if status != xr::sys::Result::SUCCESS { return Err(status); }
++        } else {
++            swapchain.release_image()?;
++        }
++        *self = Self::default();
++        Ok(())
++    }
++}
++
++#[derive(Default)]
++pub struct StereoImages([ImageSlot; 2]);
++
++impl StereoImages {
++    pub fn acquire(&mut self, eyes: &mut EyeSwapchains, bounded: bool) -> xr::Result<Option<[u32; 2]>> {
++        // Each eye has its own lease. If the right eye times out, keep both indices.
++        let left = self.0[0].image(&mut eyes[0], bounded)?;
++        let right = self.0[1].image(&mut eyes[1], bounded)?;
++        Ok(left.zip(right).map(|(left, right)| [left, right]))
++    }
++
++    pub fn release(&mut self, eyes: &mut EyeSwapchains, bounded: bool) -> xr::Result<()> {
++        let left = self.0[0].release(&mut eyes[0], bounded);
++        let right = self.0[1].release(&mut eyes[1], bounded);
++        left.and(right)
++    }
+ }
+ 
+ /// The stream can exceed runtime memory limits even when each dimension is legal.
+@@ -46,7 +133,7 @@ pub fn try_create_swapchain(
+     format: u32,
+     foveation: Option<&xr::FoveationProfileFB>,
+ ) -> alvr_common::anyhow::Result<xr::Swapchain<xr::OpenGlEs>> {
+-    gfx_ctx.make_current();
++    gfx_ctx.try_make_current()?;
+ 
+     let swapchain_info = xr::SwapchainCreateInfo {
+         create_flags: xr::SwapchainCreateFlags::EMPTY,
+@@ -61,7 +148,7 @@ pub fn try_create_swapchain(
+     };
+ 
+     let swapchain = session.create_swapchain(&swapchain_info).map_err(|err| {
+-        alvr_common::anyhow::anyhow!("OpenXR rejected {}x{} swapchain: {err:?}", resolution.x, resolution.y)
++        alvr_common::anyhow::Error::new(err).context(format!("OpenXR rejected {}x{} swapchain", resolution.x, resolution.y))
+     })?;
+     // Meta fixed foveated rendering for the eye draw (XR_FB_foveation): lowers the shading rate
+     // toward the edges of the swapchain, where the lens already blurs. The profile was created
+@@ -107,6 +194,15 @@ pub fn clamp_swapchain_extent(requested: UVec2, max_extent: UVec2) -> Option<UVe
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn swapchain_timeout_is_not_ready_even_though_openxr_calls_it_success() {
++        use xr::sys::Result as Code;
++        assert_eq!(completed_wait(Code::SUCCESS), Ok(true));
++        assert_eq!(completed_wait(Code::TIMEOUT_EXPIRED), Ok(false));
++        assert_eq!(completed_wait(Code::SESSION_LOSS_PENDING), Err(Code::SESSION_LOSS_PENDING));
++        assert_eq!(completed_wait(Code::ERROR_SESSION_LOST), Err(Code::ERROR_SESSION_LOST));
++    }
++
+     #[test]
+     fn swapchain_uses_the_stricter_axis_and_rounds_down_to_even_pixels() {
+         let v = UVec2::new;
+diff --git a/alvr/client_openxr/src/interaction.rs b/alvr/client_openxr/src/interaction.rs
+index 82b381d..49a57f4 100644
+--- a/alvr/client_openxr/src/interaction.rs
++++ b/alvr/client_openxr/src/interaction.rs
+@@ -134,12 +134,11 @@ impl InteractionContext {
+         extra_extensions: Vec<String>,
+         xr_system: xr::SystemId,
+         platform: Platform,
+-    ) -> Self {
++    ) -> xr::Result<Self> {
+         let xr_instance = xr_session.instance();
+ 
+         let action_set = xr_instance
+-            .create_action_set("alvr_interaction", "ALVR interaction", 0)
+-            .unwrap();
++            .create_action_set("alvr_interaction", "ALVR interaction", 0)?;
+ 
+         let mut bindings = vec![];
+ 
+@@ -184,35 +183,29 @@ impl InteractionContext {
+ 
+             let action = match info.button_type {
+                 ButtonType::Binary => ButtonAction::Binary(
+-                    action_set.create_action(&name, &display_name, &[]).unwrap(),
++                    action_set.create_action(&name, &display_name, &[])?,
+                 ),
+                 ButtonType::Scalar => ButtonAction::Scalar(
+-                    action_set.create_action(&name, &display_name, &[]).unwrap(),
++                    action_set.create_action(&name, &display_name, &[])?,
+                 ),
+             };
+             button_actions.insert(*button_id, action);
+         }
+ 
+         let left_grip_action = action_set
+-            .create_action("left_grip_pose", "Left grip pose", &[])
+-            .unwrap();
++            .create_action("left_grip_pose", "Left grip pose", &[])?;
+         let right_grip_action = action_set
+-            .create_action("right_grip_pose", "Right grip pose", &[])
+-            .unwrap();
++            .create_action("right_grip_pose", "Right grip pose", &[])?;
+ 
+         let left_aim_action = action_set
+-            .create_action("left_aim_pose", "Left aim pose", &[])
+-            .unwrap();
++            .create_action("left_aim_pose", "Left aim pose", &[])?;
+         let right_aim_action = action_set
+-            .create_action("right_aim_pose", "Right aim pose", &[])
+-            .unwrap();
++            .create_action("right_aim_pose", "Right aim pose", &[])?;
+ 
+         let left_vibration_action = action_set
+-            .create_action("left_hand_vibration", "Left hand vibration", &[])
+-            .unwrap();
++            .create_action("left_hand_vibration", "Left hand vibration", &[])?;
+         let right_vibration_action = action_set
+-            .create_action("right_hand_vibration", "Right hand vibration", &[])
+-            .unwrap();
++            .create_action("right_hand_vibration", "Right hand vibration", &[])?;
+ 
+         // Create action bindings:
+ 
+@@ -269,15 +262,13 @@ impl InteractionContext {
+                     "left_detached_controller_pose",
+                     "Left detached controller pose",
+                     &[],
+-                )
+-                .unwrap();
++                )?;
+             right_detached_controller_pose_action = action_set
+                 .create_action::<xr::Posef>(
+                     "right_detached_controller_pose",
+                     "Right detached controller pose",
+                     &[],
+-                )
+-                .unwrap();
++                )?;
+ 
+             bindings.extend(binding(
+                 &left_detached_controller_pose_action,
+@@ -361,7 +352,7 @@ impl InteractionContext {
+             None
+         };
+ 
+-        xr_session.attach_action_sets(&[&action_set]).unwrap();
++        xr_session.attach_action_sets(&[&action_set])?;
+ 
+         // Built before xr_session is moved into the returned struct below.
+         let eye_tracker_android = (platform != Platform::PicoSpacePro)
+@@ -381,18 +372,14 @@ impl InteractionContext {
+         });
+ 
+         let left_grip_space = left_grip_action
+-            .create_space(xr_session.clone(), xr::Path::NULL, xr::Posef::IDENTITY)
+-            .unwrap();
++            .create_space(xr_session.clone(), xr::Path::NULL, xr::Posef::IDENTITY)?;
+         let right_grip_space = right_grip_action
+-            .create_space(xr_session.clone(), xr::Path::NULL, xr::Posef::IDENTITY)
+-            .unwrap();
++            .create_space(xr_session.clone(), xr::Path::NULL, xr::Posef::IDENTITY)?;
+ 
+         let left_aim_space = left_aim_action
+-            .create_space(xr_session.clone(), xr::Path::NULL, xr::Posef::IDENTITY)
+-            .unwrap();
++            .create_space(xr_session.clone(), xr::Path::NULL, xr::Posef::IDENTITY)?;
+         let right_aim_space = right_aim_action
+-            .create_space(xr_session.clone(), xr::Path::NULL, xr::Posef::IDENTITY)
+-            .unwrap();
++            .create_space(xr_session.clone(), xr::Path::NULL, xr::Posef::IDENTITY)?;
+ 
+         // Android XR gates hand joints the same way as gaze (see the EYE_TRACKING_FINE request
+         // above), and approval is just as asynchronous.
+@@ -425,7 +412,7 @@ impl InteractionContext {
+             )
+         });
+ 
+-        Self {
++        Ok(Self {
+             xr_session,
+             xr_system,
+             extra_extensions,
+@@ -468,7 +455,7 @@ impl InteractionContext {
+                 body_tracker_bd: None,
+                 motion_tracker_bd: None,
+             },
+-        }
++        })
+     }
+ 
+     pub fn select_sources(&mut self, config: &InteractionSourcesConfig) {
+@@ -624,10 +611,17 @@ impl InteractionContext {
+ pub fn get_reference_space(
+     xr_session: &xr::Session<xr::OpenGlEs>,
+     ty: xr::ReferenceSpaceType,
+-) -> xr::Space {
+-    xr_session
+-        .create_reference_space(ty, xr::Posef::IDENTITY)
+-        .unwrap()
++    allow_local_fallback: bool,
++) -> xr::Result<xr::Space> {
++    match xr_session.create_reference_space(ty, xr::Posef::IDENTITY) {
++        Err(xr::sys::Result::ERROR_REFERENCE_SPACE_UNSUPPORTED)
++            if allow_local_fallback && matches!(ty, xr::ReferenceSpaceType::STAGE | xr::ReferenceSpaceType::LOCAL_FLOOR_EXT) =>
++        {
++            warn!("[P4PW_LIFE] {ty:?} unavailable, using LOCAL space");
++            xr_session.create_reference_space(xr::ReferenceSpaceType::LOCAL, xr::Posef::IDENTITY)
++        }
++        other => other,
++    }
+ }
+ 
+ pub fn get_head_data(
+@@ -714,6 +708,7 @@ pub fn get_head_data(
+         .pose
+         .position
+         .distance(last_view_params[1].pose.position);
++    if views.len() != 2 { return None; }
+     let current_ipd_m = crate::from_xr_vec3(views[1].pose.position)
+         .distance(crate::from_xr_vec3(views[0].pose.position));
+     let view_params = if f32::abs(current_ipd_m - last_ipd_m) > IPD_CHANGE_EPS {
+@@ -837,12 +832,7 @@ pub fn get_hand_data(
+                 last_palm_pose.position = crate::from_xr_vec3(joint_locations[0].pose.position);
+             }
+ 
+-            let mut joints: [_; 26] = joint_locations
+-                .iter()
+-                .map(|j| crate::from_xr_pose(j.pose))
+-                .collect::<Vec<_>>()
+-                .try_into()
+-                .unwrap();
++            let mut joints = joint_locations.map(|j| crate::from_xr_pose(j.pose));
+ 
+             joints[0] = *last_palm_pose;
+ 
+diff --git a/alvr/client_openxr/src/lib.rs b/alvr/client_openxr/src/lib.rs
+index c15b4d8..afb807e 100644
+--- a/alvr/client_openxr/src/lib.rs
++++ b/alvr/client_openxr/src/lib.rs
+@@ -1,8 +1,11 @@
++#[cfg(target_os = "android")]
++mod android_lifecycle;
+ mod c_api;
+ mod cadence_probe;
+ mod extra_extensions;
+ mod graphics;
+ mod interaction;
++mod lifecycle;
+ mod pico_eye;
+ mod lobby;
+ mod passthrough;
+@@ -17,6 +20,7 @@ use crate::stream::ParsedStreamConfig;
+ use alvr_client_core::{ClientCapabilities, ClientCoreContext, ClientCoreEvent};
+ use alvr_common::settings_schema::Switch;
+ use alvr_common::{
++    anyhow::{anyhow, bail, Context, Result},
+     error,
+     glam::{Quat, UVec2, Vec3},
+     info,
+@@ -33,6 +37,7 @@ use extra_extensions::{
+ };
+ use interaction::{InteractionContext, InteractionSourcesConfig};
+ use lobby::Lobby;
++use lifecycle::{ActivitySignals, LobbyCadence, RefreshGate, SessionEvent, SessionState, Shutdown, ShutdownAction};
+ use openxr as xr;
+ use passthrough::PassthroughLayer;
+ use std::{path::Path, rc::Rc, sync::Arc, thread, time::{Duration, Instant}};
+@@ -148,16 +153,50 @@ fn create_session(
+     xr_instance: &xr::Instance,
+     xr_system: xr::SystemId,
+     graphics_context: &GraphicsContext,
+-) -> (
++) -> xr::Result<(
+     xr::Session<xr::OpenGlEs>,
+     xr::FrameWaiter,
+     xr::FrameStream<xr::OpenGlEs>,
+-) {
++)> {
++    #[cfg(target_os = "android")]
+     unsafe {
+-        xr_instance
+-            .create_session(xr_system, &graphics::session_create_info(graphics_context))
+-            .unwrap()
++        xr_instance.create_session(xr_system, &graphics::session_create_info(graphics_context))
++    }
++    #[cfg(not(target_os = "android"))]
++    {
++        let _ = (xr_instance, xr_system, graphics_context);
++        Err(xr::sys::Result::ERROR_GRAPHICS_DEVICE_INVALID)
++    }
++}
++
++fn window_ready(activity: Option<&ActivitySignals>, swan: bool) -> bool {
++    while let Some(state) = activity.map(ActivitySignals::snapshot) {
++        if state.destroyed() { return false; }
++        if !swan || state.ready() { break; }
++        thread::park_timeout(lifecycle::IDLE_POLL);
++    }
++    true
++}
++
++fn startup_step<T>(
++    name: &'static str, activity: Option<&ActivitySignals>, swan: bool,
++    mut work: impl FnMut() -> Result<T>,
++) -> Result<Option<T>> {
++    for attempt in 0..4 {
++        if !window_ready(activity, swan) { return Ok(None); }
++        match work() {
++            Ok(value) => return Ok(Some(value)),
++            Err(err) if swan && attempt < 3 && matches!(err.downcast_ref::<xr::sys::Result>(),
++                Some(&xr::sys::Result::ERROR_RUNTIME_UNAVAILABLE | &xr::sys::Result::ERROR_INITIALIZATION_FAILED
++                    | &xr::sys::Result::ERROR_FORM_FACTOR_UNAVAILABLE | &xr::sys::Result::ERROR_SESSION_NOT_READY)) =>
++            {
++                error!("[P4PW_LIFE] {name} attempt={} result={err:#}; retry only with a live window", attempt + 1);
++                thread::park_timeout(Duration::from_millis(100 << attempt));
++            }
++            Err(err) => return Err(err).context(name),
++        }
+     }
++    unreachable!("the last attempt always returns")
+ }
+ 
+ // Only the runtime can supply a display cadence. A failed FB request (or absent extension)
+@@ -213,8 +252,12 @@ mod pico_refresh_tests {
+ 
+ pub fn entry_point() {
+     alvr_client_core::init_logging();
++    if let Err(err) = run_openxr(alvr_system_info::platform(), None) {
++        error!("[P4PW_LIFE] OpenXR worker failed: {err:#}");
++    }
++}
+ 
+-    let platform = alvr_system_info::platform();
++fn run_openxr(platform: Platform, activity: Option<&ActivitySignals>) -> Result<()> {
+     let swan = platform == Platform::PicoSpacePro;
+     let loop_probe = platform.pyrowave_presentation()
+         && extra_extensions::perf_settings::system_property("debug.q3pw.loop_probe") == "1";
+@@ -248,14 +291,19 @@ pub fn entry_point() {
+         _ => "",
+     };
+     if swan { error!("[P4PW_XR] loader=libopenxr_loader{loader_suffix}.so platform={platform}"); }
++    if !window_ready(activity, swan) { return Ok(()); }
+     let xr_entry = unsafe {
+-        xr::Entry::load_from(Path::new(&format!("libopenxr_loader{loader_suffix}.so"))).unwrap()
+-    };
++        xr::Entry::load_from(Path::new(&format!("libopenxr_loader{loader_suffix}.so")))
++    }.context("Load OpenXR loader")?;
+ 
+     #[cfg(target_os = "android")]
+-    xr_entry.initialize_android_loader().unwrap();
++    if startup_step("xrInitializeLoaderKHR", activity, swan, || {
++        if swan { android_lifecycle::initialize_pico_loader(&xr_entry) }
++        else { Ok(xr_entry.initialize_android_loader()?) }
++    })?.is_none() { return Ok(()); }
+ 
+-    let available_extensions = xr_entry.enumerate_extensions().unwrap();
++    let Some(available_extensions) = startup_step("xrEnumerateInstanceExtensionProperties", activity, swan,
++        || Ok(xr_entry.enumerate_extensions()?))? else { return Ok(()); };
+     alvr_common::info!("OpenXR available extensions: {available_extensions:#?}");
+     // Kept as its own Vec because `available_extensions` is consumed further down, and the
+     // [REPROJ] probe that needs these names runs after that point.
+@@ -281,7 +329,9 @@ pub fn entry_point() {
+     );
+ 
+     // todo: switch to vulkan
+-    assert!(available_extensions.khr_opengl_es_enable);
++    if !available_extensions.khr_opengl_es_enable {
++        bail!("OpenXR runtime did not advertise XR_KHR_opengl_es_enable");
++    }
+ 
+     let mut exts = xr::ExtensionSet::default();
+     exts.bd_controller_interaction = available_extensions.bd_controller_interaction;
+@@ -315,7 +365,7 @@ pub fn entry_point() {
+         exts.khr_android_surface_swapchain = !swan && (surface_probe::requested() || surface_probe::chart_requested())
+             && available_extensions.khr_android_surface_swapchain;
+     }
+-    exts.khr_convert_timespec_time = true;
++    exts.khr_convert_timespec_time = !swan || available_extensions.khr_convert_timespec_time;
+     exts.khr_opengl_es_enable = true;
+     exts.other = available_extensions
+         .other
+@@ -335,10 +385,10 @@ pub fn entry_point() {
+         })
+         .collect();
+ 
+-    let available_layers = xr_entry.enumerate_layers().unwrap();
++    let available_layers = xr_entry.enumerate_layers();
+     alvr_common::info!("OpenXR available layers: {available_layers:#?}");
+ 
+-    let xr_instance = xr_entry
++    let Some(xr_instance) = startup_step("xrCreateInstance", activity, swan, || Ok(xr_entry
+         .create_instance(
+             &xr::ApplicationInfo {
+                 application_name: "ALVR Client",
+@@ -348,25 +398,26 @@ pub fn entry_point() {
+             },
+             &exts,
+             &[],
+-        )
+-        .unwrap();
++        )?))? else { return Ok(()); };
+ 
+-    let graphics_context = Rc::new(GraphicsContext::new_gl());
++    if !window_ready(activity, swan) { return Ok(()); }
++    let graphics_context = Rc::new(GraphicsContext::try_new_gl().context("Initialize GLES/WGPU")?);
+ 
+     let mut last_lobby_message = String::new();
+ 
+     'session_loop: loop {
+-        let xr_system = xr_instance
+-            .system(xr::FormFactor::HEAD_MOUNTED_DISPLAY)
+-            .unwrap();
+-
+-        // mandatory call
+-        let _ = xr_instance
+-            .graphics_requirements::<xr::OpenGlEs>(xr_system)
+-            .unwrap();
+-
+-        let (xr_session, mut xr_frame_waiter, mut xr_frame_stream) =
+-            create_session(&xr_instance, xr_system, &graphics_context);
++        let Some(xr_system) = startup_step("xrGetSystem", activity, swan,
++            || Ok(xr_instance.system(xr::FormFactor::HEAD_MOUNTED_DISPLAY)?))?
++        else { break 'session_loop; };
++
++        xr_instance.graphics_requirements::<xr::OpenGlEs>(xr_system)
++            .context("xrGetOpenGLESGraphicsRequirementsKHR")?;
++
++        let Some((xr_session, mut xr_frame_waiter, mut xr_frame_stream)) =
++            startup_step("xrCreateSession", activity, swan, || {
++                graphics_context.try_make_current()?;
++                Ok(create_session(&xr_instance, xr_system, &graphics_context)?)
++            })? else { break 'session_loop; };
+         #[cfg(target_os = "android")]
+         if !swan { surface_probe::run(&xr_session); }
+         #[cfg(target_os = "android")]
+@@ -381,8 +432,8 @@ pub fn entry_point() {
+                 xr_system,
+                 xr::ViewConfigurationType::PRIMARY_STEREO,
+             )
+-            .unwrap();
+-        assert_eq!(views_config.len(), 2);
++            .context("xrEnumerateViewConfigurationViews")?;
++        if views_config.len() != 2 { bail!("Expected two PRIMARY_STEREO views, got {}", views_config.len()); }
+         let max_eye = |i: usize| UVec2::new(
+             views_config[i].max_image_rect_width,
+             views_config[i].max_image_rect_height,
+@@ -544,7 +595,7 @@ pub fn entry_point() {
+             if !request.is_empty() {
+                 alvr_common::error!("[Q3PW_COLOR_SPACE] requested={request} applied={color_space:?}");
+             }
+-            xr_session.set_color_space(color_space).unwrap();
++            if let Err(err) = xr_session.set_color_space(color_space) { error!("OpenXR color space: {err}"); }
+         }
+ 
+         let capabilities = ClientCapabilities {
+@@ -562,30 +613,31 @@ pub fn entry_point() {
+             preferred_encoding_gamma: 1.0,
+             prefer_hdr: false,
+         };
+-        let core_context = Arc::new(ClientCoreContext::new(capabilities));
+-
++        let core_context = Arc::new(if swan {
++            ClientCoreContext::new_pico_openxr(capabilities)
++        } else {
++            ClientCoreContext::new(capabilities)
++        });
+         let interaction_context = Arc::new(RwLock::new(InteractionContext::new(
+-            xr_session.clone(),
+-            exts.other.clone(),
+-            xr_system,
+-            platform,
+-        )));
+-
+-        let mut lobby = Lobby::new(
+-            xr_session.clone(),
+-            Rc::clone(&graphics_context),
+-            Arc::clone(&interaction_context),
+-            platform,
+-            if galaxy_xr {
+-                UVec2::new(1440, 1440)
+-            } else {
+-                default_view_resolution
+-            },
+-            &last_lobby_message,
+-        );
+-        let mut performance_overlay = performance::PerformanceOverlay::new(
+-            xr_session.clone(), Rc::clone(&graphics_context), Arc::clone(&interaction_context)
+-        ).map_err(|error| error!("Performance overlay unavailable: {error:?}")).ok();
++            xr_session.clone(), exts.other.clone(), xr_system, platform,
++        ).context("OpenXR action set and spaces")?));
++        let lobby_resolution = if swan {
++            let limit = max_swapchain_resolution.min(UVec2::splat(graphics_context.max_texture_dimension_2d()));
++            graphics::clamp_swapchain_extent(default_view_resolution, limit)
++                .ok_or_else(|| anyhow!("OpenXR provided no valid lobby extent"))?
++        } else if galaxy_xr { UVec2::splat(1440) } else { default_view_resolution };
++        let create_lobby = |message: &str| {
++            Lobby::new(
++                xr_session.clone(), Rc::clone(&graphics_context), Arc::clone(&interaction_context),
++                platform, lobby_resolution, message,
++            ).context("OpenXR lobby swapchains")
++        };
++        let create_overlay = || performance::PerformanceOverlay::new(
++            xr_session.clone(), Rc::clone(&graphics_context), Arc::clone(&interaction_context), swan,
++        ).map_err(|error| error!("[P4PW_LIFE] Performance overlay unavailable: {error:?}")).ok();
++        // Swan waits until the live session is READY and the Android window exists.
++        let mut lobby = if swan { None } else { Some(create_lobby(&last_lobby_message)?) };
++        let mut performance_overlay = if swan { None } else { create_overlay() };
+         let lobby_body_tracking_config = BodyTrackingSourcesConfig {
+             body_tracking_fb: Switch::Disabled,
+             body_tracking_bd: Switch::Enabled(BodyTrackingBDConfig::BodyTracking {
+@@ -605,9 +657,17 @@ pub fn entry_point() {
+         // Advertise the effective cadence, not the result of a request. Allow a short
+         // settling interval for runtimes that apply a refresh change asynchronously.
+         let mut pico_target = pico_refresh_target(exts.fb_display_refresh_rate, &refresh_rates);
+-        let mut pico_periods_to_wait = 0u8;
+-        let mut session_running = false;
+-        let mut surface_visible = false;
++        let mut pico_refresh = RefreshGate::default();
++        let mut xr_state = SessionState::default();
++        let mut shutdown = Shutdown::default();
++        let mut blocked_since = None::<Instant>;
++        let mut unready_since = None::<Instant>;
++        let mut begin_failures = 0;
++        let mut android_generation = activity.map(|a| a.snapshot().generation());
++        let mut pico_core_resumed = false;
++        let mut pico_stream_blocked = false;
++        let mut pico_lobby_timing = LobbyCadence::default();
++        let mut pico_end_errors = 0u8;
+         let mut refresh_probe = None;
+         let mut refresh_probed = false;
+         // Probes repeated because the display did not change rates (see RefreshProbe::reliable).
+@@ -628,88 +688,110 @@ pub fn entry_point() {
+         let mut last_rate_log = std::time::Instant::now();
+         // Budget for the pre-xrWaitFrame poll: the previous frame's period, 72 Hz until known.
+         let mut poll_interval = Duration::from_micros(13_889);
++        macro_rules! stop_pico_presentation {
++            () => {{
++                core_context.suspend_pico_openxr();
++                // The input thread and pending GL/AHB copy are joined/drained
++                // before XR sees xrEndSession or the old images are destroyed.
++                stream_context = None;
++                alvr_client_core::frame_trace::stop();
++                performance_overlay = None;
++                lobby = None;
++                pico_eye::focus(false);
++                pico_refresh.arm(0);
++                pico_core_resumed = false;
++                pico_stream_blocked = false;
++                requested_refresh_rate = None;
++                pico_lobby_timing.reset();
++            }};
++        }
++        macro_rules! pico_frame_error {
++            ($render:lifetime, $operation:expr, $err:expr) => {{
++                let err = $err;
++                error!("[P4PW_LIFE] {} result={err:?}", $operation);
++                if lifecycle::session_unavailable(err) {
++                    stop_pico_presentation!();
++                    blocked_since = Some(Instant::now());
++                    continue $render;
++                }
++                core_context.suspend_pico_openxr();
++                return Err(err).context($operation);
++            }};
++        }
+         'render_loop: loop {
+-            xr_thread_hints.declare_pending();
+-            while let Some(event) = xr_instance.poll_event(&mut event_storage).unwrap() {
++            let mut android = activity.map(ActivitySignals::snapshot);
++            if swan && android_generation != android.map(|state| state.generation()) {
++                android_generation = android.map(|state| state.generation());
++                stop_pico_presentation!();
++            }
++
++            loop {
++                let Some(event) = xr_instance.poll_event(&mut event_storage).context("xrPollEvent")? else { break; };
+                 match event {
+                     xr::Event::EventsLost(event) => {
+                         error!("OpenXR: lost {} events!", event.lost_event_count());
+                     }
+-                    xr::Event::InstanceLossPending(_) => break 'session_loop,
+-                    xr::Event::SessionStateChanged(event) => {pico_eye::focus(event.state()==xr::SessionState::FOCUSED); match event.state() {
+-                        xr::SessionState::READY => {
+-                            xr_session
+-                                .begin(xr::ViewConfigurationType::PRIMARY_STEREO)
+-                                .unwrap();
+-
+-                            if platform == Platform::Quest3
+-                                && exts.fb_display_refresh_rate
+-                                && !refresh_probed
+-                            {
+-                                refresh_probe = Some(refresh_probe::RefreshProbe::new(
+-                                    refresh_rates.clone(),
+-                                    xr_session.get_display_refresh_rate().unwrap_or(90.0),
+-                                    refresh_probe::override_rate(
+-                                        &extra_extensions::perf_settings::system_property(
+-                                            "debug.oculus.refreshRate",
+-                                        ),
+-                                    ),
+-                                ));
+-                            } else if swan {
+-                                // Some runtimes only enumerate the full list after begin.
+-                                if pico_target.is_none() && exts.fb_display_refresh_rate {
+-                                    pico_target = xr_session.enumerate_display_refresh_rates().ok()
+-                                        .and_then(|rates| pico_refresh_target(true, &rates));
+-                                }
+-                                requested_refresh_rate = pico_target;
+-                                pico_periods_to_wait = request_pico_refresh(&xr_session, pico_target, "ready");
+-                            } else {
+-                                core_context.resume();
+-                            }
+-
+-                            passthrough_layer = PassthroughLayer::new(&xr_session, platform).ok();
+-
+-                            session_running = true;
++                    xr::Event::InstanceLossPending(_) => {
++                        if swan { core_context.suspend_pico_openxr(); }
++                        info!("[P4PW_LIFE] XR instance loss; ending Activity render worker");
++                        break 'session_loop;
++                    }
++                    xr::Event::SessionStateChanged(event) if event.session() == xr_session.as_raw() => {
++                        let state = event.state();
++                        if swan {
++                            error!("[P4PW_LIFE] xr_session={state:?} running={}", xr_state.running);
+                         }
+-                        xr::SessionState::STOPPING => {
+-                            surface_visible = false;
+-                            #[cfg(target_os = "android")]
+-                            {
+-                                if surface_chart.is_some() { error!("[Q3PW_SURFACE_CHART] stopping=true writes_disabled=true"); }
+-                                surface_chart = None;
+-                            } // Drain producer before xrEndSession.
+-                            session_running = false;
+-                            pico_periods_to_wait = 0;
+-                            refresh_probe = None;
+-                            cadence_probe = None;
+-
+-                            passthrough_layer = None;
+-
+-                            core_context.pause();
+-
+-                            xr_session.end().unwrap();
++                        if state == xr::SessionState::READY && blocked_since.take().is_some() {
++                            // The runtime delivered a new READY after refusing frame work.
++                            xr_state.running = false;
++                        }
++                        let event = xr_state.on_event(state);
++                        if swan && matches!(event, SessionEvent::Exit | SessionEvent::Loss) {
++                            core_context.suspend_pico_openxr();
+                         }
+-                        xr::SessionState::VISIBLE | xr::SessionState::FOCUSED => {
+-                            surface_visible = true;
+-                            if swan {
+-                                error!("[P4PW_XR] session_state={:?}", event.state());
+-                                if event.state() == xr::SessionState::FOCUSED {
+-                                    // The runtime may reset the mode while unfocused or
+-                                    // defer the READY request until focus. Retry once per entry.
++                        match event {
++                            SessionEvent::Exit => break 'session_loop,
++                            SessionEvent::Loss if swan => break 'session_loop,
++                            SessionEvent::Loss => break 'render_loop,
++                            SessionEvent::Stop { end } => {
++                                if swan {
++                                    stop_pico_presentation!();
++                                } else {
++                                    pico_eye::focus(false);
++                                    core_context.pause();
++                                }
++                                #[cfg(target_os = "android")]
++                                {
++                                    if surface_chart.is_some() { error!("[Q3PW_SURFACE_CHART] stopping=true writes_disabled=true"); }
++                                    surface_chart = None;
++                                }
++                                refresh_probe = None;
++                                cadence_probe = None;
++                                passthrough_layer = None;
++                                begin_failures = 0;
++                                blocked_since = None;
++                                if end {
++                                    if let Err(err) = xr_session.end() {
++                                        error!("[P4PW_LIFE] xrEndSession result={err:?}");
++                                        if !lifecycle::session_unavailable(err) {
++                                            return Err(err).context("xrEndSession");
++                                        }
++                                    }
++                                }
++                            }
++                            SessionEvent::Continue => {
++                                pico_eye::focus(xr_state.focused && (!swan || android.is_none_or(|s| s.ready())));
++                                if swan && xr_state.running && xr_state.focused && android.is_none_or(|s| s.ready()) {
+                                     if stream_context.is_some() {
+                                         request_pico_refresh(&xr_session, requested_refresh_rate, "stream_refocus");
+                                     } else {
+                                         requested_refresh_rate = pico_target;
+-                                        pico_periods_to_wait = request_pico_refresh(&xr_session, pico_target, "lobby_focus");
++                                        pico_refresh.arm(request_pico_refresh(&xr_session, pico_target, "lobby_focus"));
+                                     }
+                                 }
+                             }
+                         }
+-                        xr::SessionState::SYNCHRONIZED => { surface_visible = false; }
+-                        xr::SessionState::EXITING => break 'render_loop,
+-                        xr::SessionState::LOSS_PENDING => break 'render_loop,
+-                        _ => (),
+-                    }}
++                    }
+                     xr::Event::ReferenceSpaceChangePending(event) => {
+                         pico_eye::GENERATION.fetch_add(1,std::sync::atomic::Ordering::AcqRel);
+                         info!(
+@@ -717,13 +799,19 @@ pub fn entry_point() {
+                             event.reference_space_type()
+                         );
+ 
+-                        lobby.update_reference_space();
++                        if let Some(lobby) = &mut lobby {
++                            if let Err(err) = lobby.update_reference_space() {
++                                error!("[P4PW_LIFE] lobby reference space: {err:?}");
++                            }
++                        }
+                         if let Some(overlay) = &mut performance_overlay {
+                             overlay.reference_space_changed();
+                         }
+ 
+                         if let Some(stream) = &mut stream_context {
+-                            stream.update_reference_space();
++                            if let Err(err) = stream.update_reference_space() {
++                                error!("[P4PW_LIFE] stream reference space: {err:?}");
++                            }
+                         }
+                     }
+                     xr::Event::PerfSettingsEXT(event) => {
+@@ -759,16 +847,114 @@ pub fn entry_point() {
+                 }
+             }
+ 
+-            if !session_running {
+-                thread::sleep(Duration::from_millis(100));
++            android = activity.map(ActivitySignals::snapshot);
++            if android.is_some_and(|s| s.destroyed()) {
++                if swan {
++                    // No new wait/begin or layers on an Activity being destroyed.
++                    core_context.suspend_pico_openxr();
++                    pico_eye::focus(false);
++                }
++                match shutdown.step(xr_state.running, Instant::now()) {
++                    ShutdownAction::Destroy => break 'session_loop,
++                    ShutdownAction::RequestExit => {
++                        if let Err(err) = xr_session.request_exit() {
++                            error!("[P4PW_LIFE] xrRequestExitSession result={err:?}; destroying on the XR owner thread");
++                            break 'session_loop;
++                        }
++                    }
++                    ShutdownAction::PollForStopping => (),
++                }
++                thread::park_timeout(lifecycle::IDLE_POLL);
++                continue;
++            }
++
++            let foreground = !swan || android.is_none_or(|s| s.ready());
++            if xr_state.can_begin(if swan { android } else { None }) {
++                match xr_session.begin(xr::ViewConfigurationType::PRIMARY_STEREO) {
++                    Ok(code) if lifecycle::session_lost(code) => {
++                        return Err(code).context("xrBeginSession");
++                    }
++                    Ok(_) => {
++                        xr_state.began();
++                        begin_failures = 0;
++                    }
++                    Err(err) if swan && lifecycle::session_unavailable(err) && begin_failures < 3 => {
++                        begin_failures += 1;
++                        error!("[P4PW_LIFE] xrBeginSession result={err:?} attempt={begin_failures}");
++                        thread::park_timeout(Duration::from_millis(50));
++                        continue;
++                    }
++                    Err(err) => return Err(err).context("xrBeginSession"),
++                }
++                if platform == Platform::Quest3 && exts.fb_display_refresh_rate && !refresh_probed {
++                    refresh_probe = Some(refresh_probe::RefreshProbe::new(
++                        refresh_rates.clone(),
++                        xr_session.get_display_refresh_rate().unwrap_or(90.0),
++                        refresh_probe::override_rate(
++                            &extra_extensions::perf_settings::system_property("debug.oculus.refreshRate"),
++                        ),
++                    ));
++                } else if swan {
++                    // Some runtimes only enumerate the full list after begin.
++                    if pico_target.is_none() && exts.fb_display_refresh_rate {
++                        pico_target = xr_session.enumerate_display_refresh_rates().ok()
++                            .and_then(|rates| pico_refresh_target(true, &rates));
++                    }
++                    requested_refresh_rate = pico_target;
++                    pico_refresh.arm(request_pico_refresh(&xr_session, pico_target, "ready"));
++                } else {
++                    core_context.resume();
++                }
++                passthrough_layer = PassthroughLayer::new(&xr_session, platform).ok();
++            }
++
++            if !xr_state.running || !foreground || blocked_since.is_some() {
++                if swan {
++                    if foreground {
++                        let since = unready_since.get_or_insert_with(Instant::now);
++                        if since.elapsed() >= lifecycle::FOREGROUND_STALL_GRACE {
++                            bail!("PICO foreground session never became ready");
++                        }
++                    } else {
++                        unready_since = None;
++                    }
++                    thread::park_timeout(lifecycle::IDLE_POLL);
++                } else {
++                    thread::park_timeout(Duration::from_millis(100));
++                }
+                 continue;
+             }
++            unready_since = None;
++
++            if swan && lobby.is_none() {
++                match create_lobby(&last_lobby_message) {
++                    Ok(new_lobby) => lobby = Some(new_lobby),
++                    Err(err) => {
++                        if let Some(code) = err.downcast_ref::<xr::sys::Result>() {
++                            if lifecycle::session_unavailable(*code) { pico_frame_error!('render_loop, "create lobby", *code); }
++                        }
++                        return Err(err);
++                    }
++                }
++                performance_overlay = create_overlay();
++                // Covers a new Android window even if XR did not emit another READY.
++                if requested_refresh_rate.is_none() && xr_state.visible {
++                    requested_refresh_rate = pico_target;
++                    pico_refresh.arm(request_pico_refresh(&xr_session, pico_target, "window_ready"));
++                }
++            }
++            if swan && xr_state.focused { pico_eye::focus(true); }
++            xr_thread_hints.declare_pending();
+ 
+             while let Some(event) = core_context.poll_event() {
++                // Old packets can arrive while the prior network generation drains.
++                if swan && !pico_core_resumed && !matches!(event, ClientCoreEvent::UpdateHudMessage(_)) {
++                    continue;
++                }
+                 match event {
+                     ClientCoreEvent::UpdateHudMessage(message) => {
+                         last_lobby_message.clone_from(&message);
+-                        lobby.update_hud_message(&message);
++                        if let Some(lobby) = &mut lobby { lobby.update_hud_message(&message); }
+                     }
+                     ClientCoreEvent::StreamingStarted(config) => {
+                         if cadence_probe.take().is_some() {
+@@ -797,7 +983,9 @@ pub fn entry_point() {
+                                     config.refresh_rate_hint
+                                 );
+                                 core_context.pause();
+-                                lobby.update_hud_message("Refresh request rejected. Select a supported rate on PC and reopen this app.");
++                                if let Some(lobby) = &mut lobby {
++                                    lobby.update_hud_message("Refresh request rejected. Select a supported rate on PC and reopen this app.");
++                                }
+                                 continue;
+                                 }
+                             }
+@@ -818,8 +1006,16 @@ pub fn entry_point() {
+                             Err(err) => {
+                                 error!("[P4PW_XR] stream_graphics_unavailable={err}");
+                                 if let Some(overlay) = &mut performance_overlay { overlay.disconnected(); }
+-                                core_context.pause();
+-                                lobby.update_hud_message("Stream textures unavailable. Lower the stream resolution on the PC, then reopen the app.");
++                                if swan {
++                                    core_context.suspend_pico_openxr();
++                                    pico_core_resumed = false;
++                                    pico_stream_blocked = true;
++                                } else {
++                                    core_context.pause();
++                                }
++                                if let Some(lobby) = &mut lobby {
++                                    lobby.update_hud_message("Stream textures unavailable. Lower the stream resolution on the PC, then reopen the app.");
++                                }
+                                 continue;
+                             }
+                         };
+@@ -842,9 +1038,10 @@ pub fn entry_point() {
+                             .select_sources(&lobby_interaction_sources);
+ 
+                         stream_context = None;
+-                        if swan && session_running {
++                        if swan && xr_state.running {
++                            alvr_client_core::frame_trace::stop();
+                             requested_refresh_rate = pico_target;
+-                            pico_periods_to_wait = request_pico_refresh(&xr_session, pico_target, "stream_stop");
++                            pico_refresh.arm(request_pico_refresh(&xr_session, pico_target, "stream_stop"));
+                         }
+                     }
+                     ClientCoreEvent::Haptics {
+@@ -857,16 +1054,16 @@ pub fn entry_point() {
+                         let action =
+                             &interaction_context.read().hands_interaction[idx].vibration_action;
+ 
+-                        action
+-                            .apply_feedback(
++                        if let Err(err) = action.apply_feedback(
+                                 &xr_session,
+                                 xr::Path::NULL,
+                                 &xr::HapticVibration::new()
+                                     .amplitude(amplitude.clamp(0.0, 1.0))
+                                     .frequency(frequency.max(0.0))
+                                     .duration(xr::Duration::from_nanos(duration.as_nanos() as _)),
+-                            )
+-                            .unwrap();
++                            ) {
++                            if xr_state.focused { info!("[P4PW_LIFE] xrApplyHapticFeedback: {err:?}"); }
++                        }
+                     }
+                     ClientCoreEvent::DecoderConfig { codec, config_nal } => {
+                         if let Some(stream) = &mut stream_context {
+@@ -901,7 +1098,7 @@ pub fn entry_point() {
+ 
+             // Rates change only while the app is shown: a probe while the headset sleeps confirms
+             // nothing but the current rate.
+-            if let Some(probe) = refresh_probe.as_mut().filter(|_| surface_visible) {
++            if let Some(probe) = refresh_probe.as_mut().filter(|_| xr_state.visible) {
+                 probe.request_next(&xr_session);
+             }
+             if let Some((hz, seconds)) = cadence_request.filter(|_| {
+@@ -923,15 +1120,24 @@ pub fn entry_point() {
+                 }
+             }
+ 
+-            let wait_started = loop_probe.then(Instant::now);
++            // The window may have vanished during event handling or renderer creation.
++            if swan && activity.is_some_and(|a| !a.snapshot().ready()) {
++                continue;
++            }
++            let lobby_sample = swan && stream_context.is_none();
++            let wait_started = (loop_probe || lobby_sample).then(Instant::now);
+             let frame_state = match xr_frame_waiter.wait() {
+                 Ok(state) => state,
+-                Err(e) => {
+-                    error!("{e}");
+-                    panic!();
+-                }
++                Err(err) if swan => pico_frame_error!('render_loop, "xrWaitFrame", err),
++                Err(err) => return Err(err).context("xrWaitFrame"),
+             };
+             let wait_call_ms = wait_started.map_or(0.0, |s| s.elapsed().as_secs_f64() * 1000.0);
++            if let Some(start) = wait_started.filter(|_| lobby_sample) {
++                pico_lobby_timing.waited(start, wait_call_ms);
++            }
++            if let Some(activity) = activity { activity.progress(); }
++            let window_renderable = !swan || activity.is_none_or(|a| a.snapshot().ready());
++            let should_render = frame_state.should_render && window_renderable;
+             alvr_client_core::phase_lock::on_wake(frame_state.predicted_display_period.as_nanos() as u64);
+             if alvr_client_core::frame_trace::enabled() {
+                 use alvr_client_core::frame_trace::{mono_ns, record, record_at};
+@@ -947,16 +1153,23 @@ pub fn entry_point() {
+                     }
+                 }
+             }
+-            let frame_interval =
+-                Duration::from_nanos(frame_state.predicted_display_period.as_nanos() as _);
++            let period_ns = frame_state.predicted_display_period.as_nanos();
++            let frame_interval = if period_ns > 0 {
++                Duration::from_nanos(period_ns as u64)
++            } else {
++                poll_interval
++            };
+             poll_interval = frame_interval;
+             if swan {
+-                if let Some(hz) = surface_visible.then(||
+-                    pico_observed_rate(&mut pico_periods_to_wait, frame_state.predicted_display_period.as_nanos())
+-                ).flatten() {
+-                    refresh_rates = vec![hz];
+-                    core_context.set_refresh_rates(refresh_rates.clone());
+-                    core_context.resume();
++                if let Some(hz) = pico_refresh.observe(should_render && xr_state.visible, period_ns) {
++                    if !pico_stream_blocked && core_context.resume_pico_openxr(vec![hz]) {
++                        if !pico_core_resumed {
++                            info!("[P4PW_LIFE] activity ready, connection resumed, observed_hz={hz}");
++                        }
++                        refresh_rates = vec![hz];
++                        pico_core_resumed = true;
++                        pico_refresh.advertised();
++                    }
+                 }
+                 if last_display_period.abs_diff(frame_interval.as_nanos()) > frame_interval.as_nanos() / 200
+                     || last_rate_log.elapsed().as_secs() >= 1 {
+@@ -982,7 +1195,7 @@ pub fn entry_point() {
+                     cadence_probe = None;
+                 }
+             }
+-            if let Some(probe) = refresh_probe.as_mut().filter(|_| surface_visible) {
++            if let Some(probe) = refresh_probe.as_mut().filter(|_| xr_state.visible) {
+                 let observed =
+                     probe.observe(&xr_session, frame_state.predicted_display_period.as_nanos());
+                 if observed.is_some() && !probe.reliable() && refresh_probe_retries < 2 {
+@@ -1080,19 +1293,25 @@ pub fn entry_point() {
+                 Duration::from_nanos(frame_state.predicted_display_time.as_nanos() as _);
+ 
+             let begin_started = loop_probe.then(Instant::now);
+-            xr_frame_stream.begin().unwrap();
++            if let Err(err) = xr_frame_stream.begin() {
++                if swan { pico_frame_error!('render_loop, "xrBeginFrame", err); }
++                return Err(err).context("xrBeginFrame");
++            }
+             let begin_ms = begin_started.map_or(0.0, |s| s.elapsed().as_secs_f64() * 1000.0);
+             alvr_client_core::frame_trace::record(b'B', 0, 0, 0);
+ 
+-            if !frame_state.should_render {
+-                xr_frame_stream
+-                    .end(
+-                        frame_state.predicted_display_time,
+-                        xr::EnvironmentBlendMode::OPAQUE,
+-                        &[],
+-                    )
+-                    .unwrap();
+-
++            if !should_render {
++                let started = lobby_sample.then(Instant::now);
++                let res = xr_frame_stream.end(
++                    frame_state.predicted_display_time, xr::EnvironmentBlendMode::OPAQUE, &[],
++                );
++                if let Some(started) = started {
++                    pico_lobby_timing.completed(started.elapsed().as_secs_f64() * 1000., false, true, xr_state.visible, period_ns);
++                }
++                if let Err(err) = res {
++                    if swan { pico_frame_error!('render_loop, "xrEndFrame (empty)", err); }
++                    return Err(err).context("xrEndFrame (empty)");
++                }
+                 continue;
+             }
+ 
+@@ -1109,10 +1328,10 @@ pub fn entry_point() {
+                 xr::EnvironmentBlendMode::OPAQUE
+             };
+ 
+-            let overlay_started = loop_probe.then(Instant::now);
++            let overlay_started = (loop_probe || lobby_sample).then(Instant::now);
+             #[cfg(target_os = "android")]
+             if let Some(chart) = &mut surface_chart {
+-                if !chart.update(surface_visible) { surface_chart = None; }
++                if !chart.update(xr_state.visible) { surface_chart = None; }
+             }
+             if let Some(overlay) = &mut performance_overlay {
+                 if let Err(error) = overlay.update(&core_context, frame_state.predicted_display_time) {
+@@ -1120,14 +1339,14 @@ pub fn entry_point() {
+                     performance_overlay = None;
+                 }
+             }
+-            if let Some(started) = overlay_started {
+-                let ms = started.elapsed().as_secs_f64() * 1000.0;
+-                loop_overlay_sum += ms;
+-                loop_overlay_max = loop_overlay_max.max(ms);
++            let overlay_ms = overlay_started.map_or(0., |t| t.elapsed().as_secs_f64() * 1000.);
++            if loop_probe {
++                loop_overlay_sum += overlay_ms;
++                loop_overlay_max = loop_overlay_max.max(overlay_ms);
+             }
+             let streaming = stream_context.is_some();
+             // Render the video independently of the client-local performance quad.
+-            let render_started = loop_probe.then(Instant::now);
++            let render_started = (loop_probe || lobby_sample).then(Instant::now);
+             let inset_mode = stream_context.as_ref().is_some_and(stream::StreamContext::is_inset_mode);
+             let overlay_layer = performance_overlay.as_ref().and_then(|overlay| overlay.layer());
+             let reserve_overlay = inset_mode && overlay_layer.is_some() && max_layer_count < 3;
+@@ -1138,7 +1357,19 @@ pub fn entry_point() {
+             } else {
+                 (None, None, vsync_time)
+             };
+-            let layer = layer.unwrap_or_else(|| lobby.render(vsync_time));
++            let mut lobby_error = None;
++            let mut image_ms = 0.;
++            let mut image_timeout = false;
++            let layer = if let Some(layer) = layer {
++                Some(layer)
++            } else if let Some(lobby) = &mut lobby {
++                match lobby.render(vsync_time, &mut image_ms, &mut image_timeout) {
++                    Ok(layer) => layer,
++                    Err(err) => { lobby_error = Some(err); None }
++                }
++            } else {
++                None
++            };
+ 
+             let render_ms = render_started.map_or(0.0, |s| s.elapsed().as_secs_f64() * 1000.0);
+             let mut layer_settings = xr::sys::CompositionLayerSettingsFB {
+@@ -1146,24 +1377,28 @@ pub fn entry_point() {
+                 next: std::ptr::null(),
+                 layer_flags: layer_filter,
+             };
+-            let projection = if layer_filter.is_empty() || inset_mode { layer.build() } else {
+-                let mut raw = layer.build().into_raw();
+-                layer_settings.next = raw.next;
+-                raw.next = (&layer_settings as *const xr::sys::CompositionLayerSettingsFB).cast();
+-                // layer_settings outlives the xrEndFrame call below.
+-                unsafe { xr::CompositionLayerProjection::from_raw(raw) }
+-            };
++            let projection = layer.as_ref().map(|layer| {
++                if layer_filter.is_empty() || inset_mode { layer.build() } else {
++                    let mut raw = layer.build().into_raw();
++                    layer_settings.next = raw.next;
++                    raw.next = (&layer_settings as *const xr::sys::CompositionLayerSettingsFB).cast();
++                    // layer_settings outlives xrEndFrame.
++                    unsafe { xr::CompositionLayerProjection::from_raw(raw) }
++                }
++            });
+             let inset_projection = inset_layer.as_ref().map(|layer| layer.build());
+             let dual_attempted = inset_projection.is_some();
+             #[cfg(target_os = "android")]
+-            let surface_layer = surface_chart.as_ref().and_then(|chart| chart.layer(surface_visible));
++            let surface_layer = surface_chart.as_ref().and_then(|chart| chart.layer(xr_state.visible));
+             let mut layers: Vec<&xr::CompositionLayerBase<_>> = Vec::with_capacity(4);
+             if !inset_mode {
+                 if let Some(passthrough_layer) = &passthrough_layer { layers.push(passthrough_layer); }
+             }
+-            if !menu_only { layers.push(&projection); }
++            if let Some(projection) = projection.as_ref().filter(|_| !menu_only) {
++                layers.push(projection);
++            }
+             if let Some(inset) = &inset_projection { layers.push(inset); }
+-            if !inset_mode || layers.len() < max_layer_count as usize {
++            if !swan || layers.len() < max_layer_count as usize {
+                 if let Some(overlay_layer) = &overlay_layer { layers.push(overlay_layer); }
+             }
+             #[cfg(target_os = "android")]
+@@ -1171,25 +1406,34 @@ pub fn entry_point() {
+                 if let Some(surface_layer) = &surface_layer { layers.push(surface_layer); }
+             }
+ 
+-            graphics_context.make_current();
+-            let end_time = if inset_mode || use_runtime_display_time && streaming {
++            graphics_context.try_make_current().context("Bind GLES for xrEndFrame")?;
++            let end_time = if inset_mode || use_runtime_display_time && streaming || swan && !streaming {
+                 frame_state.predicted_display_time
+             } else { to_xr_time(display_time) };
+-            let end_started = loop_probe.then(Instant::now);
++            let end_started = (loop_probe || lobby_sample).then(Instant::now);
+             let res = xr_frame_stream.end(end_time, blend_mode, &layers);
++            if let Some(start) = end_started.filter(|_| lobby_sample) {
++                pico_lobby_timing.draw(render_ms, image_ms, overlay_ms, image_timeout);
++                pico_lobby_timing.completed(start.elapsed().as_secs_f64() * 1000.,
++                    res.is_ok() && projection.is_some(), layers.is_empty(), xr_state.visible, period_ns);
++            }
++            #[cfg(target_os = "android")]
++            if swan && res.is_ok() && projection.is_some() && xr_state.focused {
++                pico_eye::maybe_request_microphone();
++            }
+             alvr_client_core::frame_trace::record(b'N', end_time.as_nanos() as u64, res.is_ok() as i64, streaming as i64);
+             #[cfg(target_os = "android")]
+             if res.is_ok() && surface_layer.is_some() && !surface_layer_logged {
+                 error!("[Q3PW_SURFACE_CHART] layer_submitted=true xr_end_ok=true static_only=true");
+                 surface_layer_logged = true;
+             }
+-            if let Some(started) = end_started {
++            if let Some(started) = end_started.filter(|_| loop_probe) {
+                 loop_samples += 1;
+                 loop_wait_sum += waited_ms;
+                 loop_wait_call_sum += wait_call_ms;
+                 loop_begin_sum += begin_ms;
+                 loop_render_sum += render_ms;
+-                let work_ms = frame_work_started.unwrap().elapsed().as_secs_f64() * 1000.0;
++                let work_ms = frame_work_started.map_or(0., |t| t.elapsed().as_secs_f64() * 1000.);
+                 loop_work_sum += work_ms;
+                 loop_work_max = loop_work_max.max(work_ms);
+                 loop_end_sum += started.elapsed().as_secs_f64() * 1000.0;
+@@ -1208,34 +1452,61 @@ pub fn entry_point() {
+                 }
+             }
+ 
+-            if inset_mode {
+-                // The failed call may have consumed the begun frame. Never
+-                // retry XR submission in that same frame. Use the last released
+-                // background pair after the next xrWaitFrame/xrBeginFrame.
+-                if let Some(stream) = &mut stream_context {
+-                    stream.note_inset_submission(dual_attempted, res);
++            if swan {
++                // A failed xrEndFrame may already have consumed this frame.
++                // Do not submit it again, including for lobby and static/DFE.
++                if let Err(err) = res {
++                    if lifecycle::session_lost(err) || lifecycle::session_unavailable(err)
++                        || err == xr::sys::Result::ERROR_CALL_ORDER_INVALID
++                    {
++                        pico_frame_error!('render_loop, "xrEndFrame", err);
++                    }
++                    if !dual_attempted {
++                        pico_end_errors = pico_end_errors.saturating_add(1);
++                        if pico_end_errors == 1 {
++                            error!("[P4PW_LIFE] xrEndFrame={err:?}; dropping the frame");
++                        } else if pico_end_errors >= 12 {
++                            return Err(err).context("Repeated xrEndFrame failure");
++                        }
++                    }
++                } else {
++                    pico_end_errors = 0;
+                 }
+-                if !dual_attempted {
+-                    if let Err(e) = res { error!("[P4PW_INSET] background xrEndFrame={e:?}"); }
++                if let Some(err) = lobby_error {
++                    pico_frame_error!('render_loop, "lobby rendering", err);
+                 }
+-            } else if let Err(e) = res {
+-                let time = to_xr_time(display_time);
+-                error!("End frame failed! {e}, timestamp: {display_time:?}, time: {time:?}");
+-
++                if let Some(stream) = &mut stream_context {
++                    if inset_mode { stream.note_inset_submission(dual_attempted, res); }
++                    if let Some(err) = stream.take_render_failure() {
++                        if lifecycle::session_lost(err) || lifecycle::session_unavailable(err) {
++                            pico_frame_error!('render_loop, "stream swapchain", err);
++                        }
++                        error!("[P4PW_LIFE] stream swapchain result={err:?}; returning to the lobby");
++                        core_context.suspend_pico_openxr();
++                        pico_core_resumed = false;
++                        pico_stream_blocked = true;
++                        stream_context = None;
++                        if let Some(overlay) = &mut performance_overlay { overlay.disconnected(); }
++                        if let Some(lobby) = &mut lobby {
++                            lobby.update_hud_message("Stream surfaces unavailable. Leave and reopen the app, then retry.");
++                        }
++                    }
++                }
++            } else if let Err(err) = res {
++                error!("End frame failed! {err}, timestamp: {display_time:?}");
+                 if !platform.is_vive() {
+-                    xr_frame_stream
+-                        .end(
+-                            frame_state.predicted_display_time,
+-                            xr::EnvironmentBlendMode::OPAQUE,
+-                            &[],
+-                        )
+-                        .unwrap();
++                    if let Err(recovery) = xr_frame_stream.end(
++                        frame_state.predicted_display_time, xr::EnvironmentBlendMode::OPAQUE, &[],
++                    ) {
++                        return Err(recovery).context("xrEndFrame recovery");
++                    }
+                 }
+             }
++
+         }
+     }
+ 
+-    // grapics_context is dropped here
++    Ok(())
+ }
+ 
+ #[allow(unused)]
+@@ -1252,6 +1523,10 @@ fn reproj_probe_enabled() -> bool {
+ }
+ 
+ fn xr_runtime_now(xr_instance: &xr::Instance) -> Option<xr::Time> {
++    #[cfg(not(windows))]
++    xr_instance.exts().khr_convert_timespec_time.as_ref()?;
++    #[cfg(windows)]
++    xr_instance.exts().khr_win32_convert_performance_counter_time.as_ref()?;
+     xr_instance
+         .now()
+         .ok()
+@@ -1262,24 +1537,32 @@ fn xr_runtime_now(xr_instance: &xr::Instance) -> Option<xr::Time> {
+ #[no_mangle]
+ fn android_main(app: android_activity::AndroidApp) {
+     use android_activity::{InputStatus, MainEvent, PollEvent};
++    use lifecycle::AndroidEvent;
+ 
+-    let rendering_thread = thread::spawn(|| {
+-        // workaround for the Pico runtime
+-        let context = ndk_context::android_context();
+-        let vm = unsafe { jni::JavaVM::from_raw(context.vm().cast()) }.unwrap();
+-        let _env = vm.attach_current_thread().unwrap();
++    alvr_client_core::init_logging();
++    let platform = alvr_system_info::platform();
++    if platform == Platform::PicoSpacePro {
++        android_lifecycle::run(app);
++        return;
++    }
+ 
+-        entry_point();
++    let signals = Arc::new(ActivitySignals::default());
++    let rendering_thread = thread::spawn({
++        let worker_signals = Arc::clone(&signals);
++        move || {
++            let vm = alvr_system_info::vm();
++            let _env = vm.attach_current_thread().context("Attach OpenXR worker")?;
++            run_openxr(platform, Some(&worker_signals))
++        }
+     });
+-
+-    let mut should_quit = false;
+-    while !should_quit {
++    while !signals.snapshot().destroyed() && !rendering_thread.is_finished() {
+         app.poll_events(Some(Duration::from_millis(100)), |event| match event {
+-            PollEvent::Main(MainEvent::Resume {..}) => pico_eye::resumed(true),
++            PollEvent::Main(MainEvent::Resume { .. }) => pico_eye::resumed(true),
+             PollEvent::Main(MainEvent::Pause) => pico_eye::resumed(false),
+             PollEvent::Main(MainEvent::Destroy) => {
+                 pico_eye::resumed(false);
+-                should_quit = true;
++                signals.update(AndroidEvent::Destroy);
++                rendering_thread.thread().unpark();
+             }
+             PollEvent::Main(MainEvent::InputAvailable) => {
+                 if let Ok(mut iter) = app.input_events_iter() {
+@@ -1289,7 +1572,9 @@ fn android_main(app: android_activity::AndroidApp) {
+             _ => (),
+         });
+     }
+-
+-    // Note: the quit event is sent from OpenXR too, this will return rather quicly.
+-    rendering_thread.join().unwrap();
++    match rendering_thread.join() {
++        Ok(Ok(())) => (),
++        Ok(Err(err)) => error!("[P4PW_LIFE] OpenXR worker failed: {err:#}"),
++        Err(_) => error!("[P4PW_LIFE] OpenXR worker unwound"),
++    }
+ }
+diff --git a/alvr/client_openxr/src/lifecycle.rs b/alvr/client_openxr/src/lifecycle.rs
+new file mode 100644
+index 0000000..2a06ab5
+--- /dev/null
++++ b/alvr/client_openxr/src/lifecycle.rs
+@@ -0,0 +1,380 @@
++//! Separate Android surface lifetime, OpenXR session state and video readiness.
++use openxr as xr;
++use std::{
++    sync::atomic::{AtomicU64, Ordering},
++    time::{Duration, Instant},
++};
++
++const WINDOW: u64 = 1;
++const RESUMED: u64 = 2;
++const DESTROYED: u64 = 4;
++const GENERATION_STEP: u64 = 8;
++pub const IDLE_POLL: Duration = Duration::from_millis(12);
++pub const XR_EXIT_GRACE: Duration = Duration::from_millis(350);
++pub const ANDROID_DESTROY_GRACE: Duration = Duration::from_secs(4);
++pub const FOREGROUND_STALL_GRACE: Duration = Duration::from_secs(8);
++
++#[derive(Clone, Copy)]
++pub enum AndroidEvent {
++    Window,
++    TerminateWindow,
++    Resume,
++    Pause,
++    Stop,
++    Destroy,
++}
++
++#[derive(Clone, Copy, Default)]
++pub struct ActivityState(u64);
++impl ActivityState {
++    pub fn ready(self) -> bool {
++        self.0 & (WINDOW | RESUMED | DESTROYED) == WINDOW | RESUMED
++    }
++
++    pub fn resumed(self) -> bool {
++        self.0 & RESUMED != 0 && !self.destroyed()
++    }
++
++    pub fn destroyed(self) -> bool {
++        self.0 & DESTROYED != 0
++    }
++
++    pub fn generation(self) -> u64 {
++        self.0 / GENERATION_STEP
++    }
++
++    fn next(self, event: AndroidEvent) -> Self {
++        use AndroidEvent::*;
++        if self.destroyed() {
++            return self;
++        }
++        let bits = match event {
++            Window => self.0 | WINDOW,
++            Resume => self.0 | RESUMED,
++            Pause => self.0 & !RESUMED,
++            Stop => self.0.wrapping_add(GENERATION_STEP) & !RESUMED,
++            TerminateWindow => self.0.wrapping_add(GENERATION_STEP) & !WINDOW,
++            Destroy => (self.0 & !(WINDOW | RESUMED)) | DESTROYED,
++        };
++        Self(bits)
++    }
++}
++
++#[derive(Default)]
++pub struct ActivitySignals {
++    state: AtomicU64,
++    progress: AtomicU64,
++}
++
++impl ActivitySignals {
++    pub fn snapshot(&self) -> ActivityState {
++        ActivityState(self.state.load(Ordering::Acquire))
++    }
++
++    /// Android's event thread is the sole writer. No blocking XR call in an Android callback.
++    pub fn update(&self, event: AndroidEvent) {
++        self.state.store(self.snapshot().next(event).0, Ordering::Release);
++    }
++
++    pub fn progress(&self) {
++        self.progress.fetch_add(1, Ordering::Release);
++    }
++
++    pub fn heartbeat(&self) -> u64 {
++        self.progress.load(Ordering::Acquire)
++    }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum SessionEvent {
++    Continue,
++    Stop { end: bool },
++    Exit,
++    Loss,
++}
++
++#[derive(Default)]
++pub struct SessionState {
++    ready_pending: bool,
++    pub running: bool,
++    pub visible: bool,
++    pub focused: bool,
++}
++
++impl SessionState {
++    pub fn on_event(&mut self, state: xr::SessionState) -> SessionEvent {
++        self.visible = matches!(state, xr::SessionState::VISIBLE | xr::SessionState::FOCUSED);
++        self.focused = state == xr::SessionState::FOCUSED;
++        match state {
++            xr::SessionState::READY => self.ready_pending = !self.running,
++            xr::SessionState::IDLE => self.ready_pending = false,
++            xr::SessionState::STOPPING => {
++                self.ready_pending = false;
++                return SessionEvent::Stop { end: std::mem::take(&mut self.running) };
++            }
++            xr::SessionState::EXITING => return SessionEvent::Exit,
++            xr::SessionState::LOSS_PENDING => return SessionEvent::Loss,
++            _ => (),
++        }
++        SessionEvent::Continue
++    }
++
++    pub fn can_begin(&self, activity: Option<ActivityState>) -> bool {
++        self.ready_pending && !self.running && activity.is_none_or(ActivityState::ready)
++    }
++
++    pub fn began(&mut self) {
++        self.ready_pending = false;
++        self.running = true;
++    }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum ShutdownAction {
++    RequestExit,
++    PollForStopping,
++    Destroy,
++}
++
++/// No xrWaitFrame after Destroy. Do not call xrEndSession without STOPPING.
++#[derive(Default)]
++pub struct Shutdown {
++    requested_at: Option<Instant>,
++}
++impl Shutdown {
++    pub fn step(&mut self, running: bool, now: Instant) -> ShutdownAction {
++        if !running {
++            return ShutdownAction::Destroy;
++        }
++        match self.requested_at {
++            None => {
++                self.requested_at = Some(now);
++                ShutdownAction::RequestExit
++            }
++            Some(start) if now.duration_since(start) < XR_EXIT_GRACE => ShutdownAction::PollForStopping,
++            Some(_) => ShutdownAction::Destroy,
++        }
++    }
++}
++
++pub fn session_unavailable(code: xr::sys::Result) -> bool {
++    matches!(code, xr::sys::Result::ERROR_SESSION_NOT_RUNNING | xr::sys::Result::ERROR_SESSION_NOT_READY
++        | xr::sys::Result::ERROR_SESSION_NOT_STOPPING)
++}
++
++pub fn session_lost(code: xr::sys::Result) -> bool {
++    matches!(code, xr::sys::Result::ERROR_SESSION_LOST | xr::sys::Result::SESSION_LOSS_PENDING
++        | xr::sys::Result::ERROR_INSTANCE_LOST | xr::sys::Result::ERROR_RUNTIME_UNAVAILABLE)
++}
++
++/// For the PICO lobby, sample only frames that may actually be presented.
++#[derive(Default)]
++pub struct RefreshGate {
++    remaining: u8,
++    confirmed: Option<f32>,
++}
++
++impl RefreshGate {
++    pub fn arm(&mut self, remaining: u8) {
++        self.remaining = remaining;
++        self.confirmed = None;
++    }
++
++    pub fn observe(&mut self, presentable: bool, period_ns: i64) -> Option<f32> {
++        // Do not advertise background pacing (e.g. a 100 ms slot) as a headset
++        // panel mode. Count only usable periods from actually renderable frames.
++        if presentable && (4_000_000..=34_000_000).contains(&period_ns) {
++            if let Some(hz) = super::pico_observed_rate(&mut self.remaining, period_ns) {
++                self.confirmed = Some(hz);
++            }
++        }
++        presentable.then_some(self.confirmed).flatten()
++    }
++
++    pub fn advertised(&mut self) {
++        self.confirmed = None;
++    }
++}
++
++#[derive(Default)]
++pub struct LobbyCadence {
++    start: Option<Instant>,
++    waits: u32,
++    submitted: u32,
++    empty: u32,
++    timeouts: u32,
++    wait_sum_ms: f64,
++    wait_max_ms: f64,
++    image_max_ms: f64,
++    lobby_max_ms: f64,
++    overlay_max_ms: f64,
++    end_max_ms: f64,
++}
++
++impl LobbyCadence {
++    pub fn reset(&mut self) {
++        *self = Self::default();
++    }
++
++    pub fn waited(&mut self, started: Instant, wait_ms: f64) {
++        self.start.get_or_insert(started);
++        self.waits += 1;
++        self.wait_sum_ms += wait_ms;
++        self.wait_max_ms = self.wait_max_ms.max(wait_ms);
++    }
++
++    pub fn draw(&mut self, lobby_ms: f64, image_ms: f64, overlay_ms: f64, image_timeout: bool) {
++        self.lobby_max_ms = self.lobby_max_ms.max(lobby_ms);
++        self.image_max_ms = self.image_max_ms.max(image_ms);
++        self.overlay_max_ms = self.overlay_max_ms.max(overlay_ms);
++        self.timeouts += u32::from(image_timeout);
++    }
++
++    pub fn completed(&mut self, end_ms: f64, submitted: bool, empty: bool, visible: bool, period: i64) {
++        self.end_max_ms = self.end_max_ms.max(end_ms);
++        self.submitted += u32::from(submitted);
++        self.empty += u32::from(empty);
++        if let Some(start) = self.start.filter(|time| time.elapsed() >= Duration::from_secs(1)) {
++            let secs = start.elapsed().as_secs_f64();
++            alvr_common::error!(
++                "[P4PW_LIFE] lobby visible={visible} predicted_period_ns={period} wait_fps={:.1} submit_fps={:.1} empty={} image_timeouts={} wait_mean_ms={:.2} wait_max_ms={:.2} image_max_ms={:.2} lobby_max_ms={:.2} overlay_max_ms={:.2} end_max_ms={:.2}",
++                f64::from(self.waits) / secs, f64::from(self.submitted) / secs, self.empty, self.timeouts,
++                self.wait_sum_ms / f64::from(self.waits.max(1)), self.wait_max_ms, self.image_max_ms,
++                self.lobby_max_ms, self.overlay_max_ms, self.end_max_ms
++            );
++            self.reset();
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::sync::{mpsc, Arc};
++    use xr::SessionState as Xr;
++
++    #[test]
++    fn launch_requires_both_events_in_either_order_and_destroy_is_irreversible() {
++        for events in [
++            [AndroidEvent::Resume, AndroidEvent::Window],
++            [AndroidEvent::Window, AndroidEvent::Resume],
++        ] {
++            let activity = ActivitySignals::default();
++            let mut session = SessionState::default();
++            session.on_event(Xr::READY);
++            assert!(!session.can_begin(Some(activity.snapshot())));
++            activity.update(events[0]);
++            assert!(!session.can_begin(Some(activity.snapshot())));
++            activity.update(events[1]);
++            assert!(session.can_begin(Some(activity.snapshot())));
++            activity.update(AndroidEvent::Destroy);
++            activity.update(AndroidEvent::Resume);
++            activity.update(AndroidEvent::Window);
++            assert!(activity.snapshot().destroyed());
++            assert!(!session.can_begin(Some(activity.snapshot())));
++        }
++    }
++
++    #[test]
++    fn stop_survives_quick_window_replacement_and_never_begins_twice() {
++        let activity = ActivitySignals::default();
++        activity.update(AndroidEvent::Resume);
++        activity.update(AndroidEvent::Window);
++        let mut session = SessionState::default();
++        session.on_event(Xr::READY);
++        session.began();
++        session.on_event(Xr::READY);
++        assert!(!session.can_begin(Some(activity.snapshot())));
++        session.on_event(Xr::FOCUSED);
++        assert!(session.visible && session.focused);
++
++        let generation = activity.snapshot().generation();
++        activity.update(AndroidEvent::Pause);
++        activity.update(AndroidEvent::Resume);
++        assert_eq!(generation, activity.snapshot().generation(), "permission or focus pause alone is not STOPPING");
++        activity.update(AndroidEvent::TerminateWindow);
++        activity.update(AndroidEvent::Window);
++        assert!(activity.snapshot().ready() && activity.snapshot().generation() > generation);
++
++        assert_eq!(session.on_event(Xr::STOPPING), SessionEvent::Stop { end: true });
++        assert!(!session.visible && !session.running);
++        assert_eq!(session.on_event(Xr::STOPPING), SessionEvent::Stop { end: false });
++        session.on_event(Xr::IDLE);
++        assert!(!session.can_begin(Some(activity.snapshot())));
++        session.on_event(Xr::READY);
++        assert!(session.can_begin(Some(activity.snapshot())));
++    }
++
++    #[test]
++    fn exiting_is_terminal_and_distinct_from_loss_and_suspend() {
++        let mut session = SessionState::default();
++        assert_eq!(session.on_event(Xr::EXITING), SessionEvent::Exit);
++        assert_eq!(session.on_event(Xr::LOSS_PENDING), SessionEvent::Loss);
++        assert_eq!(session.on_event(Xr::IDLE), SessionEvent::Continue);
++        assert!(session_unavailable(xr::sys::Result::ERROR_SESSION_NOT_RUNNING));
++        assert!(!session_unavailable(xr::sys::Result::ERROR_CALL_ORDER_INVALID));
++        assert!(session_lost(xr::sys::Result::SESSION_LOSS_PENDING));
++        assert!(session_lost(xr::sys::Result::ERROR_INSTANCE_LOST));
++    }
++
++    #[test]
++    fn destroy_wakes_the_idle_worker_even_without_any_openxr_event() {
++        let activity = Arc::new(ActivitySignals::default());
++        let (finished, receiver) = mpsc::channel();
++        let worker = std::thread::spawn({
++            let activity = Arc::clone(&activity);
++            move || {
++                assert!(!super::super::window_ready(Some(&activity), true));
++                finished.send(()).unwrap();
++            }
++        });
++        activity.update(AndroidEvent::Destroy);
++        worker.thread().unpark();
++        assert_eq!(receiver.recv_timeout(Duration::from_secs(1)), Ok(()));
++        worker.join().unwrap();
++    }
++
++    #[test]
++    fn destroy_requests_exit_once_and_boundedly_stops_without_waiting_for_instance_loss() {
++        let now = Instant::now();
++        assert_eq!(Shutdown::default().step(false, now), ShutdownAction::Destroy);
++        let mut exit = Shutdown::default();
++        assert_eq!(exit.step(true, now), ShutdownAction::RequestExit);
++        assert_eq!(exit.step(true, now + XR_EXIT_GRACE / 2), ShutdownAction::PollForStopping);
++        assert_eq!(exit.step(true, now + XR_EXIT_GRACE), ShutdownAction::Destroy);
++        let mut exit = Shutdown::default();
++        assert_eq!(exit.step(true, now), ShutdownAction::RequestExit);
++        assert_eq!(exit.step(false, now + Duration::from_millis(1)), ShutdownAction::Destroy);
++    }
++
++    #[test]
++    fn stop_resets_refresh_and_new_ready_counts_only_presentable_frames() {
++        let mut gate = RefreshGate::default();
++        gate.arm(2);
++        for _ in 0..90 { assert_eq!(gate.observe(false, 100_000_000), None); }
++        assert_eq!(gate.observe(true, 0), None);
++        assert_eq!(gate.observe(true, 100_000_000), None);
++        assert_eq!(gate.observe(true, 11_111_111), None);
++        assert_eq!(gate.observe(true, 11_111_111), Some(90.));
++        // Networking is allowed to still be draining. Do not lose the confirmed reading.
++        assert_eq!(gate.observe(true, 11_111_111), Some(90.));
++        gate.arm(0);
++        assert_eq!(gate.observe(true, 11_111_111), None);
++        gate.arm(1);
++        assert_eq!(gate.observe(true, 13_888_889), Some(72.));
++        gate.advertised();
++        assert_eq!(gate.observe(true, 11_111_111), None);
++    }
++
++    #[test]
++    fn lobby_counts_waited_empty_and_presented_frames_separately() {
++        let mut sample = LobbyCadence::default();
++        sample.waited(Instant::now(), 100.);
++        sample.completed(0.1, false, true, false, 11_111_111);
++        sample.waited(Instant::now(), 11.);
++        sample.draw(3., 2., 0.1, true);
++        sample.completed(0.2, true, false, true, 11_111_111);
++        assert_eq!((sample.waits, sample.submitted, sample.empty, sample.timeouts), (2, 1, 1, 1));
++        assert_eq!((sample.wait_max_ms, sample.image_max_ms), (100., 2.));
++    }
++}
+diff --git a/alvr/client_openxr/src/lobby.rs b/alvr/client_openxr/src/lobby.rs
+index a81370d..343f3fd 100644
+--- a/alvr/client_openxr/src/lobby.rs
++++ b/alvr/client_openxr/src/lobby.rs
+@@ -1,26 +1,31 @@
+ use crate::{
+     from_xr_time,
+-    graphics::{self, ProjectionLayerAlphaConfig, ProjectionLayerBuilder},
++    graphics::{self, EyeSwapchains, ProjectionLayerAlphaConfig, ProjectionLayerBuilder, StereoImages},
+     interaction::{self, InteractionContext},
+ };
+-use alvr_common::{glam::UVec2, parking_lot::RwLock, Pose};
++use alvr_common::{anyhow::Result, glam::UVec2, parking_lot::RwLock, Pose};
+ use alvr_graphics::{
+     BodyTrackingType, GraphicsContext, LobbyRenderer, LobbyViewParams, SDR_FORMAT_GL,
+ };
+ use alvr_system_info::Platform;
+ use openxr as xr;
+-use std::{rc::Rc, sync::Arc, time::Duration};
++use std::{rc::Rc, sync::Arc, time::{Duration, Instant}};
+ 
+ // todo: add interaction?
+ pub struct Lobby {
++    // Texture views wrapping XR images must be dropped first.
++    renderer: LobbyRenderer,
++    gfx_ctx: Rc<GraphicsContext>,
+     xr_session: xr::Session<xr::OpenGlEs>,
+     interaction_ctx: Arc<RwLock<InteractionContext>>,
+     platform: Platform,
+     reference_space: xr::Space,
+-    swapchains: [xr::Swapchain<xr::OpenGlEs>; 2],
++    swapchains: EyeSwapchains,
++    images: StereoImages,
++    image_counts: [usize; 2],
+     view_resolution: UVec2,
+     reference_space_type: xr::ReferenceSpaceType,
+-    renderer: LobbyRenderer,
++    drew_to_swapchain: bool,
+ }
+ 
+ impl Lobby {
+@@ -31,7 +36,7 @@ impl Lobby {
+         platform: Platform,
+         view_resolution: UVec2,
+         initial_hud_message: &str,
+-    ) -> Self {
++    ) -> Result<Self> {
+         let reference_space_type = if xr_session.instance().exts().ext_local_floor.is_some() {
+             xr::ReferenceSpaceType::LOCAL_FLOOR_EXT
+         } else {
+@@ -40,55 +45,49 @@ impl Lobby {
+             xr::ReferenceSpaceType::STAGE
+         };
+ 
+-        let reference_space = interaction::get_reference_space(&xr_session, reference_space_type);
+-
++        let swan = platform == Platform::PicoSpacePro;
++        let reference_space = interaction::get_reference_space(&xr_session, reference_space_type, swan)?;
++        let format = if swan {
++            let formats = xr_session.enumerate_swapchain_formats()?;
++            if formats.contains(&SDR_FORMAT_GL) { SDR_FORMAT_GL }
++            else { alvr_graphics::choose_swapchain_format(&formats, false) }
++        } else { SDR_FORMAT_GL };
+         let swapchains = [
+-            graphics::create_swapchain(&xr_session, &gfx_ctx, view_resolution, SDR_FORMAT_GL, None),
+-            graphics::create_swapchain(&xr_session, &gfx_ctx, view_resolution, SDR_FORMAT_GL, None),
++            graphics::try_create_swapchain(&xr_session, &gfx_ctx, view_resolution, format, None)?,
++            graphics::try_create_swapchain(&xr_session, &gfx_ctx, view_resolution, format, None)?,
+         ];
+-
+-        let renderer = LobbyRenderer::new(
+-            gfx_ctx,
+-            view_resolution,
+-            [
+-                swapchains[0]
+-                    .enumerate_images()
+-                    .unwrap()
+-                    .iter()
+-                    .map(|i| *i as _)
+-                    .collect(),
+-                swapchains[1]
+-                    .enumerate_images()
+-                    .unwrap()
+-                    .iter()
+-                    .map(|i| *i as _)
+-                    .collect(),
+-            ],
+-            initial_hud_message,
++        let textures = [graphics::swapchain_images(&swapchains[0])?, graphics::swapchain_images(&swapchains[1])?];
++        let image_counts = textures.each_ref().map(Vec::len);
++        let renderer = LobbyRenderer::new_with_format(
++            Rc::clone(&gfx_ctx), view_resolution, textures, initial_hud_message,
++            alvr_graphics::gl_format_to_wgpu(format),
+         );
+-
+-        Self {
+-            xr_session,
+-            interaction_ctx,
+-            platform,
+-            reference_space,
+-            swapchains,
+-            view_resolution,
+-            reference_space_type,
+-            renderer,
+-        }
++        Ok(Self {
++            renderer, gfx_ctx, xr_session, interaction_ctx, platform, reference_space,
++            swapchains, images: StereoImages::default(), image_counts, view_resolution,
++            reference_space_type, drew_to_swapchain: false,
++        })
+     }
+ 
+-    pub fn update_reference_space(&mut self) {
+-        self.reference_space =
+-            interaction::get_reference_space(&self.xr_session, self.reference_space_type);
++    pub fn update_reference_space(&mut self) -> xr::Result<()> {
++        self.reference_space = interaction::get_reference_space(
++            &self.xr_session, self.reference_space_type, self.platform == Platform::PicoSpacePro,
++        )?;
++        Ok(())
+     }
+ 
+     pub fn update_hud_message(&mut self, message: &str) {
+         self.renderer.update_hud_message(message);
+     }
+ 
+-    pub fn render(&mut self, vsync_time: Duration) -> ProjectionLayerBuilder {
++    pub fn render(
++        &mut self, vsync_time: Duration, image_ms: &mut f64, timed_out: &mut bool,
++    ) -> xr::Result<Option<ProjectionLayerBuilder<'_>>> {
++        let swan = self.platform == Platform::PicoSpacePro;
++        self.gfx_ctx.try_make_current().map_err(|err| {
++            alvr_common::error!("[P4PW_LIFE] lobby EGL: {err}");
++            xr::sys::Result::ERROR_GRAPHICS_DEVICE_INVALID
++        })?;
+         let xr_vsync_time = xr::Time::from_nanos(vsync_time.as_nanos() as _);
+ 
+         let (flags, maybe_views) = self
+@@ -97,15 +96,25 @@ impl Lobby {
+                 xr::ViewConfigurationType::PRIMARY_STEREO,
+                 xr_vsync_time,
+                 &self.reference_space,
+-            )
+-            .unwrap();
++            )?;
+ 
+-        let views = if flags.contains(xr::ViewStateFlags::ORIENTATION_VALID) {
+-            maybe_views
+-        } else {
+-            vec![crate::default_view(), crate::default_view()]
++        let views = match maybe_views.as_slice() {
++            [left, right] if flags.contains(xr::ViewStateFlags::ORIENTATION_VALID) => [*left, *right],
++            _ => [crate::default_view(), crate::default_view()],
+         };
+ 
++        let start = swan.then(Instant::now);
++        let acquired = self.images.acquire(&mut self.swapchains, swan)?;
++        *image_ms = start.map_or(0., |t| t.elapsed().as_secs_f64() * 1000.);
++        let Some([left_swapchain_idx, right_swapchain_idx]) = acquired else {
++            *timed_out = true;
++            return Ok(None);
++        };
++        if left_swapchain_idx as usize >= self.image_counts[0] || right_swapchain_idx as usize >= self.image_counts[1] {
++            self.images.release(&mut self.swapchains, swan)?;
++            return Err(xr::sys::Result::ERROR_RUNTIME_FAILURE);
++        }
++
+         self.xr_session
+             .sync_actions(&[(&self.interaction_ctx.read().action_set).into()])
+             .ok();
+@@ -179,16 +188,6 @@ impl Lobby {
+             }
+         };
+ 
+-        let left_swapchain_idx = self.swapchains[0].acquire_image().unwrap();
+-        let right_swapchain_idx = self.swapchains[1].acquire_image().unwrap();
+-
+-        self.swapchains[0]
+-            .wait_image(xr::Duration::INFINITE)
+-            .unwrap();
+-        self.swapchains[1]
+-            .wait_image(xr::Duration::INFINITE)
+-            .unwrap();
+-
+         self.renderer.render(
+             [
+                 LobbyViewParams {
+@@ -210,8 +209,8 @@ impl Lobby {
+             cfg!(debug_assertions),
+         );
+ 
+-        self.swapchains[0].release_image().unwrap();
+-        self.swapchains[1].release_image().unwrap();
++        self.drew_to_swapchain = true;
++        self.images.release(&mut self.swapchains, swan)?;
+ 
+         let rect = xr::Rect2Di {
+             offset: xr::Offset2Di { x: 0, y: 0 },
+@@ -221,7 +220,7 @@ impl Lobby {
+             },
+         };
+ 
+-        ProjectionLayerBuilder::new(
++        Ok(Some(ProjectionLayerBuilder::new(
+             &self.reference_space,
+             [
+                 xr::CompositionLayerProjectionView::new()
+@@ -246,6 +245,15 @@ impl Lobby {
+             Some(ProjectionLayerAlphaConfig {
+                 premultiplied: true,
+             }),
+-        )
++        )))
++    }
++}
++
++
++impl Drop for Lobby {
++    fn drop(&mut self) {
++        if self.drew_to_swapchain && self.platform == Platform::PicoSpacePro {
++            self.gfx_ctx.finish_xr_work();
++        }
+     }
+ }
+diff --git a/alvr/client_openxr/src/performance.rs b/alvr/client_openxr/src/performance.rs
+index 1a90401..e02e242 100644
+--- a/alvr/client_openxr/src/performance.rs
++++ b/alvr/client_openxr/src/performance.rs
+@@ -45,8 +45,11 @@ enum Shown {
+ 
+ /// A quad layer's swapchain and the GL renderer that uploads finished images into it.
+ struct Surface {
+-    swapchain: xr::Swapchain<xr::OpenGlEs>,
+     renderer: PerformanceRenderer,
++    swapchain: xr::Swapchain<xr::OpenGlEs>,
++    image: crate::graphics::ImageSlot,
++    image_count: usize,
++    drew_to_swapchain: bool,
+     size: UVec2,
+     shown: Shown,
+ }
+@@ -59,7 +62,7 @@ impl Surface {
+     ) -> xr::Result<Self> {
+         // The runtime creates the swapchain's GL textures in the current context, and wgpu's GLES
+         // backend releases it after each use; without this the second surface got texture name 0.
+-        context.make_current();
++        context.try_make_current().map_err(|_| xr::sys::Result::ERROR_GRAPHICS_DEVICE_INVALID)?;
+         let swapchain = session.create_swapchain(&xr::SwapchainCreateInfo {
+             create_flags: xr::SwapchainCreateFlags::EMPTY,
+             usage_flags: xr::SwapchainUsageFlags::COLOR_ATTACHMENT
+@@ -74,7 +77,7 @@ impl Surface {
+         })?;
+         let size = UVec2::new(width, height);
+         let images = swapchain.enumerate_images()?;
+-        if images.iter().any(|&image| image == 0) {
++        if images.is_empty() || images.contains(&0) {
+             // Disable the overlay rather than panic in texture import and take the client down.
+             return Err(xr::sys::Result::ERROR_RUNTIME_FAILURE);
+         }
+@@ -82,6 +85,9 @@ impl Surface {
+         Ok(Self {
+             swapchain,
+             renderer,
++            image: Default::default(),
++            image_count: images.len(),
++            drew_to_swapchain: false,
+             size,
+             shown: Shown::Nothing,
+         })
+@@ -133,6 +139,7 @@ struct MenuButtons {
+ }
+ 
+ pub struct PerformanceOverlay {
++    swan: bool,
+     session: xr::Session<xr::OpenGlEs>,
+     context: Rc<GraphicsContext>,
+     interactions: Arc<RwLock<InteractionContext>>,
+@@ -166,8 +173,9 @@ impl PerformanceOverlay {
+         session: xr::Session<xr::OpenGlEs>,
+         context: Rc<GraphicsContext>,
+         interactions: Arc<RwLock<InteractionContext>>,
++        swan: bool,
+     ) -> xr::Result<Self> {
+-        context.make_current();
++        context.try_make_current().map_err(|_| xr::sys::Result::ERROR_GRAPHICS_DEVICE_INVALID)?;
+         let view_space =
+             session.create_reference_space(xr::ReferenceSpaceType::VIEW, xr::Posef::IDENTITY)?;
+         let local_space =
+@@ -176,6 +184,7 @@ impl PerformanceOverlay {
+         let panel = Surface::new(&session, &context, PANEL_SIZE)?;
+         let menu_panel = Surface::new(&session, &context, MENU_SIZE)?;
+         Ok(Self {
++            swan,
+             session,
+             context,
+             interactions,
+@@ -509,15 +518,24 @@ impl PerformanceOverlay {
+                 PanelView::Menu(_) => (&mut self.menu_panel, Shown::Menu),
+             };
+             let acquire_started = self.probe.then(Instant::now);
+-            self.context.make_current();
+-            let image = surface.swapchain.acquire_image()?;
+-            surface.swapchain.wait_image(xr::Duration::INFINITE)?;
++            self.context.try_make_current().map_err(|_| xr::sys::Result::ERROR_GRAPHICS_DEVICE_INVALID)?;
++            let Some(image) = surface.image.image(&mut surface.swapchain, self.swan)? else {
++                // No new pixels yet; keep the old released quad if any.
++                self.next_update = now;
++                self.menu_dirty |= self.menu.is_some();
++                return Ok(());
++            };
++            if image as usize >= surface.image_count {
++                surface.image.release(&mut surface.swapchain, self.swan)?;
++                return Err(xr::sys::Result::ERROR_RUNTIME_FAILURE);
++            }
+             let acquire_ms = acquire_started.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+             let draw_started = self.probe.then(Instant::now);
+             surface.renderer.update(image as usize, &pixels);
++            surface.drew_to_swapchain = true;
+             let draw_ms = draw_started.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+             let release_started = self.probe.then(Instant::now);
+-            surface.swapchain.release_image()?;
++            surface.image.release(&mut surface.swapchain, self.swan)?;
+             surface.shown = shown;
+             if let Some(t) = release_started {
+                 alvr_common::error!("[Q3PW_OVERLAY_DRAW] text_cpu_ms={text_ms:.3} acquire_wait_cpu_ms={acquire_ms:.3} renderer_submit_cpu_ms={draw_ms:.3} release_cpu_ms={:.3} raster_worker_ms={raster_ms:.3}", t.elapsed().as_secs_f64() * 1000.0);
+@@ -780,3 +798,13 @@ fn gpu_clock() -> String {
+         .map(|v| format!("{:.0}", v / 1e6))
+         .unwrap_or_else(|| "--".into())
+ }
++
++
++impl Drop for PerformanceOverlay {
++    fn drop(&mut self) {
++        set_menu_captures_input(false);
++        if self.swan && [&self.strip, &self.panel, &self.menu_panel].iter().any(|surface| surface.drew_to_swapchain) {
++            self.context.finish_xr_work();
++        }
++    }
++}
+diff --git a/alvr/client_openxr/src/pico_eye.rs b/alvr/client_openxr/src/pico_eye.rs
+index 44fe5fc..8e28dea 100644
+--- a/alvr/client_openxr/src/pico_eye.rs
++++ b/alvr/client_openxr/src/pico_eye.rs
+@@ -51,100 +51,129 @@ impl EyePermission {
+         }
+     }
+ }
+-#[cfg(target_os = "android")]
+-#[no_mangle]
+-pub extern "system" fn Java_io_github_jms1717_p4pw_EyePermissionBridge_foreground(
+-    _: jni::JNIEnv,
+-    _: jni::objects::JClass,
+-) -> jni::sys::jboolean {
+-    foreground() as _
++#[cfg(any(target_os = "android", test))]
++fn callback_allowed(active: u64, owner: u64, focused: bool, resumed: bool, explicit: bool, eye: bool) -> bool {
++    active != 0 && owner == active && focused && resumed && (!eye || explicit)
+ }
++
+ #[cfg(target_os = "android")]
+-pub fn allowed(explicit: bool) -> bool {
+-    use jni::objects::{JClass, JObject};
+-    static STATE: std::sync::Mutex<(EyePermission, u32, Option<std::time::Instant>)> =
+-        std::sync::Mutex::new((EyePermission::Unknown, 0, None));
+-    EXPLICIT.store(explicit, Release);
+-    if !foreground() {
+-        return false;
++mod android {
++    use super::*;
++    use jni::{objects::{JClass, JObject}, sys::{jboolean, jlong}, JNIEnv};
++    use std::{sync::{atomic::AtomicU64, Mutex}, time::Instant};
++
++    static NEXT: AtomicU64 = AtomicU64::new(0);
++    static ACTIVITY: AtomicU64 = AtomicU64::new(0);
++    static MIC_ATTEMPTED: AtomicBool = AtomicBool::new(false);
++    static MIC_CHECKED: Mutex<Option<Instant>> = Mutex::new(None);
++    static STATE: Mutex<(EyePermission, u32, Option<Instant>)> =
++        Mutex::new((EyePermission::Unknown, 0, None));
++
++    pub fn begin_activity() -> u64 {
++        finish_activity();
++        *STATE.lock().unwrap_or_else(|e| e.into_inner()) = (EyePermission::Unknown, 0, None);
++        let generation = NEXT.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
++        ACTIVITY.store(generation, Release);
++        MIC_ATTEMPTED.store(false, Release);
++        *MIC_CHECKED.lock().unwrap_or_else(|e| e.into_inner()) = None;
++        generation
+     }
+-    let vm = alvr_system_info::vm();
+-    let Ok(mut env) = vm.attach_current_thread() else {
+-        return false;
+-    };
+-    let result = env.with_local_frame(12, |env| -> jni::errors::Result<bool> {
+-        let activity = unsafe { JObject::from_raw(alvr_system_info::context()) };
+-        if !env
+-            .call_method(&activity, "hasWindowFocus", "()Z", &[])?
+-            .z()?
+-        {
+-            return Ok(false);
+-        }
+-        let perm = env.new_string("com.picovr.permission.EYE_TRACKING")?;
+-        let granted = env
+-            .call_method(
+-                &activity,
+-                "checkSelfPermission",
+-                "(Ljava/lang/String;)I",
+-                &[(&perm).into()],
+-            )?
+-            .i()?
+-            == 0;
+-        let mut state = STATE.lock().unwrap();
+-        let (s, focus_id, posted) = &mut *state;
+-        let serial = FOCUS_SERIAL.load(Acquire);
+-        let answered = serial != *focus_id || posted.is_some_and(|t| t.elapsed().as_secs() >= 10);
+-        let prev = *s;
+-        let request = s.update(granted, answered);
+-        if request {
+-            *focus_id = serial;
+-            *posted = Some(std::time::Instant::now());
+-        }
+-        if prev != *s {
+-            alvr_common::info!("[P4PW_PERM] state={:?}", *s);
++
++    pub fn finish_activity() {
++        ACTIVITY.store(0, Release);
++        focus(false);
++        resumed(false);
++        GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
++    }
++
++    #[no_mangle]
++    pub extern "system" fn Java_io_github_jms1717_p4pw_EyePermissionBridge_foreground(
++        _: JNIEnv, _: JClass, generation: jlong, eye: jboolean,
++    ) -> jboolean {
++        let active = ACTIVITY.load(Acquire);
++        callback_allowed(active, generation as u64, FOCUSED.load(Acquire),
++            RESUMED.load(Acquire), EXPLICIT.load(Acquire), eye != 0) as _
++    }
++
++    fn post_permission(env: &mut JNIEnv, activity: &JObject, method: &str) -> jni::errors::Result<()> {
++        let loader = env.call_method(activity, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?.l()?;
++        let name = env.new_string("io.github.jms1717.p4pw.EyePermissionBridge")?;
++        let class = JClass::from(env.call_method(loader, "loadClass",
++            "(Ljava/lang/String;)Ljava/lang/Class;", &[(&name).into()])?.l()?);
++        env.register_native_methods(&class, &[jni::NativeMethod {
++            name: "foreground".into(), sig: "(JZ)Z".into(),
++            fn_ptr: Java_io_github_jms1717_p4pw_EyePermissionBridge_foreground as *const () as *mut _,
++        }])?;
++        env.call_static_method(class, method, "(Landroid/app/Activity;J)V",
++            &[activity.into(), (ACTIVITY.load(Acquire) as jlong).into()])?;
++        Ok(())
++    }
++
++    /// Preserve the mic prompt, but only once after the first focused XR frame.
++    /// A permission dialog must not race cold NativeActivity/OpenXR setup.
++    pub fn maybe_request_microphone() {
++        if !FOCUSED.load(Acquire) || !RESUMED.load(Acquire) || ACTIVITY.load(Acquire) == 0
++            || MIC_ATTEMPTED.load(Acquire) {
++            return;
+         }
+-        if request {
+-            let loader = env
+-                .call_method(
+-                    &activity,
+-                    "getClassLoader",
+-                    "()Ljava/lang/ClassLoader;",
+-                    &[],
+-                )?
+-                .l()?;
+-            let name = env.new_string("io.github.jms1717.p4pw.EyePermissionBridge")?;
+-            let class = JClass::from(
+-                env.call_method(
+-                    loader,
+-                    "loadClass",
+-                    "(Ljava/lang/String;)Ljava/lang/Class;",
+-                    &[(&name).into()],
+-                )?
+-                .l()?,
+-            );
+-            env.register_native_methods(
+-                &class,
+-                &[jni::NativeMethod {
+-                    name: "foreground".into(),
+-                    sig: "()Z".into(),
+-                    fn_ptr: Java_io_github_jms1717_p4pw_EyePermissionBridge_foreground as *const ()
+-                        as *mut _,
+-                }],
+-            )?;
+-            env.call_static_method(
+-                class,
+-                "request",
+-                "(Landroid/app/Activity;)V",
+-                &[(&activity).into()],
+-            )?;
++        {
++            let mut checked = MIC_CHECKED.lock().unwrap_or_else(|e| e.into_inner());
++            if checked.is_some_and(|t| t.elapsed().as_millis() < 250) { return; }
++            *checked = Some(Instant::now());
+         }
+-        Ok(granted && foreground())
+-    });
+-    if result.is_err() {
+-        let _ = env.exception_clear();
++        let vm = alvr_system_info::vm();
++        if let Ok(mut env) = vm.attach_current_thread() {
++            let result = env.with_local_frame(12, |env| {
++                let activity = unsafe { JObject::from_raw(alvr_system_info::context()) };
++                if env.call_method(&activity, "hasWindowFocus", "()Z", &[])?.z()? {
++                    MIC_ATTEMPTED.store(true, Release);
++                    post_permission(env, &activity, "requestMicrophone")?;
++                }
++                Ok::<_, jni::errors::Error>(())
++            });
++            if let Err(err) = result {
++                MIC_ATTEMPTED.store(true, Release);
++                let _ = env.exception_clear();
++                alvr_common::warn!("[P4PW_LIFE] microphone permission bridge unavailable: {err}");
++            }
++        };
++    }
++
++    pub fn allowed(explicit: bool) -> bool {
++        EXPLICIT.store(explicit, Release);
++        if !foreground() || ACTIVITY.load(Acquire) == 0 { return false; }
++        let vm = alvr_system_info::vm();
++        let Ok(mut env) = vm.attach_current_thread() else { return false; };
++        let result = env.with_local_frame(12, |env| -> jni::errors::Result<bool> {
++            let activity = unsafe { JObject::from_raw(alvr_system_info::context()) };
++            if !env.call_method(&activity, "hasWindowFocus", "()Z", &[])?.z()? { return Ok(false); }
++            let perm = env.new_string("com.picovr.permission.EYE_TRACKING")?;
++            let granted = env.call_method(&activity, "checkSelfPermission", "(Ljava/lang/String;)I",
++                &[(&perm).into()])?.i()? == 0;
++            let request = {
++                let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
++                let (s, focus_id, posted) = &mut *state;
++                let serial = FOCUS_SERIAL.load(Acquire);
++                let answered = serial != *focus_id || posted.is_some_and(|t| t.elapsed().as_secs() >= 10);
++                let prev = *s;
++                let request = s.update(granted, answered);
++                if request {
++                    *focus_id = serial;
++                    *posted = Some(Instant::now());
++                }
++                if prev != *s { alvr_common::info!("[P4PW_PERM] state={:?}", *s); }
++                request
++            };
++            if request { post_permission(env, &activity, "request")?; }
++            Ok(granted && foreground())
++        });
++        if result.is_err() { let _ = env.exception_clear(); }
++        result.unwrap_or(false)
+     }
+-    result.unwrap_or(false)
+ }
++
++#[cfg(target_os = "android")]
++pub use android::{allowed, begin_activity, finish_activity, maybe_request_microphone};
+ #[cfg(not(target_os = "android"))]
+ pub fn allowed(_: bool) -> bool {
+     false
+@@ -152,6 +181,16 @@ pub fn allowed(_: bool) -> bool {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    #[test]
++    fn queued_permission_callbacks_cannot_cross_activity_generations() {
++        assert!(!callback_allowed(2, 1, true, true, true, true));
++        assert!(!callback_allowed(0, 0, true, true, true, true));
++        assert!(!callback_allowed(2, 2, true, false, true, true));
++        assert!(!callback_allowed(2, 2, true, true, false, true));
++        assert!(callback_allowed(2, 2, true, true, true, true));
++        assert!(callback_allowed(2, 2, true, true, false, false), "microphone is unrelated to gaze consent");
++    }
++
+     #[test]
+     fn no_prompt_loop_on_deny_or_revoke() {
+         let mut p = EyePermission::Unknown;
+diff --git a/alvr/client_openxr/src/stream.rs b/alvr/client_openxr/src/stream.rs
+index 209430f..66b9391 100644
+--- a/alvr/client_openxr/src/stream.rs
++++ b/alvr/client_openxr/src/stream.rs
+@@ -106,11 +106,13 @@ struct PresentedFrame {
+     inset_fov: Option<[Fov; 2]>,
+ }
+ 
+-type EyeSwapchains = [xr::Swapchain<xr::OpenGlEs>; 2];
++use crate::graphics::{swapchain_images, EyeSwapchains, StereoImages};
+ 
+ struct InsetPresentation {
+     geometry: InsetGeometry,
+     swapchains: Option<EyeSwapchains>,
++    images: StereoImages,
++    counts: [usize; 2],
+     disabled: bool,
+     submitted: bool,
+     cpu_draws: u32,
+@@ -120,34 +122,6 @@ struct InsetPresentation {
+     background_failed: bool,
+ }
+ 
+-fn swapchain_images(swapchain: &xr::Swapchain<xr::OpenGlEs>) -> Result<Vec<u32>> {
+-    let images = swapchain.enumerate_images().map_err(|err|
+-        alvr_common::anyhow::anyhow!("Could not enumerate OpenXR swapchain images: {err:?}"))?;
+-    if images.is_empty() {
+-        alvr_common::anyhow::bail!("OpenXR returned an empty eye swapchain");
+-    }
+-    Ok(images)
+-}
+-
+-fn acquire_pair(pair: &mut EyeSwapchains) -> xr::Result<[u32; 2]> {
+-    let [left, right] = pair;
+-    let l = left.acquire_image()?;
+-    left.wait_image(xr::Duration::INFINITE)?;
+-    let r = (|| {
+-        let r = right.acquire_image()?;
+-        right.wait_image(xr::Duration::INFINITE)?;
+-        Ok(r)
+-    })();
+-    if r.is_err() { let _ = left.release_image(); }
+-    Ok([l, r?])
+-}
+-
+-fn release_pair(pair: &mut EyeSwapchains) -> xr::Result<()> {
+-    let left = pair[0].release_image();
+-    let right = pair[1].release_image();
+-    left.and(right)
+-}
+-
+ fn frame_rect(res: UVec2) -> xr::Rect2Di {
+     xr::Rect2Di {
+         offset: xr::Offset2Di { x: 0, y: 0 },
+@@ -157,13 +131,18 @@ fn frame_rect(res: UVec2) -> xr::Rect2Di {
+ 
+ 
+ pub struct StreamContext {
++    // The GPU renderer borrows images in the XR swapchains. Drop it first.
++    renderer: StreamRenderer,
+     platform: Platform,
+     core_context: Arc<ClientCoreContext>,
+     xr_session: xr::Session<xr::OpenGlEs>,
+     interaction_context: Arc<RwLock<InteractionContext>>,
+     stage_reference_space: Arc<xr::Space>,
+     view_reference_space: Arc<xr::Space>,
+-    swapchains: [xr::Swapchain<xr::OpenGlEs>; 2],
++    swapchains: EyeSwapchains,
++    images: StereoImages,
++    image_counts: [usize; 2],
++    render_failure: Option<xr::sys::Result>,
+     last_presented: PresentedFrame,
+     inset: Option<InsetPresentation>,
+     released_eye_images_valid: bool,
+@@ -172,7 +151,6 @@ pub struct StreamContext {
+     input_thread_running: Arc<RelaxedAtomic>,
+     config: ParsedStreamConfig,
+     target_view_resolution: UVec2,
+-    renderer: StreamRenderer,
+     decoder: Option<(VideoDecoderConfig, VideoDecoderSource)>,
+     /// A decoded frame selected before xrWaitFrame. Legacy decoders may block while
+     /// selecting; the opt-in Quest3 PyroWave pre-wait poll only takes a ready frame.
+@@ -219,6 +197,11 @@ impl StreamContext {
+         max_swapchain_resolution: UVec2,
+         max_layer_count: u32,
+     ) -> Result<Self> {
++        #[cfg(not(windows))]
++        if platform == Platform::PicoSpacePro && xr_session.instance().exts().khr_convert_timespec_time.is_none() {
++            alvr_common::anyhow::bail!("PICO runtime did not expose the tracking clock (XR_KHR_convert_timespec_time)");
++        }
++
+         interaction_ctx
+             .write()
+             .select_sources(&config.interaction_sources);
+@@ -320,12 +303,12 @@ impl StreamContext {
+ 
+         const SRGB8_ALPHA8: u32 = 0x8c43;
+         let format = if inset.is_some() {
+-            gfx_ctx.make_current();
++            gfx_ctx.try_make_current()?;
+             let formats = xr_session.enumerate_swapchain_formats()
+                 .map_err(|e| alvr_common::anyhow::anyhow!("PICO Inset formats: {e:?}"))?;
+             alvr_graphics::choose_swapchain_format(&formats, false)
+         } else {
+-            graphics::swapchain_format(&gfx_ctx, &xr_session, config.enable_hdr)
++            graphics::swapchain_format(&gfx_ctx, &xr_session, config.enable_hdr)?
+         };
+ 
+         if platform == Platform::PicoSpacePro {
+@@ -351,6 +334,7 @@ impl StreamContext {
+         ];
+ 
+         let bg_textures = [swapchain_images(&swapchains[0])?, swapchain_images(&swapchains[1])?];
++        let image_counts = bg_textures.each_ref().map(Vec::len);
+         let (renderer, inset) = if let Some(geometry) = inset {
+             use crate::extra_extensions::perf_settings::system_property;
+             let [vw, vh] = geometry.virtual_eye;
+@@ -392,6 +376,7 @@ impl StreamContext {
+                 error!("[P4PW_INSET] background_only=true reason={reason}");
+             }
+             let (eye_swapchains, textures) = optional.unzip();
++            let counts = textures.as_ref().map_or([0; 2], |images| images.each_ref().map(Vec::len));
+             let renderer = StreamRenderer::new_inset(
+                 gfx_ctx, target_view_resolution, bg_textures, textures, format == SRGB8_ALPHA8,
+                 video_decoder::async_eye_copy_enabled(&system_property("debug.q3pw.async_eye_copy"), true),
+@@ -399,7 +384,8 @@ impl StreamContext {
+             ).map_err(|error| alvr_common::anyhow::anyhow!("[P4PW_INSET] atlas GL setup: {error}"))?;
+             let disabled = !renderer.has_inset_targets();
+             (renderer, Some(InsetPresentation {
+-                geometry, swapchains: eye_swapchains, disabled, submitted: false,
++                geometry, swapchains: eye_swapchains, images: StereoImages::default(), counts,
++                disabled, submitted: false,
+                 cpu_draws: 0, cpu_total_ms: 0., last_log: Instant::now(),
+                 input_error_logged: false, background_failed: false,
+             }))
+@@ -423,11 +409,13 @@ impl StreamContext {
+         let stage_reference_space = Arc::new(interaction::get_reference_space(
+             &xr_session,
+             xr::ReferenceSpaceType::STAGE,
+-        ));
++            platform == Platform::PicoSpacePro,
++        )?);
+         let view_reference_space = Arc::new(interaction::get_reference_space(
+             &xr_session,
+             xr::ReferenceSpaceType::VIEW,
+-        ));
++            false,
++        )?);
+ 
+         let mut this = StreamContext {
+             platform,
+@@ -437,6 +425,9 @@ impl StreamContext {
+             stage_reference_space,
+             view_reference_space,
+             swapchains,
++            images: StereoImages::default(),
++            image_counts,
++            render_failure: None,
+             last_presented: PresentedFrame::default(),
+             inset,
+             released_eye_images_valid: false,
+@@ -494,7 +485,7 @@ impl StreamContext {
+             "[Q3PW_EVENT_WAIT_SETUP] requested={} default_off=true single_worker_tcp_only=true max_budget_us=4000 lease_unchanged=true",
+             this.frame_wait_event as u8,
+         ));
+-        this.update_reference_space();
++        this.update_reference_space()?;
+ 
+         Ok(this)
+     }
+@@ -522,7 +513,15 @@ impl StreamContext {
+         }
+     }
+ 
+-    pub fn update_reference_space(&mut self) {
++    pub fn take_render_failure(&mut self) -> Option<xr::sys::Result> {
++        self.render_failure.take()
++    }
++
++    pub fn update_reference_space(&mut self) -> xr::Result<()> {
++        let stage = interaction::get_reference_space(
++            &self.xr_session, xr::ReferenceSpaceType::STAGE, self.platform == Platform::PicoSpacePro,
++        )?;
++        let view = interaction::get_reference_space(&self.xr_session, xr::ReferenceSpaceType::VIEW, false)?;
+         self.input_thread_running.set(false);
+         if self.is_inset_mode() {
+             self.core_context.invalidate_dfe_views();
+@@ -530,20 +529,11 @@ impl StreamContext {
+             self.last_presented = PresentedFrame::default();
+         }
+ 
+-        self.stage_reference_space = Arc::new(interaction::get_reference_space(
+-            &self.xr_session,
+-            xr::ReferenceSpaceType::STAGE,
+-        ));
+-        self.view_reference_space = Arc::new(interaction::get_reference_space(
+-            &self.xr_session,
+-            xr::ReferenceSpaceType::VIEW,
+-        ));
+-
++        self.stage_reference_space = Arc::new(stage);
++        self.view_reference_space = Arc::new(view);
+         self.core_context.send_playspace(
+-            self.xr_session
+-                .reference_space_bounds_rect(xr::ReferenceSpaceType::STAGE)
+-                .unwrap()
+-                .map(|a| Vec2::new(a.width, a.height)),
++            self.xr_session.reference_space_bounds_rect(xr::ReferenceSpaceType::STAGE)
++                .ok().flatten().map(|a| Vec2::new(a.width, a.height)),
+         );
+ 
+         if let Some(running) = self.input_thread.take() {
+@@ -578,6 +568,7 @@ impl StreamContext {
+                 )
+             }
+         }));
++        Ok(())
+     }
+ 
+     pub fn maybe_initialize_decoder(&mut self, codec: CodecType, config_nal: Vec<u8>) {
+@@ -907,6 +898,7 @@ impl StreamContext {
+             return self.render_inset(frame_result, vsync_time, allow_inset);
+         }
+ 
++        let bounded = self.platform == Platform::PicoSpacePro;
+         let (timestamp, view_params, buffer_ptr) =
+             if let Some(ready) = frame_result {
+                 let (timestamp,buffer_ptr)=(ready.pose_ts,ready.lease);
+@@ -920,8 +912,6 @@ impl StreamContext {
+                 let timestamp =
+                     Duration::max(timestamp, vsync_time.saturating_sub(Duration::from_secs(1)));
+ 
+-                self.last_presented = PresentedFrame { views: view_params, meta: ready.meta, inset_fov: None };
+-
+                 (timestamp, view_params, buffer_ptr)
+             } else {
+                 if let Some(FrameMeta { geometry_id, region: FrameRegion::Grid { steps, .. }, .. }) = self.last_presented.meta {
+@@ -940,15 +930,18 @@ impl StreamContext {
+         {
+             let acquire_start = Instant::now();
+             alvr_client_core::frame_trace::record(b'J', 0, 0, 0);
+-            let left_swapchain_idx = self.swapchains[0].acquire_image().unwrap();
+-            let right_swapchain_idx = self.swapchains[1].acquire_image().unwrap();
+-
+-            self.swapchains[0]
+-                .wait_image(xr::Duration::INFINITE)
+-                .unwrap();
+-            self.swapchains[1]
+-                .wait_image(xr::Duration::INFINITE)
+-                .unwrap();
++            let [left_swapchain_idx, right_swapchain_idx] = match self.images.acquire(&mut self.swapchains, bounded) {
++                Ok(Some(indices)) if (0..2).all(|i| (indices[i] as usize) < self.image_counts[i]) => indices,
++                Ok(None) => return self.repeat_single(vsync_time),
++                Ok(Some(_)) => {
++                    self.render_failure = Some(xr::sys::Result::ERROR_RUNTIME_FAILURE);
++                    return (None, None, vsync_time);
++                }
++                Err(err) => {
++                    self.render_failure = Some(err);
++                    return (None, None, vsync_time);
++                }
++            };
+ 
+             let render_start = Instant::now();
+             alvr_client_core::frame_trace::record(b'I', 0, (render_start - acquire_start).as_micros() as i64, 0);
+@@ -996,8 +989,13 @@ impl StreamContext {
+             let eye_render_ms = render_start.elapsed().as_secs_f32() * 1000.0;
+             let release_start = Instant::now();
+ 
+-            self.swapchains[0].release_image().unwrap();
+-            self.swapchains[1].release_image().unwrap();
++            if let Err(err) = self.images.release(&mut self.swapchains, bounded) {
++                self.render_failure = Some(err);
++                return (None, None, vsync_time);
++            }
++            if let Some(ready) = frame_result {
++                self.last_presented = PresentedFrame { views: view_params, meta: ready.meta, inset_fov: None };
++            }
+             if latest_only {
+                 video_decoder::telemetry::record_eye_copy(acquire_wait_ms, eye_render_ms,
+                     release_start.elapsed().as_secs_f32() * 1000.0,
+@@ -1066,13 +1064,23 @@ impl StreamContext {
+         (Some(layer), None, timestamp)
+     }
+ 
++    fn repeat_single(&self, vsync: Duration) -> (Option<ProjectionLayerBuilder<'_>>, Option<ProjectionLayerBuilder<'_>>, Duration) {
++        let layer = self.released_eye_images_valid.then(|| projection_for_pair(
++            &self.stage_reference_space, &self.swapchains,
++            self.last_presented.views.map(|view| crate::to_xr_pose(view.pose)),
++            self.last_presented.views.map(|view| view.fov), frame_rect(self.target_view_resolution),
++            false,
++        ));
++        (layer, None, vsync)
++    }
++
+     fn render_inset(
+         &mut self,
+         ready: Option<video_decoder::ReadyFrame>,
+         vsync: Duration,
+         allow_inset: bool,
+     ) -> (Option<ProjectionLayerBuilder>, Option<ProjectionLayerBuilder>, Duration) {
+-        let inset = self.inset.as_mut().unwrap();
++        let Some(inset) = self.inset.as_mut() else { return (None, None, vsync); };
+         if inset.background_failed { return (None, None, vsync); }
+         if let Some((ready, meta, crops, views)) = ready.and_then(|ready| {
+             let meta = ready.meta?;
+@@ -1083,16 +1091,23 @@ impl StreamContext {
+             let source = ready.lease;
+             if self.renderer.atlas_input_supported(source) {
+                 let start = Instant::now();
+-                match acquire_pair(&mut self.swapchains) {
+-                    Ok(bg_indices) => {
++                match self.images.acquire(&mut self.swapchains, true) {
++                    Ok(Some(bg_indices)) if (0..2).all(|i| (bg_indices[i] as usize) < self.image_counts[i]) => {
+                         let sub_fovs = inset.geometry.sub_fovs(views.map(|v| v.fov), crops);
+                         let mut inset_indices = None;
+                         if allow_inset && !inset.disabled && sub_fovs.is_some() {
+                             if let Some(pair) = &mut inset.swapchains {
+-                                match acquire_pair(pair) {
+-                                    Ok(indices) => inset_indices = Some(indices),
++                                match inset.images.acquire(pair, true) {
++                                    Ok(Some(indices)) if (0..2).all(|i| (indices[i] as usize) < inset.counts[i]) => {
++                                        inset_indices = Some(indices);
++                                    }
++                                    Ok(None) => (), // keep polling the outstanding inset image next frame
++                                    Ok(Some(_)) => { inset.disabled = true; }
+                                     Err(err) => {
+                                         inset.disabled = true;
++                                        if crate::lifecycle::session_lost(err) || crate::lifecycle::session_unavailable(err) {
++                                            self.render_failure = Some(err);
++                                        }
+                                         error!("[P4PW_INSET] inset_acquire_or_wait={err:?} background_only=true");
+                                     }
+                                 }
+@@ -1110,7 +1125,7 @@ impl StreamContext {
+                         let release_start = Instant::now();
+                         if inset_indices.is_some() {
+                             if let Some(pair) = &mut inset.swapchains {
+-                                if let Err(err) = release_pair(pair) {
++                                if let Err(err) = inset.images.release(pair, true) {
+                                     inset.disabled = true;
+                                     error!("[P4PW_INSET] inset_release={err:?} background_only=true");
+                                 }
+@@ -1126,7 +1141,7 @@ impl StreamContext {
+                                 inset.last_log = Instant::now();
+                             }
+                         }
+-                        let bg_release = release_pair(&mut self.swapchains);
++                        let bg_release = self.images.release(&mut self.swapchains, true);
+                         video_decoder::telemetry::record_eye_copy(wait_ms, cpu_ms,
+                             release_start.elapsed().as_secs_f32() * 1000.0, true);
+                         if !self.renderer.import_copy_pending() {
+@@ -1137,6 +1152,7 @@ impl StreamContext {
+                             // A failed release leaves openxrs' waited state set. Never
+                             // re-acquire that pair; let the lobby keep running.
+                             inset.background_failed = true;
++                            self.render_failure = Some(err);
+                             error!("[P4PW_INSET] background_release={err:?} stream_projection_disabled=true");
+                         } else if drawn_bg {
+                             self.last_presented = PresentedFrame {
+@@ -1150,9 +1166,16 @@ impl StreamContext {
+                             }
+                         }
+                     }
++                    Ok(None) => (), // reproject the last released pair while waiting
++                    Ok(Some(_)) => {
++                        self.released_eye_images_valid = false;
++                        inset.background_failed = true;
++                        self.render_failure = Some(xr::sys::Result::ERROR_RUNTIME_FAILURE);
++                    }
+                     Err(err) => {
+                         self.released_eye_images_valid = false;
+                         inset.background_failed = true;
++                        self.render_failure = Some(err);
+                         error!("[P4PW_INSET] background_acquire_or_wait={err:?} stream_projection_disabled=true");
+                     }
+                 }
+@@ -1195,10 +1218,15 @@ fn projection_for_pair<'a>(
+ 
+ impl Drop for StreamContext {
+     fn drop(&mut self) {
++        self.input_thread_running.set(false);
++        if let Some(input) = self.input_thread.take() {
++            input.join().ok();
++        }
+         // Drain BEFORE Rust drops decoder storage or borrowed XR swapchains.
+         self.renderer.drain_import_copy();
+-        self.input_thread_running.set(false);
+-        self.input_thread.take().unwrap().join().ok();
++        if self.platform == Platform::PicoSpacePro {
++            self.renderer.finish_xr_work();
++        }
+         crate::pico_eye::cancel();
+     }
+ }
+diff --git a/alvr/graphics/src/direct_eye.rs b/alvr/graphics/src/direct_eye.rs
+index f93f9d7..ce40cc1 100644
+--- a/alvr/graphics/src/direct_eye.rs
++++ b/alvr/graphics/src/direct_eye.rs
+@@ -394,7 +394,7 @@ impl DirectEyeRenderer {
+     /// Any compile/import-target failure leaves the existing renderer usable.
+     pub fn new(context: Rc<GraphicsContext>, config: &DirectEyeConfig,
+                flip: bool, asynchronous: bool, copy_wait_us: i32, raw_srgb_requested: bool, image_cache_requested: bool, allow_release_export: bool) -> Result<Self, String> {
+-        context.make_current();
++        context.try_make_current().map_err(|err| err.to_string())?;
+         let gl = &context.gl_context;
+         unsafe {
+             // Removing the paired transfer functions is valid only for the
+@@ -607,11 +607,12 @@ impl DirectEyeRenderer {
+                 if prior != gl::NO_ERROR {
+                     import_diagnostic(5, format!("[P4PW_INSET] GL before atlas import error=0x{prior:x}"));
+                 }
+-            } else {
+-                super::check_error(gl, "before cached import");
++            } else if gl.get_error() != gl::NO_ERROR {
++                return None;
+             }
++            let interop = self.context.native_buffer.as_ref()?;
+             AHardwareBuffer_acquire(buffer);
+-            let client = (self.context.get_native_client_buffer)(buffer);
++            let client = (interop.get_native_client_buffer)(buffer);
+             if client.is_null() {
+                 AHardwareBuffer_release(buffer);
+                 self.image_cache_enabled.set(false);
+@@ -620,7 +621,7 @@ impl DirectEyeRenderer {
+             }
+             // EGL_IMAGE_PRESERVED_KHR: the first imported frame must survive.
+             let attributes = [0x30D2, 1, egl::NONE];
+-            let image = (self.context.create_image)(self.context.egl_display.as_ptr(),
++            let image = (interop.create_image)(self.context.egl_display.as_ptr(),
+                 egl::NO_CONTEXT, 0x3140, client, attributes.as_ptr());
+             if image.is_null() {
+                 AHardwareBuffer_release(buffer);
+@@ -631,7 +632,7 @@ impl DirectEyeRenderer {
+             let texture = match gl.create_texture() {
+                 Ok(texture) => texture,
+                 Err(error) => {
+-                    (self.context.destroy_image)(self.context.egl_display.as_ptr(), image);
++                    (interop.destroy_image)(self.context.egl_display.as_ptr(), image);
+                     AHardwareBuffer_release(buffer);
+                     self.image_cache_enabled.set(false);
+                     import_diagnostic(5, format!("[Q3PW_IMAGE_CACHE] texture creation failed: {error}; legacy fallback"));
+@@ -639,11 +640,11 @@ impl DirectEyeRenderer {
+                 }
+             };
+             gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(texture));
+-            (self.context.image_target_texture_2d)(GL_TEXTURE_EXTERNAL_OES, image);
++            (interop.image_target_texture_2d)(GL_TEXTURE_EXTERNAL_OES, image);
+             let error = gl.get_error();
+             if error != gl::NO_ERROR {
+                 gl.delete_texture(texture);
+-                (self.context.destroy_image)(self.context.egl_display.as_ptr(), image);
++                (interop.destroy_image)(self.context.egl_display.as_ptr(), image);
+                 AHardwareBuffer_release(buffer);
+                 self.image_cache_enabled.set(false);
+                 import_diagnostic(5, format!("[Q3PW_IMAGE_CACHE] texture import failed={error}; legacy fallback"));
+@@ -661,18 +662,19 @@ impl DirectEyeRenderer {
+     // The legacy import path aborts on GLES errors; it must not take down PDF2.
+     unsafe fn with_uncached_atlas(&self, buffer: *const c_void, draw: impl FnOnce()) -> bool {
+         let gl = &self.context.gl_context;
+-        let client = (self.context.get_native_client_buffer)(buffer);
++        let Some(interop) = self.context.native_buffer.as_ref() else { return false; };
++        let client = (interop.get_native_client_buffer)(buffer);
+         if client.is_null() { return false; }
+         let attributes = [0x30D2, 1, egl::NONE];
+-        let image = (self.context.create_image)(self.context.egl_display.as_ptr(),
++        let image = (interop.create_image)(self.context.egl_display.as_ptr(),
+             egl::NO_CONTEXT, 0x3140, client, attributes.as_ptr());
+         if image.is_null() { return false; }
+         gl.active_texture(gl::TEXTURE0);
+         gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(self.source_texture));
+-        (self.context.image_target_texture_2d)(GL_TEXTURE_EXTERNAL_OES, image);
++        (interop.image_target_texture_2d)(GL_TEXTURE_EXTERNAL_OES, image);
+         let result = gl.get_error();
+         if result == gl::NO_ERROR { draw(); }
+-        (self.context.destroy_image)(self.context.egl_display.as_ptr(), image);
++        (interop.destroy_image)(self.context.egl_display.as_ptr(), image);
+         if result != gl::NO_ERROR {
+             import_diagnostic(6, format!("[P4PW_INSET] GLES import_error=0x{result:x}"));
+         }
+@@ -685,7 +687,7 @@ impl DirectEyeRenderer {
+     pub fn poll_copy(&self) -> (bool, Vec<f32>) {
+         let mut observed = Vec::new();
+         if !self.release_observers.borrow().is_empty() {
+-            self.context.make_current();
++            if self.context.try_make_current().is_err() { return (false, observed); }
+             let gl = &self.context.gl_context;
+             let mut queue = self.release_observers.borrow_mut();
+             unsafe {
+@@ -714,7 +716,7 @@ impl DirectEyeRenderer {
+         }
+         let mut pending = self.pending.borrow_mut();
+         let Some((fence, started)) = pending.as_ref() else { return (true, observed); };
+-        self.context.make_current();
++        if self.context.try_make_current().is_err() { return (false, observed); }
+         let gl = &self.context.gl_context;
+         unsafe {
+             match gl.client_wait_sync(*fence, 0, self.copy_wait_ns) {
+@@ -739,7 +741,10 @@ impl DirectEyeRenderer {
+     /// borrowed OpenXR images, or falling back to another rendering path.
+     pub fn drain_copy(&self) {
+         if self.pending.borrow().is_none() && self.release_observers.borrow().is_empty() && self.release_fd.borrow().is_none() { return; }
+-        self.context.make_current();
++        if let Err(err) = self.context.try_make_current() {
++            alvr_common::warn!("[P4PW_LIFE] cannot drain eye copy: {err}");
++            return;
++        }
+         unsafe {
+             let gl = &self.context.gl_context;
+             gl.finish();
+@@ -782,14 +787,16 @@ impl DirectEyeRenderer {
+ 
+     pub fn retire_imports(&self) {
+         self.drain_copy();
+-        self.context.make_current();
+         let gl = &self.context.gl_context;
++        let bound = self.context.try_make_current().is_ok();
+         unsafe {
+             let mut cache = self.image_cache.borrow_mut();
+-            if !cache.is_empty() { gl.finish(); }
++            if bound && !cache.is_empty() { gl.finish(); }
+             for entry in cache.drain(..) {
+-                gl.delete_texture(entry.texture);
+-                (self.context.destroy_image)(self.context.egl_display.as_ptr(), entry.image);
++                if bound { gl.delete_texture(entry.texture); }
++                if let Some(interop) = &self.context.native_buffer {
++                    (interop.destroy_image)(self.context.egl_display.as_ptr(), entry.image);
++                }
+                 #[cfg(target_os = "android")]
+                 AHardwareBuffer_release(entry.buffer);
+             }
+@@ -821,7 +828,7 @@ impl DirectEyeRenderer {
+                          inset_indices: Option<[u32; 2]>) -> CopyResult {
+         if self.pending.borrow().is_some() { self.drain_copy(); }
+         if self.release_fd.borrow().is_some() { self.reject_release_fence(); }
+-        self.context.make_current();
++        if self.context.try_make_current().is_err() { return CopyResult::Failed; }
+         let gl = &self.context.gl_context;
+         let started = Instant::now();
+         let cached = self.cached_source_texture(buffer);
+@@ -986,8 +993,8 @@ impl DirectEyeRenderer {
+             if !self.with_uncached_atlas(buffer, draw) {
+                 import_diagnostic(6, "[P4PW_INSET] atlas EGL import failed; frame not submitted".into());
+             }
+-        } else {
+-            self.context.render_ahardwarebuffer_using_texture(buffer, self.source_texture, draw);
++        } else if !self.context.render_ahardwarebuffer_using_texture(buffer, self.source_texture, draw) {
++            return CopyResult::Failed;
+         }
+         if atlas.is_some() { outcome.get() } else { CopyResult::Background }
+     }
+@@ -996,7 +1003,7 @@ impl DirectEyeRenderer {
+ impl Drop for DirectEyeRenderer {
+     fn drop(&mut self) {
+         self.retire_imports();
+-        self.context.make_current();
++        if self.context.try_make_current().is_err() { return; }
+         let gl = &self.context.gl_context;
+         unsafe {
+             // Finish sampling before deleting siblings or dropping AHB references.
+diff --git a/alvr/graphics/src/lib.rs b/alvr/graphics/src/lib.rs
+index 00c6e26..9af0c01 100644
+--- a/alvr/graphics/src/lib.rs
++++ b/alvr/graphics/src/lib.rs
+@@ -18,6 +18,7 @@ pub use stream::*;
+ pub use native_release::ReleaseFence;
+ 
+ use alvr_common::{
++    anyhow::{anyhow, Result},
+     glam::{Mat4, UVec2, Vec4},
+     Fov,
+ };
+@@ -264,6 +265,10 @@ pub struct GraphicsContext {
+     #[cfg_attr(windows, expect(dead_code))]
+     dummy_surface: egl::Surface,
+ 
++    native_buffer: Option<NativeBufferImport>,
++}
++
++struct NativeBufferImport {
+     create_image: CreateImageFn,
+     destroy_image: DestroyImageFn,
+     get_native_client_buffer: GetNativeClientBufferFn,
+@@ -288,8 +293,12 @@ impl GraphicsContext {
+         #[cfg(windows)]
+         { let _ = name; ptr::null() }
+     }
+-    #[cfg(not(windows))]
+     pub fn new_gl() -> Self {
++        Self::try_new_gl().expect("Could not initialize GLES")
++    }
++
++    #[cfg(not(windows))]
++    pub fn try_new_gl() -> Result<Self> {
+         use std::mem;
+         use wgpu::{
+             Backends, DeviceDescriptor, Features, InstanceDescriptor, InstanceFlags, Limits,
+@@ -313,7 +322,8 @@ impl GraphicsContext {
+             backend_options: Default::default(),
+         });
+ 
+-        let adapter = instance.enumerate_adapters(Backends::GL).remove(0);
++        let adapter = instance.enumerate_adapters(Backends::GL).into_iter().next()
++            .ok_or_else(|| anyhow!("No GLES adapter"))?;
+         let (device, queue) = pollster::block_on(adapter.request_device(
+             &DeviceDescriptor {
+                 label: None,
+@@ -325,124 +335,92 @@ impl GraphicsContext {
+                 memory_hints: MemoryHints::Performance,
+             },
+             None,
+-        ))
+-        .unwrap();
++        ))?;
+ 
+-        let raw_instance = unsafe { instance.as_hal::<api::Gles>() }.unwrap();
++        let raw_instance = unsafe { instance.as_hal::<api::Gles>() }
++            .ok_or_else(|| anyhow!("WGPU GLES instance unavailable"))?;
+ 
+         let egl_display = raw_instance.raw_display();
+         let egl_config = raw_instance.egl_config();
+ 
+-        let (
+-            egl_context,
+-            gl_work_context,
+-            gl_context,
+-            dummy_surface,
+-            create_image,
+-            destroy_image,
+-            get_native_client_buffer,
+-            image_target_texture_2d,
+-        ) = unsafe {
+-            adapter.as_hal::<api::Gles, _, _>(|raw_adapter| {
+-                let adapter_context = raw_adapter.unwrap().adapter_context();
+-                let egl_instance = adapter_context.egl_instance().unwrap();
+-
++        let (egl_context, gl_work_context, gl_context, dummy_surface, native_buffer) = unsafe {
++            adapter.as_hal::<api::Gles, _, _>(|raw_adapter| -> Result<_> {
++                let adapter_context = raw_adapter.ok_or_else(|| anyhow!("WGPU GLES adapter unavailable"))?.adapter_context();
++                let egl_instance = adapter_context.egl_instance().ok_or_else(|| anyhow!("EGL entry unavailable"))?;
+                 let egl_context = egl::Context::from_ptr(adapter_context.raw_context());
+-
+                 const PBUFFER_ATTRIBS: [i32; 5] = [egl::WIDTH, 16, egl::HEIGHT, 16, egl::NONE];
+                 let dummy_surface = egl_instance
+                     .create_pbuffer_surface(egl_display, egl_config, &PBUFFER_ATTRIBS)
+-                    .unwrap();
+-
+-                egl_instance
+-                    .make_current(
+-                        egl_display,
+-                        Some(dummy_surface),
+-                        Some(dummy_surface),
+-                        Some(egl_context),
+-                    )
+-                    .unwrap();
+-
+-                let gl_context = gl::Context::from_loader_function(|fn_name| {
+-                    egl_instance
+-                        .get_proc_address(fn_name)
+-                        .map(|f| f as *const c_void)
+-                        .unwrap_or(ptr::null())
++                    .map_err(|err| anyhow!("eglCreatePbufferSurface: {err:?}"))?;
++                if let Err(err) = egl_instance.make_current(
++                    egl_display, Some(dummy_surface), Some(dummy_surface), Some(egl_context),
++                ) {
++                    let _ = egl_instance.destroy_surface(egl_display, dummy_surface);
++                    return Err(anyhow!("eglMakeCurrent (startup): {err:?}"));
++                }
++
++                let gl_context = gl::Context::from_loader_function(|name| {
++                    egl_instance.get_proc_address(name).map_or(ptr::null(), |f| f as *const c_void)
+                 });
+-
+-                let get_fn_ptr = |fn_name| {
+-                    egl_instance
+-                        .get_proc_address(fn_name)
+-                        .map(|f| f as *const c_void)
+-                        .unwrap_or(ptr::null())
++                let native_buffer = match (
++                    egl_instance.get_proc_address(CREATE_IMAGE_FN_STR),
++                    egl_instance.get_proc_address(DESTROY_IMAGE_FN_STR),
++                    egl_instance.get_proc_address(GET_NATIVE_CLIENT_BUFFER_FN_STR),
++                    egl_instance.get_proc_address(IMAGE_TARGET_TEXTURE_2D_FN_STR),
++                ) {
++                    (Some(create), Some(destroy), Some(native), Some(target)) => Some(NativeBufferImport {
++                        create_image: mem::transmute(create),
++                        destroy_image: mem::transmute(destroy),
++                        get_native_client_buffer: mem::transmute(native),
++                        image_target_texture_2d: mem::transmute(target),
++                    }),
++                    _ => None,
+                 };
+-
+                 let gl_work_context = gl_priority_context(egl_instance, egl_display, egl_config, egl_context);
+-
+-                let create_image: CreateImageFn = mem::transmute(get_fn_ptr(CREATE_IMAGE_FN_STR));
+-                let destroy_image: DestroyImageFn =
+-                    mem::transmute(get_fn_ptr(DESTROY_IMAGE_FN_STR));
+-                let get_native_client_buffer: GetNativeClientBufferFn =
+-                    mem::transmute(get_fn_ptr(GET_NATIVE_CLIENT_BUFFER_FN_STR));
+-                let image_target_texture_2d: ImageTargetTexture2DFn =
+-                    mem::transmute(get_fn_ptr(IMAGE_TARGET_TEXTURE_2D_FN_STR));
+-
+-                (
+-                    egl_context,
+-                    gl_work_context,
+-                    gl_context,
+-                    dummy_surface,
+-                    create_image,
+-                    destroy_image,
+-                    get_native_client_buffer,
+-                    image_target_texture_2d,
+-                )
+-            })
++                Ok((egl_context, gl_work_context, gl_context, dummy_surface, native_buffer))
++            })?
+         };
+ 
+-        Self {
+-            _instance: instance,
+-            adapter,
+-            device,
+-            queue,
+-            egl_display,
+-            egl_config,
+-            egl_context,
+-            gl_work_context,
+-            gl_context,
+-            dummy_surface,
+-            create_image,
+-            destroy_image,
+-            get_native_client_buffer,
+-            image_target_texture_2d,
+-        }
++        Ok(Self {
++            _instance: instance, adapter, device, queue, egl_display, egl_config,
++            egl_context, gl_work_context, gl_context, dummy_surface, native_buffer,
++        })
+     }
+ 
+     #[cfg(windows)]
+-    pub fn new_gl() -> Self {
+-        unimplemented!()
++    pub fn try_new_gl() -> Result<Self> {
++        Err(anyhow!("GLES context is not implemented on Windows"))
+     }
+ 
+-    pub fn make_current(&self) {
++    pub fn try_make_current(&self) -> Result<()> {
+         #[cfg(not(windows))]
+         unsafe {
+             self.adapter.as_hal::<api::Gles, _, _>(|raw_adapter| {
+-                let egl_instance = raw_adapter
+-                    .unwrap()
+-                    .adapter_context()
+-                    .egl_instance()
+-                    .unwrap();
+-
+-                egl_instance
+-                    .make_current(
+-                        self.egl_display,
+-                        Some(self.dummy_surface),
+-                        Some(self.dummy_surface),
+-                        Some(self.gl_work_context.unwrap_or(self.egl_context)),
+-                    )
+-                    .unwrap();
+-            })
+-        };
++                let egl_instance = raw_adapter.ok_or_else(|| anyhow!("WGPU GLES adapter unavailable"))?
++                    .adapter_context().egl_instance().ok_or_else(|| anyhow!("EGL entry unavailable"))?;
++                egl_instance.make_current(
++                    self.egl_display, Some(self.dummy_surface), Some(self.dummy_surface),
++                    Some(self.gl_work_context.unwrap_or(self.egl_context)),
++                ).map_err(|err| anyhow!("eglMakeCurrent: {err:?}"))
++            })?;
++        }
++        Ok(())
++    }
++
++    pub fn make_current(&self) {
++        self.try_make_current().expect("Could not bind GLES context");
++    }
++
++    /// The renderer's wgpu texture wrappers must not outlive the XR swapchain.
++    pub fn finish_xr_work(&self) {
++        if let Err(err) = self.try_make_current() {
++            alvr_common::warn!("[P4PW_LIFE] cannot drain lost EGL context: {err}");
++            return;
++        }
++        self.device.poll(wgpu::Maintain::Wait);
++        if self.try_make_current().is_ok() {
++            unsafe { self.gl_context.finish() };
++        }
+     }
+ 
+     /// # Safety
+@@ -453,33 +431,41 @@ impl GraphicsContext {
+         buffer: *const c_void,
+         texture: gl::Texture,
+         render_cb: impl FnOnce(),
+-    ) {
++    ) -> bool {
+         const EGL_NATIVE_BUFFER_ANDROID: u32 = 0x3140;
++        let Some(interop) = &self.native_buffer else { return false; };
++        if buffer.is_null() { return false; }
++        let client_buffer = (interop.get_native_client_buffer)(buffer);
++        if client_buffer.is_null() { return false; }
++        let image = (interop.create_image)(
++            self.egl_display.as_ptr(), egl::NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID,
++            client_buffer, ptr::null(),
++        );
++        if image.is_null() { return false; }
++        self.gl_context.bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(texture));
++        (interop.image_target_texture_2d)(GL_TEXTURE_EXTERNAL_OES, image);
++        let valid = self.gl_context.get_error() == gl::NO_ERROR;
++        if valid { render_cb(); }
++        (interop.destroy_image)(self.egl_display.as_ptr(), image);
++        valid
++    }
++}
+ 
+-        if !buffer.is_null() {
+-            let client_buffer = (self.get_native_client_buffer)(buffer);
+-            check_error(&self.gl_context, "get_native_client_buffer");
+-
+-            let image = (self.create_image)(
+-                self.egl_display.as_ptr(),
+-                egl::NO_CONTEXT,
+-                EGL_NATIVE_BUFFER_ANDROID,
+-                client_buffer,
+-                ptr::null(),
+-            );
+-            check_error(&self.gl_context, "create_image");
+-
+-            self.gl_context
+-                .bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(texture));
+-            check_error(&self.gl_context, "bind texture OES");
+-
+-            (self.image_target_texture_2d)(GL_TEXTURE_EXTERNAL_OES, image);
+-            check_error(&self.gl_context, "image_target_texture_2d");
+-
+-            render_cb();
+-
+-            (self.destroy_image)(self.egl_display.as_ptr(), image);
+-            check_error(&self.gl_context, "destroy_image");
++impl Drop for GraphicsContext {
++    fn drop(&mut self) {
++        #[cfg(not(windows))]
++        unsafe {
++            self.adapter.as_hal::<api::Gles, _, _>(|raw| {
++                let Some(egl) = raw.and_then(|a| a.adapter_context().egl_instance()) else { return; };
++                // WGPU owns the display and primary context. Only destroy ALVR's
++                // pbuffer and optional shared context, on their owning thread.
++                let unbound = egl.make_current(self.egl_display, None, None, None);
++                let surface = egl.destroy_surface(self.egl_display, self.dummy_surface);
++                let shared = self.gl_work_context.take().map(|ctx| egl.destroy_context(self.egl_display, ctx));
++                if unbound.is_err() || surface.is_err() || shared.as_ref().is_some_and(|r| r.is_err()) {
++                    alvr_common::warn!("[P4PW_LIFE] EGL cleanup unbind={unbound:?} pbuffer={surface:?} shared={shared:?}");
++                }
++            });
+         }
+     }
+ }
+diff --git a/alvr/graphics/src/lobby.rs b/alvr/graphics/src/lobby.rs
+index 42edd29..2e0d5f9 100644
+--- a/alvr/graphics/src/lobby.rs
++++ b/alvr/graphics/src/lobby.rs
+@@ -17,7 +17,7 @@ use wgpu::{
+     RenderPass, RenderPassColorAttachment, RenderPassDescriptor, RenderPipeline,
+     RenderPipelineDescriptor, SamplerBindingType, SamplerDescriptor, ShaderModuleDescriptor,
+     ShaderStages, StoreOp, TexelCopyBufferLayout, TexelCopyTextureInfo, Texture, TextureAspect,
+-    TextureSampleType, TextureView, TextureViewDimension, VertexState,
++    TextureFormat, TextureSampleType, TextureView, TextureViewDimension, VertexState,
+ };
+ 
+ const TRANSFORM_CONST_SIZE: u32 = mem::size_of::<Mat4>() as u32;
+@@ -165,6 +165,7 @@ fn create_pipeline(
+     push_constants_len: u32,
+     shader: ShaderModuleDescriptor,
+     topology: PrimitiveTopology,
++    eye_format: TextureFormat,
+ ) -> RenderPipeline {
+     let shader_module = device.create_shader_module(shader);
+     device.create_render_pipeline(&RenderPipelineDescriptor {
+@@ -195,7 +196,7 @@ fn create_pipeline(
+             entry_point: None,
+             compilation_options: Default::default(),
+             targets: &[Some(ColorTargetState {
+-                format: SDR_FORMAT,
++                format: eye_format,
+                 blend: Some(BlendState {
+                     color: BlendComponent {
+                         src_factor: BlendFactor::SrcAlpha,
+@@ -237,6 +238,16 @@ impl LobbyRenderer {
+         view_resolution: UVec2,
+         swapchain_textures: [Vec<u32>; 2],
+         initial_hud_message: &str,
++    ) -> Self {
++        Self::new_with_format(context, view_resolution, swapchain_textures, initial_hud_message, SDR_FORMAT)
++    }
++
++    pub fn new_with_format(
++        context: Rc<GraphicsContext>,
++        view_resolution: UVec2,
++        swapchain_textures: [Vec<u32>; 2],
++        initial_hud_message: &str,
++        eye_format: TextureFormat,
+     ) -> Self {
+         let device = &context.device;
+ 
+@@ -272,6 +283,7 @@ impl LobbyRenderer {
+             QUAD_PUSH_CONTANTS_SIZE,
+             include_wgsl!("../resources/lobby_quad.wgsl"),
+             PrimitiveTopology::TriangleStrip,
++            eye_format,
+         );
+ 
+         let line_pipeline = create_pipeline(
+@@ -281,6 +293,7 @@ impl LobbyRenderer {
+             LINE_PUSH_CONTANTS_SIZE,
+             include_wgsl!("../resources/lobby_line.wgsl"),
+             PrimitiveTopology::LineList,
++            eye_format,
+         );
+ 
+         let bind_group = device.create_bind_group(&BindGroupDescriptor {
+@@ -307,8 +320,8 @@ impl LobbyRenderer {
+         });
+ 
+         let render_targets = [
+-            super::create_gl_swapchain(device, &swapchain_textures[0], view_resolution, SDR_FORMAT),
+-            super::create_gl_swapchain(device, &swapchain_textures[1], view_resolution, SDR_FORMAT),
++            super::create_gl_swapchain(device, &swapchain_textures[0], view_resolution, eye_format),
++            super::create_gl_swapchain(device, &swapchain_textures[1], view_resolution, eye_format),
+         ];
+ 
+         let this = Self {
+diff --git a/alvr/graphics/src/staging.rs b/alvr/graphics/src/staging.rs
+index ea5abe6..8ed78a6 100644
+--- a/alvr/graphics/src/staging.rs
++++ b/alvr/graphics/src/staging.rs
+@@ -203,7 +203,7 @@ impl StagingRenderer {
+     /// reused by a separate Vulkan queue once the copy finishes.
+     pub unsafe fn render(&self, hardware_buffer: *mut c_void, pyrowave: bool, pairs_444: bool,valid:Option<[f32;2]>) {
+         let gl = &self.context.gl_context;
+-        self.context.make_current();
++        if self.context.try_make_current().is_err() { return; }
+         let wait_for_copy = pyrowave;
+         let (program, view_idx_uloc) = if !present_ycbcr_layout(hardware_buffer, self.viewport_size.as_uvec2()) {
+             match &self.pyrowave_rgba {
+@@ -224,7 +224,7 @@ impl StagingRenderer {
+             return;
+         };
+ 
+-        self.context.render_ahardwarebuffer_using_texture(
++        let _ = self.context.render_ahardwarebuffer_using_texture(
+             hardware_buffer,
+             self.surface_texture,
+             || unsafe {
+@@ -262,7 +262,7 @@ impl StagingRenderer {
+ impl Drop for StagingRenderer {
+     fn drop(&mut self) {
+         let gl = &self.context.gl_context;
+-        self.context.make_current();
++        if self.context.try_make_current().is_err() { return; }
+ 
+         unsafe {
+             ck!(gl.delete_program(self.program));
+diff --git a/alvr/graphics/src/stream.rs b/alvr/graphics/src/stream.rs
+index 9d41a3c..b3e973a 100644
+--- a/alvr/graphics/src/stream.rs
++++ b/alvr/graphics/src/stream.rs
+@@ -473,7 +473,7 @@ impl StreamRenderer {
+     pub fn last_copy_was_direct(&self) -> bool { self.last_copy_direct.get() }
+     #[cfg(unix)]
+     pub fn wait_source_ready(&self, fd: std::os::fd::OwnedFd) -> bool {
+-        self.context.make_current();
++        if self.context.try_make_current().is_err() { return false; }
+         unsafe {
+             let mut state = self.ready_wait.borrow_mut();
+             state.get_or_insert_with(||super::native_ready::NativeReady::new(&self.context))
+@@ -501,6 +501,10 @@ impl StreamRenderer {
+         self.direct_eye_renderer.as_ref().is_some_and(|r| r.copy_pending())
+     }
+ 
++    pub fn finish_xr_work(&self) {
++        self.context.finish_xr_work();
++    }
++
+     pub fn drain_import_copy(&self) {
+         if let Some(renderer) = &self.direct_eye_renderer { renderer.drain_copy(); }
+     }
+diff --git a/alvr/system_info/src/android.rs b/alvr/system_info/src/android.rs
+index a3b16eb..253e3d7 100644
+--- a/alvr/system_info/src/android.rs
++++ b/alvr/system_info/src/android.rs
+@@ -72,16 +72,14 @@ pub fn try_get_permission(permission: &str) {
+ 
+ pub fn build_string(ty: &str) -> String {
+     let vm = vm();
+-    let mut env = vm.attach_current_thread().unwrap();
+-
+-    let jname = env
+-        .get_static_field("android/os/Build", ty, "Ljava/lang/String;")
+-        .unwrap()
+-        .l()
+-        .unwrap();
+-    let name_raw = env.get_string((&jname).into()).unwrap();
+-
+-    name_raw.to_string_lossy().as_ref().to_owned()
++    let Ok(mut env) = vm.attach_current_thread() else { return String::new(); };
++    let result = env.with_local_frame(4, |env| -> jni::errors::Result<String> {
++        let name = env.get_static_field("android/os/Build", ty, "Ljava/lang/String;")?.l()?.into();
++        let value = env.get_string(&name)?;
++        Ok(value.to_string_lossy().into_owned())
++    });
++    if result.is_err() { let _ = env.exception_clear(); }
++    result.unwrap_or_default()
+ }
+ 
+ pub fn device_name() -> String {
+@@ -209,65 +207,70 @@ pub fn set_wifi_lock(enabled: bool) {
+ 
+ pub fn get_battery_status() -> (f32, bool) {
+     let vm = vm();
+-    let mut env = vm.attach_current_thread().unwrap();
+-
+-    let intent_action_jstring = env
+-        .new_string("android.intent.action.BATTERY_CHANGED")
+-        .unwrap();
+-    let intent_filter = env
+-        .new_object(
+-            "android/content/IntentFilter",
+-            "(Ljava/lang/String;)V",
+-            &[(&intent_action_jstring).into()],
+-        )
+-        .unwrap();
+-    let battery_intent = env
+-        .call_method(
+-            unsafe { JObject::from_raw(context()) },
+-            "registerReceiver",
+-            "(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;)Landroid/content/Intent;",
+-            &[(&JObject::null()).into(), (&intent_filter).into()],
+-        )
+-        .unwrap()
+-        .l()
+-        .unwrap();
+-
+-    let level_jstring = env.new_string("level").unwrap();
+-    let level = env
+-        .call_method(
+-            &battery_intent,
+-            "getIntExtra",
+-            "(Ljava/lang/String;I)I",
+-            &[(&level_jstring).into(), (-1).into()],
+-        )
+-        .unwrap()
+-        .i()
+-        .unwrap();
+-    let scale_jstring = env.new_string("scale").unwrap();
+-    let scale = env
+-        .call_method(
+-            &battery_intent,
+-            "getIntExtra",
+-            "(Ljava/lang/String;I)I",
+-            &[(&scale_jstring).into(), (-1).into()],
+-        )
+-        .unwrap()
+-        .i()
+-        .unwrap();
++    let Ok(mut env) = vm.attach_current_thread() else { return (0.0, false); };
++    let result = env.with_local_frame(8, |env| -> jni::errors::Result<_> {
++        let action = env.new_string("android.intent.action.BATTERY_CHANGED")?;
++        let filter = env.new_object(
++            "android/content/IntentFilter", "(Ljava/lang/String;)V", &[(&action).into()],
++        )?;
++        let activity = unsafe { JObject::from_raw(context()) };
++        let intent = env.call_method(
++            &activity, "registerReceiver", "(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;)Landroid/content/Intent;",
++            &[(&JObject::null()).into(), (&filter).into()],
++        )?.l()?;
++        if intent.is_null() { return Ok((0.0, false)); }
++        let mut get = |key| {
++            let key = env.new_string(key)?;
++            env.call_method(&intent, "getIntExtra", "(Ljava/lang/String;I)I",
++                &[(&key).into(), (-1).into()])?.i()
++        };
++        let level = get("level")?;
++        let scale = get("scale")?;
++        Ok((if level >= 0 && scale > 0 { (level as f32 / scale as f32).clamp(0., 1.) } else { 0. }, get("plugged")? > 0))
++    });
++    if result.is_err() { let _ = env.exception_clear(); }
++    result.unwrap_or((0.0, false))
++}
+ 
+-    let plugged_jstring = env.new_string("plugged").unwrap();
+-    let plugged = env
+-        .call_method(
+-            &battery_intent,
+-            "getIntExtra",
+-            "(Ljava/lang/String;I)I",
+-            &[(&plugged_jstring).into(), (-1).into()],
+-        )
+-        .unwrap()
+-        .i()
+-        .unwrap();
++/// PICO owns the actual acquired lock, not a second WifiLock created at drop.
++pub struct WifiLock(jni::objects::GlobalRef);
++
++impl WifiLock {
++    pub fn acquire() -> jni::errors::Result<Self> {
++        let vm = vm();
++        let mut env = vm.attach_current_thread()?;
++        let result = env.with_local_frame(8, |env| {
++            let context = unsafe { JObject::from_raw(context()) };
++            let name = env.new_string("wifi")?;
++            let manager = env.call_method(
++                &context, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;",
++                &[(&name).into()],
++            )?.l()?;
++            let tag = env.new_string("alvr_wifi_lock")?;
++            let lock = env.call_method(
++                &manager, "createWifiLock", "(ILjava/lang/String;)Landroid/net/wifi/WifiManager$WifiLock;",
++                &[4.into(), (&tag).into()],
++            )?.l()?;
++            let lock = env.new_global_ref(lock)?;
++            env.call_method(lock.as_obj(), "setReferenceCounted", "(Z)V", &[false.into()])?;
++            env.call_method(lock.as_obj(), "acquire", "()V", &[])?;
++            Ok(Self(lock))
++        });
++        if result.is_err() { let _ = env.exception_clear(); }
++        result
++    }
++}
+ 
+-    (level as f32 / scale as f32, plugged > 0)
++impl Drop for WifiLock {
++    fn drop(&mut self) {
++        // This handle is dropped before android_main releases ndk_context.
++        if let Ok(mut env) = vm().attach_current_thread() {
++            if env.call_method(self.0.as_obj(), "release", "()V", &[]).is_err() {
++                let _ = env.exception_clear();
++                warn!("[P4PW_LIFE] Android Wi-Fi lock release failed");
++            }
++        }
++    }
+ }
+ 
+ /// Thermal status (Android PowerManager, 0 none .. 6 shutdown) and battery temperature in °C, for

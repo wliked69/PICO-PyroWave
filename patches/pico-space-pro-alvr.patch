@@ -2489,7 +2489,7 @@ index 0000000000000000000000000000000000000000..023bf98ee78a484b9549de3e33bd5540
 +    }
 +}
 diff --git a/alvr/client_openxr/Cargo.toml b/alvr/client_openxr/Cargo.toml
-index d9d9cf1e00309959aa02bab31454c848d7a1bcf8..0e47a84c36032ead6f5d1ba46d24d14b097d4d65 100644
+index d9d9cf1e00309959aa02bab31454c848d7a1bcf8..67f34f94db34b3fd7fd0a6cd21281c94bf111d10 100644
 --- a/alvr/client_openxr/Cargo.toml
 +++ b/alvr/client_openxr/Cargo.toml
 @@ -1,221 +1,113 @@
@@ -2594,7 +2594,8 @@ index d9d9cf1e00309959aa02bab31454c848d7a1bcf8..0e47a84c36032ead6f5d1ba46d24d14b
 +label = "PICO PyroWave"
  
  [package.metadata.android.application.activity]
- config_changes = "density|keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|uiMode"
+-config_changes = "density|keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|uiMode"
++config_changes = "mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|orientation|screenLayout|uiMode|screenSize|smallestScreenSize|density|layoutDirection|colorMode|fontScale"
 +exported = true
  launch_mode = "singleTask"
  orientation = "landscape"

@@ -3,6 +3,19 @@
 Prepared October 4, 2026, with dated updates below. Read [AGENTS.md](../AGENTS.md) first.
 Machine-specific state, raw captures, signing material and rollback snapshots stay outside this repo.
 
+## December 7: PICO NativeActivity launch and resume (client only)
+
+The old client started OpenXR before `InitWindow`, treated `EXITING` as session recreation,
+and joined its worker from the Android destroy path without signalling it. `STOPPING` could
+also block on an unlatched network disconnect while retaining the old stream. Normal exits
+now join and release everything before the next Activity; Home/return uses the same process
+and recreates presentation resources after READY. The APK stays compatible with streamer
+`77d807a`. The old manifest omitted `smallestScreenSize` and other configuration bits; that
+allows Android recreation, but the supplied trace does not show it caused the failure.
+Lobby 10 FPS was not isolated from the trace. Offline: 287 Python tests plus 112 subtests,
+pinned patch replay, and 299 Rust tests (two ignored). See
+[lifecycle audit and acceptance](PICO-ANDROID-LIFECYCLE.md).
+
 ## December 7: PICO Windows SteamVR restart (streamer only)
 
 The old ALVR process kept admitting headsets after a config-triggered restart, and the

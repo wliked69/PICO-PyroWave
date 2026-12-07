@@ -35,6 +35,11 @@ def check_metadata(path):
     app, queries = android["application"], android["queries"]
     artifacts.require(android["package"] == artifacts.PACKAGE and app["label"] == "PICO PyroWave", "wrong product")
     artifacts.require(android["build_targets"] == ["aarch64-linux-android"], "wrong target ABI")
+    activity = app["activity"]
+    artifacts.require(app["has_code"] and activity["exported"] and activity["launch_mode"] == "singleTask",
+                      "NativeActivity must be an exported singleTask with Java bridge code")
+    missing_configs = artifacts.ACTIVITY_CONFIG.keys() - set(activity["config_changes"].split("|"))
+    artifacts.require(not missing_configs, "missing NativeActivity config changes: " + ", ".join(sorted(missing_configs)))
     artifacts.require(not any(x in str(android).lower() for x in ("oculus", "com.yvr", "quest3pyrowave")),
                       "Quest/YVR in PICO metadata")
     meta = {m["name"]: m["value"] for m in app["meta_data"]}
