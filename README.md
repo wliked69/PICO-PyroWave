@@ -22,12 +22,14 @@ Vulkan handles wavelet decoding; ALVR supplies SteamVR integration, tracking, co
 
 </div>
 
-**PICO Space Pro:** the [Phase B Wi-Fi build](docs/PICO-PHASE-B.md) adds opt-in 90 Hz 4:4:4
-gaze steering, 500/650/800 Mbps IP budgets and optional LL4 protection and chroma pruning.
+**PICO Space Pro:** the [Phase B Wi-Fi build](docs/PICO-PHASE-B.md) adds 90 Hz 4:4:4 DFE
+profiles, 500/650/800 Mbps IP budgets and optional LL4 protection and chroma pruning.
 The [Phase A static references](docs/PICO-PHASE-A.md) remain available; 700 Mbps static is
 still the default. The optional [5K Dual-Projection Inset](docs/PICO-DUAL-INSET.md) adds a
 900 Mbps 4:4:4 Wi-Fi profile with a native-density moving crop and two standard OpenXR
-projections. The RX host probe is not headset or Wi-Fi performance acceptance.
+projections. With Android eye permission, Inset and DFE automatically share gaze with
+the connected private or link-local PC. Use a trusted LAN. Apply Off on the headset
+to stop sharing immediately. The RX host probe is not headset or Wi-Fi performance acceptance.
 The Quest measurements below do not apply to PICO.
 
 > [!IMPORTANT]

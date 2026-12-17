@@ -1,0 +1,1834 @@
+diff --git a/alvr/adb/src/windows_launcher.rs b/alvr/adb/src/windows_launcher.rs
+index 057b458db4253a7c044c8c1592cd29afd46199c9..41e4568edb6bbac828d152262e17ecb0676908d4 100644
+--- a/alvr/adb/src/windows_launcher.rs
++++ b/alvr/adb/src/windows_launcher.rs
+@@ -3,7 +3,7 @@
+ //! stdout alone does not restrict that list. This bootstrap needs no stdio.
+ use std::{ffi::OsStr, io, mem::size_of, os::windows::ffi::OsStrExt, ptr};
+ use windows_sys::Win32::{
+-    Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
++    Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT},
+     System::Threading::{CreateProcessW, GetExitCodeProcess, TerminateProcess,
+         WaitForSingleObject, CREATE_NO_WINDOW, PROCESS_INFORMATION, STARTUPINFOW},
+ };
+@@ -74,7 +74,7 @@ pub fn start_server(adb_path: &str) -> io::Result<()> {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+-    use windows_sys::Win32::{Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT},
++    use windows_sys::Win32::{Foundation::{GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT},
+         Security::SECURITY_ATTRIBUTES, System::Threading::{CreateEventW, SetEvent}};
+ 
+     #[test]
+diff --git a/alvr/client_core/src/connection.rs b/alvr/client_core/src/connection.rs
+index cd1ff85f993b8403c92f1bae82404a78a4f11aa5..9659b6b8aea2b890ada62cac8d50eb0a38c693f5 100644
+--- a/alvr/client_core/src/connection.rs
++++ b/alvr/client_core/src/connection.rs
+@@ -30,7 +30,10 @@ use alvr_sockets::{
+ use std::{
+     collections::VecDeque,
+     net::IpAddr,
+-    sync::{mpsc, Arc},
++    sync::{
++        atomic::{AtomicBool, Ordering},
++        mpsc, Arc,
++    },
+     thread,
+     time::{Duration, Instant},
+ };
+@@ -69,19 +72,12 @@ const MAX_UNREAD_PACKETS: usize = 10; // Applies per stream
+ 
+ pub type DecoderCallback = dyn FnMut(Duration, &[u8], Option<alvr_packets::pws2::FrameMeta>) -> bool + Send;
+ 
+-#[derive(Default)]
+-struct GazeConsent {
+-    pending_request: Option<u32>,
+-    approved_peer: Option<IpAddr>,
+-    active: bool,
+-}
+-
+ #[derive(Default)]
+ pub struct ConnectionContext {
+     pub pico_openxr: bool,
+-    pub pico_drained: std::sync::atomic::AtomicBool,
++    pub pico_drained: AtomicBool,
+     pub dfe_stream:Mutex<Option<alvr_packets::pws2::StreamV2>>,
+-    gaze: Mutex<GazeConsent>,
++    gaze_active: AtomicBool,
+     pub geometry:std::sync::atomic::AtomicU32,
+     pub acknowledged:std::sync::atomic::AtomicU32,    pub state: RwLock<ConnectionState>,
+     pub disconnected_notif: Condvar,
+@@ -106,61 +102,39 @@ pub struct ConnectionContext {
+ 
+ impl ConnectionContext {
+     pub fn new(pico_openxr: bool) -> Self {
+-        Self { pico_openxr, pico_drained: std::sync::atomic::AtomicBool::new(true), ..Self::default() }
++        Self { pico_openxr, pico_drained: AtomicBool::new(true), ..Self::default() }
+     }
+ 
+-    // Only an explicit Apply in the headset can arm the foreground permission
+-    // bridge. Windows selection and an old server ignoring the field cannot.
++    // Off is local and immediate. Neither On nor a late settings reply can
++    // re-arm the outgoing stream; only a new negotiation can do that.
+     pub fn menu_request(&self, request: &HeadsetSettingsRequest) {
+         let share = request.profile.as_deref()
+             .map(alvr_session::beta::is_pico_dfe_profile)
+             .or(request.pico_inset);
+-        let mut gaze = self.gaze.lock();
+-        gaze.pending_request = (share == Some(true)).then_some(request.request_id);
+         if share == Some(false) {
+-            *gaze = GazeConsent::default();
+-        }
+-    }
+-
+-    fn menu_ack(&self, peer: IpAddr, ack: HeadsetSettingsAck) {
+-        let mut gaze = self.gaze.lock();
+-        if gaze.pending_request == Some(ack.request_id) {
+-            gaze.pending_request = None;
+-            if ack.applied && ack.reconnect {
+-                // Do not post a dialog from the outgoing stream: its Drop
+-                // cancels outstanding foreground permission callbacks.
+-                gaze.approved_peer = Some(peer);
+-            }
++            self.gaze_active.store(false, Ordering::Release);
+         }
+-        *self.settings_ack.lock() = Some(ack);
+     }
+ 
++    // This arms the transport only. Android permission, foreground state
++    // and the acknowledged view are checked on the headset for each sample.
+     fn begin_video(&self, peer: IpAddr, stream: Option<alvr_packets::pws2::StreamV2>) {
+         let private = match peer {
+             IpAddr::V4(v) => v.is_private() || v.is_link_local(),
+             IpAddr::V6(v) => v.is_unique_local() || v.is_unicast_link_local(),
+         };
+-        let mut gaze = self.gaze.lock();
+-        if !private || stream.is_none() || gaze.approved_peer != Some(peer) {
+-            *gaze = GazeConsent::default();
+-        } else {
+-            gaze.active = true;
+-        }
++        self.gaze_active.store(private && stream.is_some(), Ordering::Release);
+         *self.dfe_stream.lock() = stream;
+     }
+ 
+     pub fn dfe_consent(&self) -> bool {
+-        self.gaze.lock().active
++        self.gaze_active.load(Ordering::Acquire)
+     }
+ 
+     /// Drop everything tied to the stream that just ended.
+     fn end_stream(&self) {
+-        *self.dfe_stream.lock()=None;
+-        {
+-            let mut gaze = self.gaze.lock();
+-            gaze.pending_request = None;
+-            gaze.active = false;
+-        }
++        self.gaze_active.store(false, Ordering::Release);
++        *self.dfe_stream.lock() = None;
+         *self.settings_ack.lock() = None;
+         self.acknowledged.store(0,std::sync::atomic::Ordering::Release);
+         *self.performance.write() = None;
+@@ -787,7 +761,7 @@ fn connection_pipeline(
+                             text.strip_prefix(alvr_packets::HEADSET_SETTINGS_ACK_PREFIX)
+                         {
+                             if let Ok(ack) = serde_json::from_str(json) {
+-                                ctx.menu_ack(server_ip, ack);
++                                *ctx.settings_ack.lock() = Some(ack);
+                             }
+                         }
+                     }
+@@ -910,59 +884,53 @@ mod tests {
+         })
+     }
+ 
+-    fn ack(request_id: u32, applied: bool, reconnect: bool) -> HeadsetSettingsAck {
+-        HeadsetSettingsAck { request_id, applied, reconnect, message: String::new() }
++    #[test]
++    fn cold_start_and_pc_toggle_only_arm_private_pws2() {
++        let mut dfe = inset_stream().unwrap();
++        dfe.geometry = alvr_packets::dfe::DfeGeometryV1::light(1, [3840; 2]).unwrap().into();
++        for (address, private) in [
++            ("192.168.1.1", true), ("10.0.0.1", true), ("172.16.0.1", true),
++            ("169.254.1.2", true), ("fd00::1", true), ("fe80::1", true),
++            ("203.0.113.1", false), ("2001:db8::1", false),
++            ("127.0.0.1", false), ("::1", false),
++        ] {
++            let peer = address.parse().unwrap();
++            for stream in [inset_stream(), Some(dfe)] {
++                let ctx = ConnectionContext::new(true);
++                ctx.begin_video(peer, stream);
++                assert_eq!(ctx.dfe_consent(), private);
++                ctx.end_stream();
++                assert!(!ctx.dfe_consent());
++                ctx.begin_video(peer, None);
++                assert!(!ctx.dfe_consent());
++                ctx.end_stream();
++                ctx.begin_video(peer, stream);
++                assert_eq!(ctx.dfe_consent(), private);
++            }
++        }
+     }
+ 
+     #[test]
+-    fn headset_on_and_inset_profile_arm_the_same_gaze_gate_after_reconnect() {
++    fn headset_off_or_static_profile_revokes_before_disconnect() {
+         let peer = IpAddr::from([192, 168, 1, 1]);
+-        for request in [
+-            HeadsetSettingsRequest { pico_inset: Some(true), ..Default::default() },
+-            HeadsetSettingsRequest { profile: Some(alvr_session::beta::PICO_WIFI_INSET.into()), ..Default::default() },
++        for off in [
++            HeadsetSettingsRequest { pico_inset: Some(false), ..Default::default() },
++            HeadsetSettingsRequest { profile: Some(alvr_session::beta::PICO_WIFI_444.into()), ..Default::default() },
+         ] {
+             let ctx = ConnectionContext::new(true);
+             ctx.begin_video(peer, inset_stream());
+-            assert!(!ctx.dfe_consent(), "PC selection is not consent");
+-            ctx.menu_request(&request);
+-            ctx.menu_ack(peer, ack(0, true, true));
+-            assert!(!ctx.dfe_consent(), "outgoing stream must not post the dialog");
+-            ctx.end_stream();
+-            ctx.begin_video(peer, inset_stream());
+-            assert!(ctx.dfe_consent());
+             ctx.menu_request(&HeadsetSettingsRequest { bitrate_mbps: Some(800), ..Default::default() });
+             assert!(ctx.dfe_consent());
+-            ctx.menu_request(&HeadsetSettingsRequest { pico_inset: Some(false), ..Default::default() });
+-            assert!(!ctx.dfe_consent(), "Off revokes even before the ack");
+-            ctx.end_stream();
+-            ctx.begin_video(peer, inset_stream());
++            ctx.menu_request(&off);
+             assert!(!ctx.dfe_consent());
+-        }
+-    }
+-
+-    #[test]
+-    fn gaze_needs_matching_applied_ack_private_peer_and_pws2() {
+-        let peer = IpAddr::from([192, 168, 1, 1]);
+-        let other = IpAddr::from([192, 168, 1, 2]);
+-        let public = IpAddr::from([203, 0, 113, 1]);
+-        for (sent, next, reply, video) in [
+-            (peer, peer, ack(0, false, false), inset_stream()),
+-            (peer, peer, ack(0, true, false), inset_stream()), // pre-toggle server
+-            (peer, peer, ack(1, true, true), inset_stream()),
+-            (peer, other, ack(0, true, true), inset_stream()),
+-            (public, public, ack(0, true, true), inset_stream()),
+-            (peer, peer, ack(0, true, true), None),
+-        ] {
+-            let ctx = ConnectionContext::new(true);
+-            ctx.begin_video(sent, None);
+             ctx.menu_request(&HeadsetSettingsRequest { pico_inset: Some(true), ..Default::default() });
+-            ctx.menu_ack(sent, reply);
++            assert!(!ctx.dfe_consent());
+             ctx.end_stream();
+-            ctx.begin_video(next, video);
++            ctx.begin_video(peer, None);
+             assert!(!ctx.dfe_consent());
+             ctx.end_stream();
+             ctx.begin_video(peer, inset_stream());
+-            assert!(!ctx.dfe_consent());
++            assert!(ctx.dfe_consent());
+         }
+     }
+ 
+diff --git a/alvr/client_core/src/lib.rs b/alvr/client_core/src/lib.rs
+index f8d94240df477274ea98301c4e8ec8b69af04221..be3df0d3bf124b548922821745b5d8a3f36fd1bd 100644
+--- a/alvr/client_core/src/lib.rs
++++ b/alvr/client_core/src/lib.rs
+@@ -112,6 +112,16 @@ fn head_pose_for_frame(queue: &VecDeque<(Duration, DeviceMotion)>, timestamp: Du
+     found.map(|(_, pose)| pose)
+ }
+ 
++/// Result at the tracking socket, not an acknowledgement from the PC.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum GazeDelivery {
++    NoSample,
++    NoConsent,
++    ViewUnacked,
++    SendErr,
++    Sent,
++}
++
+ pub struct ClientCoreContext {
+     capabilities: Arc<RwLock<ClientCapabilities>>,
+     lifecycle_state: Arc<RwLock<LifecycleState>>,
+@@ -299,8 +309,8 @@ impl ClientCoreContext {
+         &self,
+         request: alvr_session::headset_settings::HeadsetSettingsRequest,
+     ) -> bool {
++        self.connection_context.menu_request(&request);
+         if let Some(sender) = &mut *self.connection_context.control_sender.lock() {
+-            self.connection_context.menu_request(&request);
+             sender
+                 .send(&alvr_packets::encode_reserved_client_control_packet(
+                     &ReservedClientControlPacket::HeadsetSettings(request),
+@@ -384,7 +394,7 @@ impl ClientCoreContext {
+         Some(id)
+     }
+     pub fn send_tracking(&self, poll_timestamp:Duration,device_motions:Vec<(u64,DeviceMotion)>,hand_skeletons:[Option<[Pose;26]>;2],face_data:FaceData){
+-        self.send_tracking_v2(poll_timestamp,device_motions,hand_skeletons,face_data,None)
++        self.send_tracking_v2(poll_timestamp,device_motions,hand_skeletons,face_data,None);
+     }
+     pub fn send_tracking_v2(
+         &self,
+@@ -392,8 +402,8 @@ impl ClientCoreContext {
+         mut device_motions: Vec<(u64, DeviceMotion)>,
+         hand_skeletons: [Option<[Pose; 26]>; 2],
+         face_data: FaceData,
+-        sample:Option<alvr_packets::dfe::DfeGazeSampleV1>,
+-    ) {
++        sample: Option<alvr_packets::dfe::DfeGazeSampleV1>,
++    ) -> GazeDelivery {
+         dbg_client_core!("send_tracking");
+ 
+         let max_prediction = *self.connection_context.max_prediction.read();
+@@ -466,21 +476,41 @@ impl ClientCoreContext {
+             }
+         }
+ 
++        let mut delivery = GazeDelivery::NoSample;
+         if let Some(sender) = &mut *self.connection_context.tracking_sender.lock() {
+-            sender
++            // Off or recenter can race a successful XR locate. Still send
++            // head/controllers, but never report a filtered sample as sent.
++            let dfe = match sample {
++                Some(_) if !self.dfe_consent() => {
++                    delivery = GazeDelivery::NoConsent;
++                    None
++                }
++                Some(s) if self.dfe_view_id() != s.space_epoch => {
++                    delivery = GazeDelivery::ViewUnacked;
++                    None
++                }
++                other => other,
++            };
++            let sent = sender
+                 .send_header(&Tracking {
+-                    dfe:sample.filter(|s| self.dfe_consent() && self.dfe_view_id()==s.space_epoch),
++                    dfe,
+                     target_timestamp: reported_timestamp,
+                     device_motions,
+                     hand_skeletons,
+                     face_data,
+                 })
+-                .ok();
++                .is_ok();
++            if dfe.is_some() {
++                delivery = if sent { GazeDelivery::Sent } else { GazeDelivery::SendErr };
++            }
+ 
+             if let Some(stats) = &mut *self.connection_context.statistics_manager.lock() {
+                 stats.report_input_acquired(reported_timestamp);
+             }
++        } else if sample.is_some() {
++            delivery = GazeDelivery::SendErr;
+         }
++        delivery
+     }
+ 
+     pub fn get_total_prediction_offset(&self) -> Duration {
+diff --git a/alvr/client_core/src/performance.rs b/alvr/client_core/src/performance.rs
+index 30f6c79cec9e80501fe4fff4f5d2ea7c13c2d888..c07f57242712ca8965624c71c3f74a80ab70bdb4 100644
+--- a/alvr/client_core/src/performance.rs
++++ b/alvr/client_core/src/performance.rs
+@@ -276,8 +276,7 @@ pub struct SettingsMenu {
+     pyrowave: bool,
+     pws2: bool,
+     running_inset: bool,
+-    // Explicit direction, not just a difference from the PC setting: reapplying
+-    // On is the headset opt-in when Windows already selected Inset.
++    // Explicit direction: Off also switches an active PDF1 profile to Static.
+     inset_edit: Option<bool>,
+     next_request_id: u32,
+     pub pending: Option<(u32, Instant)>,
+@@ -621,8 +620,8 @@ impl SettingsMenu {
+                          together; Quality 120 is the best over USB."
+                     .into(),
+             },
+-            MenuRow::PicoInset => "Left: pure single layer. Right: On, even if already set on PC.\n\
+-                                   Apply On to share gaze with this PC on trusted Wi-Fi."
++            MenuRow::PicoInset => "Right: auto gaze on private LAN with Android eye permission.\n\
++                                   Left: pure single layer. Apply Off to stop sharing now."
+                 .into(),
+             MenuRow::Refresh => "Higher is smoother with lower latency, but each frame gets fewer\n\
+                                  bits and less decode time. 120 Hz is the best balance."
+@@ -648,12 +647,12 @@ impl SettingsMenu {
+                                  both thumbsticks also cycles it."
+                 .into(),
+             MenuRow::Apply if self.inset_edit == Some(true) => {
+-                "Enable dual projection at 90 Hz and share gaze with this PC.\n\
+-                 Allow eye tracking on the headset. SteamVR may restart.".into()
++                "Dual projection at 90 Hz. SteamVR may restart.\n\
++                 Auto gaze on private LAN with Android eye permission.".into()
+             }
+             MenuRow::Apply if self.inset_edit == Some(false) => {
+-                "Pure single layer without DFE or FFR. Unsafe stream sizes\n\
+-                 return to 3840 x 3840 per eye. SteamVR may restart.".into()
++                "Stop sharing gaze now. Pure single layer, no DFE or FFR.\n\
++                 Unsafe sizes return to 3840 x 3840. SteamVR may restart.".into()
+             }
+             MenuRow::Apply if self.pws2 => {
+                 "Saves on the PC and reconnects the stream. A profile can\n\
+@@ -891,7 +890,7 @@ mod tests {
+     const B: MenuInput = MenuInput { vertical: 0, horizontal: 0, confirm: false, back: true };
+ 
+     #[test]
+-    fn only_swan_adds_a_direct_inset_choice_and_can_reapply_windows_on() {
++    fn only_swan_adds_an_explicit_inset_choice_in_both_directions() {
+         let new = || SettingsMenu::new(values(), &[90., 120.], OverlayMode::Compact, true);
+         assert!(!new().rows.contains(&MenuRow::PicoInset));
+         for (running, on) in [(false, true), (true, false), (true, true), (false, false)] {
+@@ -899,7 +898,7 @@ mod tests {
+             press(&mut menu, DOWN);
+             assert_eq!(menu.selected_row(), MenuRow::PicoInset);
+             assert_eq!(menu.lines()[1].value, if running { "On" } else { "Off" });
+-            assert!(menu.help().contains("share gaze"));
++            assert!(menu.help().contains("auto gaze on private LAN"));
+             assert!(!menu.has_changes());
+             assert_eq!(menu.request().pico_inset, None);
+             for _ in 0..2 {
+@@ -909,7 +908,8 @@ mod tests {
+             assert_eq!(menu.lines()[1].value, if on { "On" } else { "Off" });
+             press(&mut menu, A);
+             assert_eq!(menu.selected_row(), MenuRow::Apply);
+-            assert_eq!(menu.help().contains("share gaze"), on);
++            assert_eq!(menu.help().contains("Android eye permission"), on);
++            assert_eq!(menu.help().contains("Stop sharing gaze now"), !on);
+             let MenuAction::Apply(req) = press(&mut menu, A) else { panic!("no request") };
+             assert_eq!(req, HeadsetSettingsRequest {
+                 request_id: 2, pico_inset: Some(on), ..Default::default()
+diff --git a/alvr/client_core/src/video_decoder/mod.rs b/alvr/client_core/src/video_decoder/mod.rs
+index dd2d48d2f54eb74228800de0619be1df2821bbb4..c566cc6df525dfee712e890d247cd9d9a101039d 100644
+--- a/alvr/client_core/src/video_decoder/mod.rs
++++ b/alvr/client_core/src/video_decoder/mod.rs
+@@ -501,6 +501,7 @@ pub fn set_pyrowave_refresh_hz(hz: f32) {
+     PYROWAVE_REFRESH_HZ_BITS.store(hz.to_bits(), std::sync::atomic::Ordering::Relaxed);
+ }
+ 
++#[cfg(target_os = "android")]
+ pub(crate) fn pyrowave_refresh_hz() -> f32 {
+     f32::from_bits(PYROWAVE_REFRESH_HZ_BITS.load(std::sync::atomic::Ordering::Relaxed))
+ }
+@@ -589,7 +590,6 @@ pub struct VideoDecoderSink {
+ 
+ impl VideoDecoderSink {
+     // returns true if frame has been successfully enqueued
+-    #[allow(unused_variables)]
+     pub fn push_nal(&mut self, timestamp: Duration, nal: &[u8]) -> bool {self.push_frame(timestamp,nal,None)}
+     pub fn push_frame(&mut self,timestamp:Duration,nal:&[u8],meta:Option<alvr_packets::pws2::FrameMeta>)->bool {
+         #[cfg(target_os = "android")]
+@@ -601,7 +601,10 @@ impl VideoDecoderSink {
+             alvr_common::show_err(result).unwrap_or(false)
+         }
+         #[cfg(not(target_os = "android"))]
+-        false
++        {
++            let _ = (timestamp, nal, meta);
++            false
++        }
+     }
+ }
+ 
+diff --git a/alvr/client_openxr/src/graphics.rs b/alvr/client_openxr/src/graphics.rs
+index 7c280c2386e6b358fbf7206709f5b852ce83375f..8cc7b5a417607f22c13d312cec57f1b6409130ae 100644
+--- a/alvr/client_openxr/src/graphics.rs
++++ b/alvr/client_openxr/src/graphics.rs
+@@ -250,7 +250,7 @@ impl<'a> ProjectionLayerBuilder<'a> {
+         }
+     }
+ 
+-    pub fn build(&self) -> xr::CompositionLayerProjection<xr::OpenGlEs> {
++    pub fn build(&self) -> xr::CompositionLayerProjection<'_, xr::OpenGlEs> {
+         let mut flags = xr::CompositionLayerFlags::EMPTY;
+ 
+         if let Some(alpha) = &self.alpha {
+diff --git a/alvr/client_openxr/src/interaction.rs b/alvr/client_openxr/src/interaction.rs
+index 49a57f4baef98ec853421a8501819b58f89a89f4..8d2ccd62683106e14752ece611f65c4d613bc948 100644
+--- a/alvr/client_openxr/src/interaction.rs
++++ b/alvr/client_openxr/src/interaction.rs
+@@ -321,10 +321,11 @@ impl InteractionContext {
+         // extensions function pointers are available even if the feature is not supported by the
+         // hardware. The full checks are done in supports_eye_gaze_interaction. This is required
+         // to avoid a crash when requesting the EYE_TRACKING permission.
+-        let combined_eyes_action = if !platform.is_quest()
++        let ext_enabled = xr_instance.exts().ext_eye_gaze_interaction.is_some();
++        let supports_prop = !platform.is_quest()
+             && !platform.is_vive()
+-            && extra_extensions::supports_eye_gaze_interaction(&xr_session, xr_system)
+-        {
++            && extra_extensions::supports_eye_gaze_interaction(&xr_session, xr_system);
++        let combined_eyes_action = if supports_prop {
+             // todo: research Pico Neo 3 Pro Eye platform detection
+             #[cfg(target_os = "android")]
+             if matches!(
+@@ -344,19 +345,16 @@ impl InteractionContext {
+                 alvr_system_info::try_get_permission("android.permission.EYE_TRACKING_FINE")
+             }
+ 
+-            action_set.create_action("combined_eye_gaze", "Combined eye gaze", &[]).ok().and_then(|action|{
+-                let gaze=binding(&action,"/user/eyes_ext/input/gaze_ext/pose")?;
+-                suggest("/interaction_profiles/ext/eye_gaze_interaction",&[gaze]).then_some(action)
+-            })
++            action_set.create_action("combined_eye_gaze", "Combined eye gaze", &[]).ok()
+         } else {
+             None
+         };
++        let action_created = combined_eyes_action.is_some();
++        let profile_suggested = combined_eyes_action.as_ref()
++            .and_then(|action| binding(action, "/user/eyes_ext/input/gaze_ext/pose"))
++            .is_some_and(|gaze| suggest("/interaction_profiles/ext/eye_gaze_interaction", &[gaze]));
+ 
+-        xr_session.attach_action_sets(&[&action_set])?;
+-
+-        // Built before xr_session is moved into the returned struct below.
+-        let eye_tracker_android = (platform != Platform::PicoSpacePro)
+-            .then(|| extra_extensions::EyeTrackerAndroid::new(&xr_session, xr_system)).flatten();
++        let attached = xr_session.attach_action_sets(&[&action_set]);
+ 
+         // The gaze action space is created *after* attach, like the grip spaces below.
+         //
+@@ -366,10 +364,21 @@ impl InteractionContext {
+         // CheekyFoveatedDLSS#31 on Virtual Desktop, so it is not specific to Android XR.
+         // Nothing else in this function created a space before attaching, which is what made
+         // the gaze one look out of place to begin with.
+-        let combined_eyes_source = combined_eyes_action.and_then(|action| {
+-            let space = action.create_space(xr_session.clone(),xr::Path::NULL,xr::Posef::IDENTITY).ok()?;
+-            Some((action, space))
+-        });
++        let combined_eyes_source = combined_eyes_action
++            .filter(|_| profile_suggested && attached.is_ok())
++            .and_then(|action| {
++                let space = action.create_space(xr_session.clone(), xr::Path::NULL, xr::Posef::IDENTITY).ok()?;
++                Some((action, space))
++            });
++        if platform == Platform::PicoSpacePro {
++            let space_created = combined_eyes_source.is_some();
++            alvr_common::error!(
++                "[P4PW_GAZE_INIT] ext_enabled={ext_enabled} supports_prop={supports_prop} action_created={action_created} profile_suggested={profile_suggested} space_created={space_created}"
++            );
++        }
++        attached?;
++        let eye_tracker_android = (platform != Platform::PicoSpacePro)
++            .then(|| extra_extensions::EyeTrackerAndroid::new(&xr_session, xr_system)).flatten();
+ 
+         let left_grip_space = left_grip_action
+             .create_space(xr_session.clone(), xr::Path::NULL, xr::Posef::IDENTITY)?;
+diff --git a/alvr/client_openxr/src/lifecycle.rs b/alvr/client_openxr/src/lifecycle.rs
+index 2a06ab5f68119054d7bf44796503f1e11e0868fd..8f15188dcb5dcb200483155c5a963c9c83951ab2 100644
+--- a/alvr/client_openxr/src/lifecycle.rs
++++ b/alvr/client_openxr/src/lifecycle.rs
+@@ -11,6 +11,7 @@ const DESTROYED: u64 = 4;
+ const GENERATION_STEP: u64 = 8;
+ pub const IDLE_POLL: Duration = Duration::from_millis(12);
+ pub const XR_EXIT_GRACE: Duration = Duration::from_millis(350);
++#[cfg(target_os = "android")]
+ pub const ANDROID_DESTROY_GRACE: Duration = Duration::from_secs(4);
+ pub const FOREGROUND_STALL_GRACE: Duration = Duration::from_secs(8);
+ 
+@@ -275,6 +276,19 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn android_stop_revokes_readiness_even_with_the_window_still_present() {
++        let activity = ActivitySignals::default();
++        activity.update(AndroidEvent::Window);
++        activity.update(AndroidEvent::Resume);
++        assert!(activity.snapshot().resumed());
++        activity.progress();
++        assert_eq!(activity.heartbeat(), 1);
++        activity.update(AndroidEvent::Stop);
++        assert!(!activity.snapshot().resumed());
++        assert!(!activity.snapshot().ready());
++    }
++
+     #[test]
+     fn stop_survives_quick_window_replacement_and_never_begins_twice() {
+         let activity = ActivitySignals::default();
+diff --git a/alvr/client_openxr/src/performance.rs b/alvr/client_openxr/src/performance.rs
+index 4636cffff8958f00a930c7eaba8fc8366ab0cf5a..34b4394efc9c5436b8b195fdc2b0612770ce5deb 100644
+--- a/alvr/client_openxr/src/performance.rs
++++ b/alvr/client_openxr/src/performance.rs
+@@ -1,4 +1,5 @@
+ use crate::interaction::{ButtonAction, InteractionContext};
++use crate::stream::{gaze_summary, GazeSummary};
+ use alvr_client_core::{
+     performance::{
+         budget_health, fps_health, latency_health, metric, overlay_visibility,
+@@ -133,6 +134,29 @@ struct StreamInfo {
+     profile: Option<String>,
+ }
+ 
++impl StreamInfo {
++    fn gaze_tile(&self) -> Option<Tile> {
++        (self.pws2_cap_mbps.is_some() || self.pico_inset).then(|| {
++            let (value, tone) = gaze_label(gaze_summary());
++            Tile {
++                label: "Gaze".into(),
++                value: value.into(),
++                unit: String::new(),
++                tone,
++            }
++        })
++    }
++}
++
++fn gaze_label(state: GazeSummary) -> (&'static str, Tone) {
++    match state {
++        GazeSummary::Active => ("Active", Tone::Good),
++        GazeSummary::NoPermission => ("No perm", Tone::Bad),
++        GazeSummary::NoTracking => ("No track", Tone::Warn),
++        GazeSummary::Inactive | GazeSummary::Fallback => ("Center", Tone::Neutral),
++    }
++}
++
+ #[derive(Default)]
+ struct MenuButtons {
+     confirm: bool,
+@@ -215,6 +239,7 @@ impl PerformanceOverlay {
+     }
+ 
+     pub fn set_stream(&mut self, config: &StreamConfig, refresh_rates: &[f32], recommended: UVec2) {
++        self.invalidate_stats();
+         let v = &config.settings.video;
+         let n = &config.negotiated_config;
+         let pyrowave = v.preferred_codec == CodecType::PyroWave;
+@@ -263,7 +288,15 @@ impl PerformanceOverlay {
+         self.next_update = Instant::now();
+     }
+ 
++    // A completed PWS2 raster must not show a stale Gaze tile on Static.
++    fn invalidate_stats(&mut self) {
++        self.rasterizer.invalidate();
++        self.strip.shown = Shown::Nothing;
++        self.panel.shown = Shown::Nothing;
++    }
++
+     pub fn disconnected(&mut self) {
++        self.invalidate_stats();
+         self.stream = None;
+         self.close_menu();
+         self.next_update = Instant::now();
+@@ -437,6 +470,10 @@ impl PerformanceOverlay {
+                             menu.pending = None;
+                             menu.status = "Not connected to the PC".into();
+                         }
++                        if !core.dfe_consent() {
++                            // Invalidate a queued eye prompt on Off as well as stopping packets.
++                            crate::pico_eye::cancel();
++                        }
+                     }
+                 }
+             }
+@@ -552,6 +589,12 @@ impl PerformanceOverlay {
+     }
+ 
+     fn strip_tiles(&self, data: Option<&PerformanceSnapshot>) -> Vec<Tile> {
++        let mut tiles = self.strip_metrics(data);
++        tiles.extend(self.stream.as_ref().and_then(StreamInfo::gaze_tile));
++        tiles
++    }
++
++    fn strip_metrics(&self, data: Option<&PerformanceSnapshot>) -> Vec<Tile> {
+         let Some(s) = data else {
+             return vec![Tile {
+                 label: String::new(),
+@@ -592,6 +635,8 @@ impl PerformanceOverlay {
+     }
+ 
+     fn stats_view(&self, data: Option<&PerformanceSnapshot>) -> StatsView {
++        // This row is local. Keep it visible even while the PC snapshot is missing.
++        let status = self.stream.as_ref().and_then(StreamInfo::gaze_tile);
+         let refresh = self.refresh_hz();
+         let subtitle = self
+             .stream
+@@ -602,6 +647,7 @@ impl PerformanceOverlay {
+             return StatsView {
+                 title: "Quest3 PyroWave".into(),
+                 subtitle: format!("{subtitle}  |  waiting for fresh statistics"),
++                status,
+                 tiles: vec![],
+                 history: self.history.iter().copied().collect(),
+                 history_target: refresh,
+@@ -698,6 +744,7 @@ impl PerformanceOverlay {
+         StatsView {
+             title: "Quest3 PyroWave".into(),
+             subtitle,
++            status,
+             tiles,
+             history: self.history.iter().copied().collect(),
+             history_target: refresh,
+@@ -752,6 +799,27 @@ impl PerformanceOverlay {
+     }
+ }
+ 
++#[cfg(test)]
++mod gaze_overlay_tests {
++    use super::*;
++
++    #[test]
++    fn both_pws2_modes_but_not_static_have_a_gaze_indicator() {
++        let mut info = StreamInfo::default();
++        assert!(info.gaze_tile().is_none());
++        info.pws2_cap_mbps = Some(800);
++        assert_eq!(info.gaze_tile().unwrap().label, "Gaze");
++        info.pico_inset = true;
++        assert_eq!(info.gaze_tile().unwrap().label, "Gaze");
++        assert_eq!(gaze_label(GazeSummary::Active), ("Active", Tone::Good));
++        assert_eq!(gaze_label(GazeSummary::NoPermission), ("No perm", Tone::Bad));
++        assert_eq!(gaze_label(GazeSummary::NoTracking), ("No track", Tone::Warn));
++        for state in [GazeSummary::Inactive, GazeSummary::Fallback] {
++            assert_eq!(gaze_label(state), ("Center", Tone::Neutral));
++        }
++    }
++}
++
+ fn menu_view(menu: &SettingsMenu) -> MenuView {
+     MenuView {
+         title: "Stream settings".into(),
+diff --git a/alvr/client_openxr/src/pico_eye.rs b/alvr/client_openxr/src/pico_eye.rs
+index 8e28dea7a0d6d998c17334c2aa05d6efed299b2d..8429b85d744bf4490953a159826d52bf94428698 100644
+--- a/alvr/client_openxr/src/pico_eye.rs
++++ b/alvr/client_openxr/src/pico_eye.rs
+@@ -1,9 +1,10 @@
+-//! This latch belongs to the foreground activity, not the server setting. No request on reconnect.
++//! Transport eligibility is per stream. The one-shot prompt belongs to the Activity.
+ use std::sync::atomic::{
+-    AtomicBool, AtomicU32,
++    AtomicBool, AtomicU32, AtomicU64,
+     Ordering::{Acquire, Release},
+ };
+ pub static GENERATION: AtomicU32 = AtomicU32::new(1);
++static ACTIVITY: AtomicU64 = AtomicU64::new(0);
+ static FOCUSED: AtomicBool = AtomicBool::new(false);
+ static RESUMED: AtomicBool = AtomicBool::new(false);
+ static EXPLICIT: AtomicBool = AtomicBool::new(false);
+@@ -19,35 +20,87 @@ pub fn focus(v: bool) {
+         cancel()
+     }
+ }
++#[cfg(target_os = "android")]
+ pub fn resumed(v: bool) {
+     RESUMED.store(v, Release);
+     if !v {
+         cancel()
+     }
+ }
+-pub fn foreground() -> bool {
+-    FOCUSED.load(Acquire) && RESUMED.load(Acquire) && EXPLICIT.load(Acquire)
++#[derive(Copy, Clone, Debug, PartialEq, Eq)]
++pub enum EyeGateReason {
++    NoConsent,
++    NotFocused,
++    NotResumed,
++    NoActivity,
++    PermRequesting,
++    PermDenied,
++    PermWaitingFocus,
++    PermJniError,
++}
++
++pub struct EyeGate {
++    /// Ok only for a foreground Activity with Android permission.
++    pub access: Result<(), EyeGateReason>,
++    pub window_focus: bool,
++}
++
++fn check_foreground(active: u64, focused: bool, resumed: bool, explicit: bool) -> Result<(), EyeGateReason> {
++    use EyeGateReason::*;
++    if active == 0 {
++        Err(NoActivity)
++    } else if !resumed {
++        Err(NotResumed)
++    } else if !focused {
++        Err(NotFocused)
++    } else if !explicit {
++        Err(NoConsent)
++    } else {
++        Ok(())
++    }
+ }
++
++pub fn foreground() -> Result<(), EyeGateReason> {
++    check_foreground(ACTIVITY.load(Acquire), FOCUSED.load(Acquire),
++        RESUMED.load(Acquire), EXPLICIT.load(Acquire))
++}
++
++#[cfg(any(target_os = "android", test))]
+ #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+-pub enum EyePermission {
++enum EyePermission {
+     Unknown,
++    WaitingWindowFocus,
+     Requesting,
+     Granted,
+     Denied,
++    JniError,
+ }
++#[cfg(any(target_os = "android", test))]
+ impl EyePermission {
+-    fn update(&mut self, granted: bool, answered: bool) -> bool {
+-        if granted {
+-            *self = Self::Granted;
+-            false
+-        } else if *self == Self::Unknown {
+-            *self = Self::Requesting;
+-            true
+-        } else if *self == Self::Requesting && !answered {
+-            false
+-        } else {
+-            *self = Self::Denied;
+-            false
++    // Window focus is needed for a dialog, NOT for reads in a focused XR
++    // container. Waiting must not consume the one prompt for this Activity.
++    fn update(&mut self, granted: bool, window_focus: bool, answered: bool) -> bool {
++        use EyePermission::*;
++        let before = *self;
++        *self = match before {
++            _ if granted => Granted,
++            Unknown | WaitingWindowFocus if !window_focus => WaitingWindowFocus,
++            Unknown | WaitingWindowFocus => Requesting,
++            Requesting if !answered => Requesting,
++            JniError => JniError,
++            Requesting | Granted | Denied => Denied,
++        };
++        *self == Requesting && before != Requesting
++    }
++
++    fn access(self) -> Result<(), EyeGateReason> {
++        use EyeGateReason::*;
++        match self {
++            Self::Granted => Ok(()),
++            Self::Unknown | Self::WaitingWindowFocus => Err(PermWaitingFocus),
++            Self::Requesting => Err(PermRequesting),
++            Self::Denied => Err(PermDenied),
++            Self::JniError => Err(PermJniError),
+         }
+     }
+ }
+@@ -60,10 +113,9 @@ fn callback_allowed(active: u64, owner: u64, focused: bool, resumed: bool, expli
+ mod android {
+     use super::*;
+     use jni::{objects::{JClass, JObject}, sys::{jboolean, jlong}, JNIEnv};
+-    use std::{sync::{atomic::AtomicU64, Mutex}, time::Instant};
++    use std::{sync::Mutex, time::Instant};
+ 
+     static NEXT: AtomicU64 = AtomicU64::new(0);
+-    static ACTIVITY: AtomicU64 = AtomicU64::new(0);
+     static MIC_ATTEMPTED: AtomicBool = AtomicBool::new(false);
+     static MIC_CHECKED: Mutex<Option<Instant>> = Mutex::new(None);
+     static STATE: Mutex<(EyePermission, u32, Option<Instant>)> =
+@@ -139,44 +191,72 @@ mod android {
+         };
+     }
+ 
+-    pub fn allowed(explicit: bool) -> bool {
+-        EXPLICIT.store(explicit, Release);
+-        if !foreground() || ACTIVITY.load(Acquire) == 0 { return false; }
++    pub(super) fn check_permission(window_focus: &mut bool) -> Result<(), EyeGateReason> {
++        use EyeGateReason::PermJniError;
+         let vm = alvr_system_info::vm();
+-        let Ok(mut env) = vm.attach_current_thread() else { return false; };
+-        let result = env.with_local_frame(12, |env| -> jni::errors::Result<bool> {
++        // This native input thread polls several times per frame. Attach once;
++        // jni-rs detaches on thread exit and each poll has its own local frame.
++        let mut env = vm.attach_current_thread_permanently().map_err(|_| PermJniError)?;
++        let result = env.with_local_frame(12, |env| -> jni::errors::Result<EyePermission> {
+             let activity = unsafe { JObject::from_raw(alvr_system_info::context()) };
+-            if !env.call_method(&activity, "hasWindowFocus", "()Z", &[])?.z()? { return Ok(false); }
+             let perm = env.new_string("com.picovr.permission.EYE_TRACKING")?;
+             let granted = env.call_method(&activity, "checkSelfPermission", "(Ljava/lang/String;)I",
+                 &[(&perm).into()])?.i()? == 0;
+-            let request = {
++            *window_focus = env.call_method(&activity, "hasWindowFocus", "()Z", &[])?.z()?;
++            let (prev, current, request) = {
+                 let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+                 let (s, focus_id, posted) = &mut *state;
+                 let serial = FOCUS_SERIAL.load(Acquire);
+                 let answered = serial != *focus_id || posted.is_some_and(|t| t.elapsed().as_secs() >= 10);
+                 let prev = *s;
+-                let request = s.update(granted, answered);
++                let request = s.update(granted, *window_focus, answered);
+                 if request {
++                    if foreground().is_err() {
++                        // Lost focus during JNI: don't spend the one prompt.
++                        *s = prev;
++                        return Ok(prev);
++                    }
+                     *focus_id = serial;
+                     *posted = Some(Instant::now());
+                 }
+-                if prev != *s { alvr_common::info!("[P4PW_PERM] state={:?}", *s); }
+-                request
++                (prev, *s, request)
+             };
+-            if request { post_permission(env, &activity, "request")?; }
+-            Ok(granted && foreground())
++            if prev != current {
++                alvr_common::error!("[P4PW_PERM] state={current:?}");
++            }
++            if request && post_permission(env, &activity, "request").is_err() {
++                let _ = env.exception_clear();
++                STATE.lock().unwrap_or_else(|e| e.into_inner()).0 = EyePermission::JniError;
++                alvr_common::error!("[P4PW_PERM] state=JniError");
++                return Ok(EyePermission::JniError);
++            }
++            Ok(current)
+         });
+-        if result.is_err() { let _ = env.exception_clear(); }
+-        result.unwrap_or(false)
++        result.map_err(|_| {
++            let _ = env.exception_clear();
++            PermJniError
++        })?.access()
+     }
+ }
+ 
+ #[cfg(target_os = "android")]
+-pub use android::{allowed, begin_activity, finish_activity, maybe_request_microphone};
+-#[cfg(not(target_os = "android"))]
+-pub fn allowed(_: bool) -> bool {
+-    false
++pub use android::{begin_activity, finish_activity, maybe_request_microphone};
++
++pub fn allowed(explicit: bool) -> EyeGate {
++    EXPLICIT.store(explicit, Release);
++    let mut gate = EyeGate { access: foreground(), window_focus: false };
++    if gate.access.is_ok() {
++        #[cfg(target_os = "android")]
++        {
++            let permission = android::check_permission(&mut gate.window_focus);
++            gate.access = foreground().and(permission);
++        }
++        #[cfg(not(target_os = "android"))]
++        {
++            gate.access = Err(EyeGateReason::NoActivity);
++        }
++    }
++    gate
+ }
+ #[cfg(test)]
+ mod tests {
+@@ -191,17 +271,40 @@ mod tests {
+         assert!(callback_allowed(2, 2, true, true, false, false), "microphone is unrelated to gaze consent");
+     }
+ 
++    #[test]
++    fn grant_ignores_window_focus_but_never_xr_activity_or_consent() {
++        use EyeGateReason::*;
++        let mut p = EyePermission::Unknown;
++        assert!(!p.update(true, false, false));
++        assert_eq!(p.access(), Ok(()));
++        assert_eq!(check_foreground(1, true, true, true), Ok(()));
++        assert_eq!(check_foreground(0, true, true, true), Err(NoActivity));
++        assert_eq!(check_foreground(1, false, true, true), Err(NotFocused));
++        assert_eq!(check_foreground(1, true, false, true), Err(NotResumed));
++        assert_eq!(check_foreground(1, true, true, false), Err(NoConsent));
++        assert!(!p.update(false, false, false));
++        assert_eq!(p.access(), Err(PermDenied));
++        assert!(!p.update(false, true, true));
++    }
++
+     #[test]
+     fn no_prompt_loop_on_deny_or_revoke() {
++        use EyeGateReason::*;
+         let mut p = EyePermission::Unknown;
+-        assert!(p.update(false, false));
+-        assert!(!p.update(false, false));
+-        assert_eq!(p, EyePermission::Requesting);
+-        assert!(!p.update(false, true));
+-        assert_eq!(p, EyePermission::Denied);
+-        assert!(!p.update(true, true));
+-        assert_eq!(p, EyePermission::Granted);
+-        assert!(!p.update(false, false));
+-        assert_eq!(p, EyePermission::Denied);
++        assert!(!p.update(false, false, false));
++        assert_eq!(p.access(), Err(PermWaitingFocus));
++        assert!(p.update(false, true, false));
++        assert!(!p.update(false, false, false));
++        assert_eq!(p.access(), Err(PermRequesting));
++        assert!(!p.update(false, true, true));
++        assert!(!p.update(false, true, false));
++        assert_eq!(p.access(), Err(PermDenied));
++        assert!(!p.update(true, false, true));
++        assert_eq!(p.access(), Ok(()));
++        assert!(!p.update(false, true, false));
++        assert_eq!(p.access(), Err(PermDenied));
++        let mut failed = EyePermission::JniError;
++        assert!(!failed.update(false, true, true));
++        assert_eq!(failed.access(), Err(PermJniError));
+     }
+ }
+diff --git a/alvr/client_openxr/src/stream.rs b/alvr/client_openxr/src/stream.rs
+index 66b939125d64f25978c1021fcf56f1a720352073..78904976edda646e40012f8b8220c219a858f5b0 100644
+--- a/alvr/client_openxr/src/stream.rs
++++ b/alvr/client_openxr/src/stream.rs
+@@ -4,10 +4,11 @@ mod latest_wait;
+ use crate::{
+     graphics::{self, ProjectionLayerAlphaConfig, ProjectionLayerBuilder},
+     interaction::{self, InteractionContext, InteractionSourcesConfig},
++    pico_eye::{self, EyeGateReason},
+ };
+ use alvr_client_core::{
+     video_decoder::{self, VideoDecoderConfig, VideoDecoderSource},
+-    ClientCoreContext,
++    ClientCoreContext, GazeDelivery,
+ };
+ use alvr_common::{
+     anyhow::Result,
+@@ -20,6 +21,7 @@ use alvr_graphics::{
+     compute_target_view_resolution, GraphicsContext, StreamRenderer, StreamViewParams,
+ };
+ use alvr_packets::{
++    dfe::DfeGazeSampleV1,
+     inset::{self, InsetGeometry},
+     pws2::{FrameMeta, FrameRegion},
+     FaceData, RealTimeConfig, StreamConfig, ViewParams,
+@@ -33,7 +35,10 @@ use openxr as xr;
+ use std::{
+     ptr,
+     rc::Rc,
+-    sync::Arc,
++    sync::{
++        atomic::{AtomicU8, Ordering},
++        Arc,
++    },
+     thread::{self, JoinHandle},
+     time::{Duration, Instant},
+ };
+@@ -727,7 +732,7 @@ impl StreamContext {
+         frame_interval: Duration,
+         vsync_time: Duration,
+         allow_inset: bool,
+-    ) -> (Option<ProjectionLayerBuilder>, Option<ProjectionLayerBuilder>, Duration) {
++    ) -> (Option<ProjectionLayerBuilder<'_>>, Option<ProjectionLayerBuilder<'_>>, Duration) {
+         let selection_started = self.selection_probe.then(Instant::now);
+         alvr_client_core::frame_trace::record(b'G', vsync_time.as_nanos() as u64, 0, 0);
+         let frame_poll_deadline = Instant::now()
+@@ -1079,7 +1084,7 @@ impl StreamContext {
+         ready: Option<video_decoder::ReadyFrame>,
+         vsync: Duration,
+         allow_inset: bool,
+-    ) -> (Option<ProjectionLayerBuilder>, Option<ProjectionLayerBuilder>, Duration) {
++    ) -> (Option<ProjectionLayerBuilder<'_>>, Option<ProjectionLayerBuilder<'_>>, Duration) {
+         let Some(inset) = self.inset.as_mut() else { return (None, None, vsync); };
+         if inset.background_failed { return (None, None, vsync); }
+         if let Some((ready, meta, crops, views)) = ready.and_then(|ready| {
+@@ -1231,6 +1236,206 @@ impl Drop for StreamContext {
+     }
+ }
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++#[repr(u8)]
++pub(crate) enum GazeSummary {
++    Inactive,
++    Active,
++    NoPermission,
++    NoTracking,
++    Fallback,
++}
++
++// This byte is the entire input-thread -> overlay contract. It publishes
++// neither a sample nor a pointer to one, and does not synchronize other data.
++static GAZE_SUMMARY: AtomicU8 = AtomicU8::new(GazeSummary::Inactive as u8);
++
++pub(crate) fn gaze_summary() -> GazeSummary {
++    use GazeSummary::*;
++    match GAZE_SUMMARY.load(Ordering::Relaxed) {
++        n if n == Active as u8 => Active,
++        n if n == NoPermission as u8 => NoPermission,
++        n if n == NoTracking as u8 => NoTracking,
++        n if n == Fallback as u8 => Fallback,
++        _ => Inactive,
++    }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum GazeState {
++    Active,
++    NoSource,
++    NoViewId,
++    ViewUnacked,
++    NoConsent,
++    NotFocused,
++    NotResumed,
++    NoActivity,
++    PermRequesting,
++    PermDenied,
++    PermWaitingFocus,
++    PermJniError,
++    ActionInactive,
++    LocateErr,
++    NotTracked,
++    InvalidQuat,
++    InvalidDir,
++    SendErr,
++    NoHead,
++    SyncErr,
++    NoTime,
++}
++
++impl From<EyeGateReason> for GazeState {
++    fn from(reason: EyeGateReason) -> Self {
++        match reason {
++            EyeGateReason::NoConsent => Self::NoConsent,
++            EyeGateReason::NotFocused => Self::NotFocused,
++            EyeGateReason::NotResumed => Self::NotResumed,
++            EyeGateReason::NoActivity => Self::NoActivity,
++            EyeGateReason::PermRequesting => Self::PermRequesting,
++            EyeGateReason::PermDenied => Self::PermDenied,
++            EyeGateReason::PermWaitingFocus => Self::PermWaitingFocus,
++            EyeGateReason::PermJniError => Self::PermJniError,
++        }
++    }
++}
++
++impl GazeState {
++    fn delivered(delivery: GazeDelivery, blocked: Option<Self>) -> Self {
++        match delivery {
++            GazeDelivery::Sent => Self::Active,
++            GazeDelivery::NoConsent => Self::NoConsent,
++            GazeDelivery::ViewUnacked => Self::ViewUnacked,
++            GazeDelivery::SendErr => Self::SendErr,
++            GazeDelivery::NoSample => blocked.unwrap_or(Self::SendErr),
++        }
++    }
++
++    fn summary(self) -> GazeSummary {
++        use GazeState::*;
++        match self {
++            Active => GazeSummary::Active,
++            PermRequesting | PermDenied | PermWaitingFocus | PermJniError => GazeSummary::NoPermission,
++            NoSource | ActionInactive | LocateErr | NotTracked | InvalidQuat | InvalidDir
++                | NoHead | SyncErr => GazeSummary::NoTracking,
++            NoViewId | ViewUnacked | NoConsent | NotFocused | NotResumed | NoActivity
++                | SendErr | NoTime => GazeSummary::Fallback,
++        }
++    }
++}
++
++// New for every poll: an early exit must not retain the previous action or flags.
++#[derive(Default)]
++struct GazePoll {
++    window_focus: bool,
++    action_active: bool,
++    locate_flags: u64,
++}
++
++impl GazePoll {
++    fn sample(
++        &mut self,
++        core: &ClientCoreContext,
++        session: &xr::Session<xr::OpenGlEs>,
++        source: Option<&(xr::Action<xr::Posef>, xr::Space)>,
++        view_space: &xr::Space,
++        view_id: u32,
++        now: Duration,
++        seq: &mut u32,
++    ) -> Result<DfeGazeSampleV1, GazeState> {
++        let (action, space) = source.ok_or(GazeState::NoSource)?;
++        if view_id == 0 {
++            return Err(GazeState::NoViewId);
++        }
++        if core.dfe_view_id() != view_id {
++            return Err(GazeState::ViewUnacked);
++        }
++        let gate = pico_eye::allowed(core.dfe_consent());
++        self.window_focus = gate.window_focus;
++        gate.access?;
++        self.action_active = action.is_active(session, xr::Path::NULL).unwrap_or(false);
++        if !self.action_active {
++            return Err(GazeState::ActionInactive);
++        }
++        let location = space.locate(view_space, crate::to_xr_time(now))
++            .map_err(|_| GazeState::LocateErr)?;
++        let flags = location.location_flags;
++        self.locate_flags = flags.into_raw();
++        if !flags.contains(xr::SpaceLocationFlags::ORIENTATION_TRACKED | xr::SpaceLocationFlags::ORIENTATION_VALID) {
++            return Err(GazeState::NotTracked);
++        }
++        let sample = checked_gaze(crate::from_xr_quat(location.pose.orientation), view_id, now, *seq)?;
++        pico_eye::foreground()?;
++        *seq = sample.gaze_seq;
++        Ok(sample)
++    }
++}
++
++fn checked_gaze(q: Quat, view_id: u32, now: Duration, seq: u32) -> Result<DfeGazeSampleV1, GazeState> {
++    if !q.is_finite() || (q.length_squared() - 1.).abs() >= 0.002 {
++        return Err(GazeState::InvalidQuat);
++    }
++    let sample = DfeGazeSampleV1 {
++        gaze_seq: seq.wrapping_add(1),
++        space_epoch: view_id,
++        locate_xr_ns: now.as_nanos() as i64,
++        sensor_xr_ns: None,
++        flags: 1,
++        dir_view: (q.normalize() * alvr_common::glam::Vec3::NEG_Z).to_array(),
++    };
++    sample.direction().ok_or(GazeState::InvalidDir)?;
++    Ok(sample)
++}
++
++#[derive(Default)]
++struct GazeDiagnostics {
++    last_state: Option<GazeState>,
++    last_log: Option<Instant>,
++    sent: u32,
++    skipped: u32,
++}
++
++impl GazeDiagnostics {
++    fn record(&mut self, state: GazeState, poll: GazePoll) {
++        if self.last_state != Some(state) {
++            self.last_state = Some(state);
++            GAZE_SUMMARY.store(state.summary() as u8, Ordering::Relaxed);
++        }
++        if let Some(line) = self.report(Instant::now(), state, poll) {
++            alvr_graphics::log_quest_experiment(line);
++        }
++    }
++
++    // First poll immediately, then coalesce rapid transitions into the latest
++    // state at the 1 Hz limit. Counters include every poll since the last line.
++    fn report(&mut self, now: Instant, state: GazeState, poll: GazePoll) -> Option<String> {
++        if state == GazeState::Active {
++            self.sent = self.sent.saturating_add(1);
++        } else {
++            self.skipped = self.skipped.saturating_add(1);
++        }
++        if self.last_log.is_some_and(|t| now.duration_since(t) < Duration::from_secs(1)) {
++            return None;
++        }
++        self.last_log = Some(now);
++        let sent = std::mem::take(&mut self.sent);
++        let skipped = std::mem::take(&mut self.skipped);
++        let GazePoll { window_focus, action_active, locate_flags } = poll;
++        Some(format!(
++            "[P4PW_GAZE_CLIENT] state={state:?} sent={sent} skipped={skipped} window_focus={window_focus} action_active={action_active} locate_flags=0x{locate_flags:x}"
++        ))
++    }
++}
++
++impl Drop for GazeDiagnostics {
++    fn drop(&mut self) {
++        // Also covers recenter, sync errors and early input-thread exit.
++        GAZE_SUMMARY.store(GazeSummary::Inactive as u8, Ordering::Relaxed);
++        pico_eye::cancel();
++    }
++}
++
+ fn stream_input_loop(
+     core_ctx: &ClientCoreContext,
+     xr_session: xr::Session<xr::OpenGlEs>,
+@@ -1245,6 +1450,7 @@ fn stream_input_loop(
+ 
+     let mut last_views:Option<([alvr_common::Fov;2],[alvr_common::glam::Quat;2],f32)>=None;
+     let mut gaze_seq=0u32;
++    let mut diagnostics = dfe.then(GazeDiagnostics::default);
+     let mut generation=0;
+     let mut view_id=0;
+     let mut last_controller_poses = [Pose::default(); 2];
+@@ -1265,12 +1471,18 @@ fn stream_input_loop(
+         // Streaming related inputs are updated here. Make sure every input poll is done in this
+         // thread
+         if let Err(e) = xr_session.sync_actions(&[(&int_ctx.action_set).into()]) {
++            if let Some(diag) = &mut diagnostics {
++                diag.record(GazeState::SyncErr, GazePoll::default());
++            }
+             error!("{e}");
+             return;
+         }
+ 
+         let Some(now) = crate::xr_runtime_now(xr_session.instance()).map(crate::from_xr_time)
+         else {
++            if let Some(diag) = &mut diagnostics {
++                diag.record(GazeState::NoTime, GazePoll::default());
++            }
+             error!("Cannot poll tracking: invalid time");
+             return;
+         };
+@@ -1286,6 +1498,11 @@ fn stream_input_loop(
+             target_time,
+             &last_view_params,
+         ) else {
++            if let Some(diag) = &mut diagnostics {
++                diag.record(GazeState::NoHead, GazePoll::default());
++                deadline += frame_interval / polls_per_frame;
++                thread::sleep(deadline.saturating_duration_since(Instant::now()));
++            }
+             continue;
+         };
+ 
+@@ -1334,9 +1551,7 @@ fn stream_input_loop(
+             }
+         }
+ 
+-        let mut sample=None;
+         if dfe {
+-            use alvr_common::glam::Vec3;
+             let reset=crate::pico_eye::GENERATION.load(std::sync::atomic::Ordering::Acquire);
+             if reset!=generation{last_views=None;view_id=0;generation=reset;}
+             if let Ok((flags,v))=xr_session.locate_views(xr::ViewConfigurationType::PRIMARY_STEREO,crate::to_xr_time(now),view_reference_space){
+@@ -1355,20 +1570,6 @@ fn stream_input_loop(
+                     }
+                 }
+             }
+-            if let Some((action,space))=&int_ctx.face_sources.combined_eyes_source{
+-                if view_id!=0 && core_ctx.dfe_view_id()==view_id && crate::pico_eye::allowed(core_ctx.dfe_consent()) && action.is_active(&xr_session,xr::Path::NULL).unwrap_or(false){
+-                    if let Ok(location)=space.locate(view_reference_space,crate::to_xr_time(now)){
+-                        let q=crate::from_xr_quat(location.pose.orientation);
+-                        if location.location_flags.contains(xr::SpaceLocationFlags::ORIENTATION_TRACKED|xr::SpaceLocationFlags::ORIENTATION_VALID)
+-                            && q.is_finite() && (q.length_squared()-1.).abs()<0.002 {
+-                            gaze_seq=gaze_seq.wrapping_add(1);
+-                            let s=alvr_packets::dfe::DfeGazeSampleV1{gaze_seq,space_epoch:view_id,locate_xr_ns:now.as_nanos() as i64,
+-                                sensor_xr_ns:None,flags:1,dir_view:(q.normalize()*Vec3::NEG_Z).to_array()};
+-                            if s.direction().is_some(){sample=Some(s)}
+-                        }
+-                    }
+-                }
+-            }
+         }
+         let face_data = FaceData {
+             eye_gazes: if platform==Platform::PicoSpacePro{[None,None]}else{interaction::get_eye_gazes(
+@@ -1405,13 +1606,21 @@ fn stream_input_loop(
+             device_motions.append(&mut interaction::get_bd_motion_trackers(now, tracker));
+         }
+ 
+-        core_ctx.send_tracking_v2(
++        let mut poll = GazePoll::default();
++        let sample = dfe.then(|| poll.sample(
++            core_ctx, &xr_session, int_ctx.face_sources.combined_eyes_source.as_ref(),
++            view_reference_space, view_id, now, &mut gaze_seq,
++        ));
++        let delivery = core_ctx.send_tracking_v2(
+             Duration::from_nanos(now.as_nanos() as u64),
+             device_motions,
+             [left_hand_skeleton, right_hand_skeleton],
+             face_data,
+-            sample.filter(|_|crate::pico_eye::foreground() && core_ctx.dfe_consent()),
++            sample.and_then(Result::ok),
+         );
++        if let (Some(diag), Some(result)) = (&mut diagnostics, sample) {
++            diag.record(GazeState::delivered(delivery, result.err()), poll);
++        }
+ 
+         let button_entries = interaction::update_buttons(&xr_session, &int_ctx.button_actions);
+         // While the headset menu is open the game sees every control released; on close it
+@@ -1436,3 +1645,54 @@ fn stream_input_loop(
+ fn input_polls_per_frame(property: &str) -> u32 {
+     property.trim().parse::<u32>().ok().filter(|n| (1..=16).contains(n)).unwrap_or(3)
+ }
++
++#[cfg(test)]
++mod gaze_tests {
++    use super::*;
++
++    #[test]
++    fn invalid_pose_and_invalid_sample_have_different_reasons() {
++        let now = Duration::from_millis(1);
++        let check = |q| checked_gaze(q, 1, now, 0).err();
++        assert_eq!(check(Quat::NAN), Some(GazeState::InvalidQuat));
++        assert_eq!(check(Quat::from_xyzw(0., 0., 0., 0.)), Some(GazeState::InvalidQuat));
++        assert_eq!(check(Quat::from_rotation_y(std::f32::consts::PI)), Some(GazeState::InvalidDir));
++        assert_eq!(check(Quat::IDENTITY), None);
++    }
++
++    #[test]
++    fn active_requires_socket_success_not_just_a_locate() {
++        use GazeState::*;
++        assert_eq!(GazeState::delivered(GazeDelivery::Sent, None), Active);
++        assert_eq!(GazeState::delivered(GazeDelivery::SendErr, None), SendErr);
++        assert_eq!(GazeState::delivered(GazeDelivery::NoConsent, None), NoConsent);
++        assert_eq!(GazeState::delivered(GazeDelivery::ViewUnacked, None), ViewUnacked);
++        for state in [NoSource, ActionInactive, LocateErr, NotTracked, InvalidQuat, InvalidDir] {
++            assert_eq!(GazeState::delivered(GazeDelivery::NoSample, Some(state)), state);
++            assert_eq!(state.summary(), GazeSummary::NoTracking);
++        }
++        for state in [PermDenied, PermWaitingFocus, PermJniError, PermRequesting] {
++            assert_eq!(state.summary(), GazeSummary::NoPermission);
++        }
++        for state in [NoViewId, ViewUnacked, NoActivity, NoConsent, NotFocused, NotResumed, SendErr] {
++            assert_eq!(state.summary(), GazeSummary::Fallback);
++        }
++    }
++
++    #[test]
++    fn log_is_rate_limited_counts_all_polls_and_only_exposes_flags() {
++        let mut diag = GazeDiagnostics::default();
++        let start = Instant::now();
++        let first = diag.report(start, GazeState::NoViewId, GazePoll::default()).unwrap();
++        assert_eq!(first, "[P4PW_GAZE_CLIENT] state=NoViewId sent=0 skipped=1 window_focus=false action_active=false locate_flags=0x0");
++        for ms in 1..1000 {
++            let state = if ms % 2 == 0 { GazeState::Active } else { GazeState::NotTracked };
++            assert!(diag.report(start + Duration::from_millis(ms), state, GazePoll::default()).is_none());
++        }
++        let poll = GazePoll { window_focus: false, action_active: true, locate_flags: 0x1f };
++        let next = diag.report(start + Duration::from_secs(1), GazeState::Active, poll).unwrap();
++        assert_eq!(next, "[P4PW_GAZE_CLIENT] state=Active sent=500 skipped=500 window_focus=false action_active=true locate_flags=0x1f");
++        let steady = diag.report(start + Duration::from_secs(2), GazeState::Active, GazePoll::default()).unwrap();
++        assert!(steady.contains("sent=1 skipped=0"));
++    }
++}
+diff --git a/alvr/dashboard/src/dashboard/components/notifications.rs b/alvr/dashboard/src/dashboard/components/notifications.rs
+index dc7824148d3b808e276d18661287f8b0f8e9af0c..574efd837f076c68b46e85d63e3e26b20e7f7c2d 100644
+--- a/alvr/dashboard/src/dashboard/components/notifications.rs
++++ b/alvr/dashboard/src/dashboard/components/notifications.rs
+@@ -143,7 +143,7 @@ impl NotificationBar {
+             Frame::default()
+                 .inner_margin(egui::vec2(10.0, 5.0))
+                 .fill(bg)
+-                .stroke(Stroke::new(1.0, theme::SEPARATOR_BG)),
++                .stroke(Stroke::new(1.0_f32, theme::SEPARATOR_BG)),
+         );
+         let alignment = if !self.expanded {
+             bottom_bar = bottom_bar.max_height(26.0);
+diff --git a/alvr/dashboard/src/dashboard/components/settings.rs b/alvr/dashboard/src/dashboard/components/settings.rs
+index 46016d24536782989c9732f68c1cb9798d3a2b7f..46adc98d714512a2a01ea6588204a98d5a7cc136 100644
+--- a/alvr/dashboard/src/dashboard/components/settings.rs
++++ b/alvr/dashboard/src/dashboard/components/settings.rs
+@@ -291,8 +291,9 @@ fn pico_inset_row(ui: &mut Ui, settings: &SessionSettings) -> Option<bool> {
+                 ui.label("DFE / FFR active");
+             }
+         });
+-        ui.small("Off: pure single layer. On: dual projection at 90 Hz.");
+-        ui.small("Apply On in VR to allow eye tracking. May restart SteamVR.");
++        ui.small("On: 90 Hz dual projection. Off: pure single layer, no gaze.");
++        ui.small("Inset and DFE share gaze automatically on private LANs with Android eye permission.");
++        ui.small("Headset Off stops sharing immediately. Switching modes may restart SteamVR.");
+     });
+     edit
+ }
+diff --git a/alvr/dashboard/src/dashboard/components/statistics.rs b/alvr/dashboard/src/dashboard/components/statistics.rs
+index 6e106597eace5ce480ec174766aa6138f2647b84..57f8ba623156634da7d3845855274b00eaca4db6 100644
+--- a/alvr/dashboard/src/dashboard/components/statistics.rs
++++ b/alvr/dashboard/src/dashboard/components/statistics.rs
+@@ -23,7 +23,7 @@ const GRAPH_HISTORY_SIZE: usize = 1000;
+ const UPPER_QUANTILE: f64 = 0.90;
+ 
+ fn draw_lines(painter: &Painter, points: Vec<Pos2>, color: Color32) {
+-    painter.add(Shape::line(points, Stroke::new(1.0, color)));
++    painter.add(Shape::line(points, Stroke::new(1.0_f32, color)));
+ }
+ 
+ /// The "Run PyroWave test" flow: record a fixed window, ask the short questions, export.
+diff --git a/alvr/dashboard/src/dashboard/mod.rs b/alvr/dashboard/src/dashboard/mod.rs
+index 2d67d7f10a6b1b228f2b2d231ca6247ad3fc7bef..69d9bf32cdf2252d225807753e04958b0e999d26 100644
+--- a/alvr/dashboard/src/dashboard/mod.rs
++++ b/alvr/dashboard/src/dashboard/mod.rs
+@@ -220,7 +220,7 @@ impl eframe::App for Dashboard {
+                     Frame::new()
+                         .fill(theme::LIGHTER_BG)
+                         .inner_margin(Margin::same(7))
+-                        .stroke(Stroke::new(1.0, theme::SEPARATOR_BG)),
++                        .stroke(Stroke::new(1.0_f32, theme::SEPARATOR_BG)),
+                 )
+                 .exact_width(160.0)
+                 .show(context, |ui| {
+diff --git a/alvr/graphics/src/direct_eye.rs b/alvr/graphics/src/direct_eye.rs
+index ce40cc18824876714c8d166802d854f57689143c..e3c82df79b0a12b471928bb275c0a26be5af7042 100644
+--- a/alvr/graphics/src/direct_eye.rs
++++ b/alvr/graphics/src/direct_eye.rs
+@@ -169,6 +169,7 @@ pub(super) fn import_diagnostic(priority: i32, message: String) {
+ }
+ 
+ struct CachedImport {
++    #[cfg(target_os = "android")]
+     buffer: *const c_void,
+     image: egl::EGLImage,
+     texture: gl::Texture,
+@@ -234,6 +235,7 @@ pub struct DirectEyeRenderer {
+     bypass_srgb: bool,
+     invalidate: bool,
+     ablate: i32,
++    #[cfg(target_os = "android")]
+     image_cache_enabled: Cell<bool>,
+     image_cache: RefCell<Vec<CachedImport>>,
+     pending: RefCell<Option<(gl::Fence, Instant)>>,
+@@ -393,7 +395,7 @@ unsafe fn compile_program(gl: &gl::Context, foveation: bool, present: bool, filt
+ impl DirectEyeRenderer {
+     /// Any compile/import-target failure leaves the existing renderer usable.
+     pub fn new(context: Rc<GraphicsContext>, config: &DirectEyeConfig,
+-               flip: bool, asynchronous: bool, copy_wait_us: i32, raw_srgb_requested: bool, image_cache_requested: bool, allow_release_export: bool) -> Result<Self, String> {
++               flip: bool, asynchronous: bool, copy_wait_us: i32, raw_srgb_requested: bool, _image_cache_requested: bool, allow_release_export: bool) -> Result<Self, String> {
+         context.try_make_current().map_err(|err| err.to_string())?;
+         let gl = &context.gl_context;
+         unsafe {
+@@ -563,7 +565,8 @@ impl DirectEyeRenderer {
+                     vertex_array, framebuffers, inset_framebuffers, atlas_uniforms, resolution: config.resolution, decoded, layout_logged: Cell::new(false),
+                     dynamic_uniforms:std::iter::once(program).chain(present.iter().flatten().map(|p|p.0)).filter_map(|p|gl.get_uniform_location(p,"ffe_p[0]").map(|l|(p,l))).collect(),
+                     view_idx, flip_y, present, eye_grid, flip, asynchronous: Cell::new(asynchronous),
+-                    image_cache_enabled: Cell::new(image_cache_requested && cfg!(target_os = "android")),
++                    #[cfg(target_os = "android")]
++                    image_cache_enabled: Cell::new(_image_cache_requested),
+                     timer,
+                     native_release, release_active: Cell::new(true), source_release_token: Cell::new(0),
+                     release_fd: RefCell::new(None), release_observers: RefCell::new(VecDeque::new()),
+diff --git a/alvr/graphics/src/lib.rs b/alvr/graphics/src/lib.rs
+index 9af0c01c15e4e5db54b03d46fa604f0cf49270dd..1bc5e8481da86391bbc56a0fede1c9adf4744f3f 100644
+--- a/alvr/graphics/src/lib.rs
++++ b/alvr/graphics/src/lib.rs
+@@ -41,6 +41,7 @@ extern "C" {
+     fn __system_property_get(name: *const std::ffi::c_char, value: *mut std::ffi::c_char) -> i32;
+ }
+ 
++#[cfg(not(windows))]
+ const EGL_CONTEXT_PRIORITY_LEVEL_IMG: egl::Int = 0x3100;
+ 
+ /// The shared context for `debug.q3pw.gl_priority`, or None (the default: one context, as upstream).
+@@ -259,6 +260,7 @@ pub struct GraphicsContext {
+     /// `debug.q3pw.gl_priority=high|low`: a context sharing objects with `egl_context`, created at
+     /// that EGL_IMG_context_priority level. All of this crate's own GL work (eye copy, staging)
+     /// runs in it; wgpu and the OpenXR graphics binding keep `egl_context`.
++    #[cfg(not(windows))]
+     gl_work_context: Option<egl::Context>,
+     pub gl_context: gl::Context,
+ 
+diff --git a/alvr/graphics/src/panel.rs b/alvr/graphics/src/panel.rs
+index a6734da87ae308757f44395f6160a3672d88d382..ee9909eafdadc0f40b34859fad9f061802ddba0f 100644
+--- a/alvr/graphics/src/panel.rs
++++ b/alvr/graphics/src/panel.rs
+@@ -59,6 +59,8 @@ pub struct StatsView {
+     /// Delivered FPS samples, oldest first
+     pub history: Vec<f32>,
+     pub history_target: f32,
++    /// Optional local, colored first detail row, independent of server metrics.
++    pub status: Option<Tile>,
+     pub details: Vec<(String, String)>,
+     pub footer: String,
+ }
+@@ -225,12 +227,16 @@ fn tile(canvas: &mut Canvas, x: f32, y: f32, w: f32, h: f32, tile: &Tile) {
+ fn draw_strip(canvas: &mut Canvas, tiles: &[Tile]) {
+     let (w, h) = (canvas.width as f32, canvas.height as f32);
+     canvas.rounded_rect(0.0, 0.0, w, h, h / 2.0, BACKGROUND);
+-    let item = |canvas: &Canvas, t: &Tile| {
+-        24.0 + canvas.text_width(46.0, &t.value) + 8.0 + canvas.text_width(26.0, &t.unit)
+-    };
+-    let gap = 44.0;
+-    let total = tiles.iter().map(|t| item(canvas, t)).sum::<f32>()
+-        + gap * tiles.len().saturating_sub(1) as f32;
++    // A unitless status needs its label before the value. Fit a fourth
++    // item without clipping the status or dropping the GPU metric.
++    let gap = if tiles.len() > 3 { 26.0 } else { 44.0 };
++    let fixed = 32.0 * tiles.len() as f32 + gap * tiles.len().saturating_sub(1) as f32;
++    let text_width = tiles.iter().map(|t| {
++        let hint = if t.unit.is_empty() { &t.label } else { &t.unit };
++        canvas.text_width(46.0, &t.value) + canvas.text_width(26.0, hint)
++    }).sum::<f32>();
++    let scale = ((w - 72.0 - fixed) / text_width.max(1.0)).clamp(0.0, 1.0);
++    let total = fixed + text_width * scale;
+     let mut x = ((w - total) / 2.0).max(36.0);
+     for (i, t) in tiles.iter().enumerate() {
+         if i > 0 {
+@@ -238,8 +244,14 @@ fn draw_strip(canvas: &mut Canvas, tiles: &[Tile]) {
+         }
+         canvas.rounded_rect(x, h / 2.0 - 7.0, 14.0, 14.0, 7.0, t.tone.color());
+         x += 24.0;
+-        x += canvas.text(x, 20.0, 46.0, TEXT, &t.value) + 8.0;
+-        x += canvas.text(x, 36.0, 26.0, MUTED, &t.unit) + gap;
++        if t.unit.is_empty() {
++            x += canvas.text(x, 36.0, 26.0 * scale, MUTED, &t.label) + 8.0;
++        }
++        x += canvas.text(x, 43.0 - 23.0 * scale, 46.0 * scale, TEXT, &t.value);
++        if !t.unit.is_empty() {
++            x += 8.0 + canvas.text(x + 8.0, 36.0, 26.0 * scale, MUTED, &t.unit);
++        }
++        x += gap;
+     }
+ }
+ 
+@@ -298,16 +310,18 @@ fn draw_stats(canvas: &mut Canvas, view: &StatsView) {
+ 
+     // Two columns of label/value rows
+     let rows_y = 372.0;
+-    let row_h = 34.0;
+     let col_w = (w - 64.0) / 2.0;
+-    let per_column = view.details.len().div_ceil(2);
+-    for (i, (label, value)) in view.details.iter().enumerate() {
++    let per_column = (view.details.len() + usize::from(view.status.is_some())).div_ceil(2);
++    let row_h = if per_column > 6 { 31.0 } else { 34.0 };
++    let status = view.status.iter().map(|t| (&t.label, &t.value, t.tone));
++    let details = view.details.iter().map(|(k, v)| (k, v, Tone::Neutral));
++    for (i, (label, value, tone)) in status.chain(details).enumerate() {
+         let col = (i / per_column.max(1)) as f32;
+         let row = (i % per_column.max(1)) as f32;
+         let x = 32.0 + col * col_w;
+         let y = rows_y + row * row_h;
+         canvas.text(x, y, 24.0, MUTED, label);
+-        canvas.text_right(x + col_w - 24.0, y, 24.0, TEXT, value);
++        canvas.text_right(x + col_w - 24.0, y, 24.0, tone.color(), value);
+     }
+     canvas.text(32.0, h - 40.0, 20.0, MUTED, &view.footer);
+ }
+@@ -368,6 +382,7 @@ pub struct PanelRasterizer {
+     jobs: SyncSender<PanelView>,
+     results: Receiver<(PanelView, Vec<u8>, f64)>,
+     busy: bool,
++    discard_busy: bool,
+     waiting: Option<PanelView>,
+ }
+ 
+@@ -398,10 +413,17 @@ impl PanelRasterizer {
+             jobs,
+             results,
+             busy: false,
++            discard_busy: false,
+             waiting: None,
+         }
+     }
+ 
++    /// A stream switch invalidates both queued pixels and the current job.
++    pub fn invalidate(&mut self) {
++        self.waiting = None;
++        self.discard_busy = self.busy;
++    }
++
+     pub fn submit(&mut self, view: PanelView) {
+         if self.busy {
+             self.waiting = Some(view);
+@@ -419,7 +441,9 @@ impl PanelRasterizer {
+         let mut latest = None;
+         while let Ok(result) = self.results.try_recv() {
+             self.busy = false;
+-            latest = Some(result);
++            if !std::mem::take(&mut self.discard_busy) {
++                latest = Some(result);
++            }
+         }
+         if !self.busy {
+             if let Some(view) = self.waiting.take() {
+@@ -469,6 +493,26 @@ mod tests {
+         assert!(pixels.chunks(4).any(|p| p[0] > 200 && p[1] > 200 && p[2] > 200));
+     }
+ 
++    #[test]
++    fn fourth_strip_item_draws_both_label_and_status_inside_the_margin() {
++        let item = |label: &str, value: &str, unit: &str| Tile {
++            label: label.into(), value: value.into(), unit: unit.into(), tone: Tone::Bad,
++        };
++        let view = PanelView::Strip(vec![
++            item("Fresh", "100.0", "/ 90 fps"), item("Latency", "100.0", "ms latency*"),
++            item("Decode", "10.0", "ms decode"), item("Gaze", "No track", ""),
++        ]);
++        let pixels = rasterize(&view);
++        let w = STRIP_SIZE.0 as usize;
++        let last_dot = pixels.chunks_exact(4).enumerate()
++            .filter_map(|(i, p)| (p == BAD).then_some(i % w)).max().unwrap();
++        let columns = |color: Rgba| pixels.chunks_exact(4).enumerate()
++            .filter_map(move |(i, p)| (p == color && i % w > last_dot).then_some(i % w));
++        let label_end = columns(MUTED).max().unwrap();
++        assert!(label_end < columns(TEXT).min().unwrap());
++        assert!(columns(TEXT).max().unwrap() < w - 24);
++    }
++
+     #[test]
+     fn stats_and_menu_fit_their_panel_and_tolerate_missing_values() {
+         let stats = PanelView::Stats(StatsView {
+@@ -477,10 +521,14 @@ mod tests {
+             tiles: tiles(),
+             history: vec![118.0, f32::NAN, 60.0, 119.0],
+             history_target: 120.0,
++            status: Some(Tile { label: "Gaze".into(), value: "No track".into(), unit: String::new(), tone: Tone::Warn }),
+             details: (0..12).map(|i| (format!("Row {i}"), "--".into())).collect(),
+             footer: "Click both sticks: overlay mode | Hold both: settings".into(),
+         });
+-        assert_eq!(rasterize(&stats).len(), (PANEL_SIZE.0 * PANEL_SIZE.1 * 4) as usize);
++        let pixels = rasterize(&stats);
++        assert_eq!(pixels.len(), (PANEL_SIZE.0 * PANEL_SIZE.1 * 4) as usize);
++        let row = |y: usize| 4 * y * PANEL_SIZE.0 as usize;
++        assert!(pixels[row(372)..row(403)].chunks_exact(4).any(|p| p == WARN));
+         let menu = PanelView::Menu(MenuView {
+             title: "Stream settings".into(),
+             subtitle: "".into(),
+@@ -502,6 +550,24 @@ mod tests {
+         assert!(pixels.chunks(4).any(|p| p == SELECTED));
+     }
+ 
++    #[test]
++    fn invalidated_rasters_cannot_reappear_on_the_next_stream() {
++        let mut worker = PanelRasterizer::new();
++        worker.submit(PanelView::Strip(tiles()));
++        worker.submit(PanelView::Strip(tiles()));
++        worker.invalidate();
++        worker.submit(PanelView::Strip(vec![]));
++        let deadline = Instant::now() + Duration::from_secs(10);
++        loop {
++            if let Some((view, _, _)) = worker.poll() {
++                assert!(matches!(view, PanelView::Strip(t) if t.is_empty()));
++                break;
++            }
++            assert!(Instant::now() < deadline);
++            std::thread::sleep(Duration::from_millis(5));
++        }
++    }
++
+     #[test]
+     fn worker_returns_the_newest_view() {
+         let mut worker = PanelRasterizer::new();
+@@ -536,7 +602,7 @@ mod preview_dump {
+             title: "Quest3 PyroWave".into(),
+             subtitle: "PyroWave 4:2:0  |  2080 x 2208 /eye  |  120 Hz  |  USB/TCP".into(),
+             tiles: vec![t("Fresh FPS", "117.7", "/ 120", Tone::Good), t("Latency*", "44.1", "ms", Tone::Warn), t("GPU decode", "5.9", "ms", Tone::Warn), t("Bitrate", "998", "Mbps", Tone::Neutral)],
+-            history, history_target: 120.0,
++            history, history_target: 120.0, status: None,
+             details: vec![("Game / host".into(), "120.4 fps*".into()), ("Encode".into(), "2.1 ms".into()), ("Network*".into(), "4.4 ms".into()), ("Decode / queue".into(), "8.0 / 3.5 ms".into()), ("Render / vsync".into(), "1.6 / 4.1 ms".into()), ("Completion".into(), "8.0 ms".into()),
+                 ("Decoded".into(), "45210".into()), ("Dropped / skipped".into(), "12 / 3".into()), ("Superseded / errors".into(), "140 / 0".into()), ("Lost packets".into(), "0".into()), ("Battery".into(), "84% / 33.0 C".into()), ("Thermal / GPU".into(), "1 / 640 MHz".into())],
+             footer: "*ALVR estimates, not optical latency.  Click both sticks: overlay mode.  Hold both: settings".into(),
+diff --git a/alvr/gui_common/src/theme.rs b/alvr/gui_common/src/theme.rs
+index 3745cde339cb149a0a4d3e6552898da682329db0..c0c64b719fafd0e82aefa2bd99a8f61dd6fc77c6 100644
+--- a/alvr/gui_common/src/theme.rs
++++ b/alvr/gui_common/src/theme.rs
+@@ -59,10 +59,10 @@ pub fn set_theme(ctx: &Context) {
+     let corner_radius = CornerRadius::same(10);
+ 
+     visuals.widgets.active.bg_fill = ACCENT;
+-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, FG);
++    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, FG);
+     visuals.widgets.active.corner_radius = corner_radius;
+ 
+-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, FG);
++    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, FG);
+     visuals.widgets.inactive.corner_radius = corner_radius;
+ 
+     visuals.widgets.hovered.corner_radius = corner_radius;
+@@ -71,12 +71,12 @@ pub fn set_theme(ctx: &Context) {
+     visuals.widgets.open.corner_radius = corner_radius;
+ 
+     visuals.selection.bg_fill = ACCENT;
+-    visuals.selection.stroke = Stroke::new(1.0, FG);
++    visuals.selection.stroke = Stroke::new(1.0_f32, FG);
+ 
+     visuals.widgets.noninteractive.bg_fill = BG;
+     visuals.faint_bg_color = DARKER_BG;
+-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, FG);
+-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(0.5, SEPARATOR_BG);
++    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, FG);
++    visuals.widgets.noninteractive.bg_stroke = Stroke::new(0.5_f32, SEPARATOR_BG);
+     visuals.widgets.noninteractive.corner_radius = corner_radius;
+ 
+     ctx.set_visuals(visuals);
+diff --git a/alvr/server_io/src/lib.rs b/alvr/server_io/src/lib.rs
+index ae790327ab047e51411d7d0825571b2f2e84546e..3e51c06a7f5b9ac786c2abfa72b1a12610926ae3 100644
+--- a/alvr/server_io/src/lib.rs
++++ b/alvr/server_io/src/lib.rs
+@@ -184,7 +184,7 @@ impl ServerSessionManager {
+         &self.session_config
+     }
+ 
+-    pub fn session_mut(&mut self) -> SessionLock {
++    pub fn session_mut(&mut self) -> SessionLock<'_> {
+         SessionLock {
+             session_desc: &mut self.session_config,
+             session_path: self.session_path.as_deref(),
+diff --git a/alvr/server_openvr/src/lib.rs b/alvr/server_openvr/src/lib.rs
+index 30d7591f63786d1f255f1669b74c5d495d7a3428..5a5908a98460173944a12d860dfddba78c7933a8 100644
+--- a/alvr/server_openvr/src/lib.rs
++++ b/alvr/server_openvr/src/lib.rs
+@@ -220,22 +220,6 @@ fn gaze_to_center_shift(
+     Some(shifts)
+ }
+ 
+-/// One line a second with the centre actually being pushed to FFR. `error!` so it reaches
+-/// crash_log.txt -- see gaze_arrival_diag in server_core/src/tracking/mod.rs for why info! is
+-/// invisible during a sweep.
+-fn foveation_center_diag(shifts: [(f32, f32); 2]) {
+-    use std::sync::atomic::{AtomicU64, Ordering};
+-    static TICK: AtomicU64 = AtomicU64::new(0);
+-
+-    let tick = TICK.fetch_add(1, Ordering::Relaxed);
+-    if tick % 72 == 0 {
+-        error!(
+-            "[FOV-CENTER] frame {tick}: L {:+.3} {:+.3}  R {:+.3} {:+.3}",
+-            shifts[0].0, shifts[0].1, shifts[1].0, shifts[1].1
+-        );
+-    }
+-}
+-
+ static FILESYSTEM_LAYOUT: Lazy<afs::Layout> = Lazy::new(|| {
+     afs::filesystem_layout_from_openvr_driver_root_dir(
+         &alvr_server_io::get_driver_dir_from_registered().unwrap(),
+@@ -527,7 +511,6 @@ extern "C" fn driver_ready_idle(set_default_chap: bool) {
+                                             applied[1].1,
+                                         )
+                                     };
+-                                    foveation_center_diag(applied);
+                                 }
+                             }
+                         }
+diff --git a/alvr/session/src/beta.rs b/alvr/session/src/beta.rs
+index 183a515c10bb764d48154fb77bb93a5b1324b93c..2d24296bb99ddcb85205867cf4e22b07665add00 100644
+--- a/alvr/session/src/beta.rs
++++ b/alvr/session/src/beta.rs
+@@ -561,10 +561,10 @@ fn pico_wifi_4k(dfe: bool) -> StreamingProfile {
+     if dfe {
+         p = dfe_profile(p, 800);
+         p.name = PICO_WIFI_4K_DFE;
+-        p.subtitle = "3840x3840 expanded per eye, CDF 5/3 4:4:4 Light DFE. Starts at an 800 Mbps IP wire cap; 90 Hz requested, not measured FPS. Adjust the fixed cap in Settings; changing it reconnects. Opt in to gaze on the headset only, over trusted private Wi-Fi.";
++        p.subtitle = "3840x3840 expanded per eye, CDF 5/3 4:4:4 Light DFE. 800 Mbps IP cap; 90 Hz requested, not measured FPS. Cap changes reconnect. Automatic gaze on private LANs with Android eye permission.";
+         p.menu = Some(MenuProfile {
+             label: "PICO 4K DFE",
+-            help: "3840x3840/eye; 800 Mbps IP cap. 90 Hz target, not measured.\nApply to share eye direction with this PC on trusted Wi-Fi.",
++            help: "3840x3840/eye; 800 Mbps IP cap. 90 Hz target, not measured.\nAuto gaze on private LAN with Android eye permission.",
+             usb_only: false,
+         });
+     }
+@@ -576,10 +576,10 @@ fn pico_wifi_dfe_strength(strong: bool) -> StreamingProfile {
+     let strength = if strong { "Strong" } else { "Balanced" };
+     set(&mut profile.assignments, "video.pyrowave.foveation_profile.variant", strength.into());
+     profile.name = if strong { PICO_4K_DFE_STRONG } else { PICO_4K_DFE_BALANCED };
+-    profile.subtitle = "Single-layer 3840x3840 DFE, 800 Mbps IP cap, 4:4:4. Compare binocular comfort and image quality; 90 Hz is requested, not measured. Gaze opt-in is on the headset.";
++    profile.subtitle = "Single-layer 3840x3840 DFE, 800 Mbps IP cap, 4:4:4. 90 Hz requested, not measured. Automatic gaze on private LANs with Android eye permission.";
+     profile.menu = Some(MenuProfile {
+         label: if strong { "4K DFE Strong" } else { "4K DFE Balanced" },
+-        help: "Single-layer DFE with a smaller native-density centre.\nApply to share eye direction on trusted Wi-Fi.",
++        help: "Single-layer DFE with a smaller native-density centre.\nAuto gaze on private LAN with Android eye permission.",
+         usb_only: false,
+     });
+     profile
+@@ -659,10 +659,10 @@ fn pico_wifi_inset() -> StreamingProfile {
+         set(&mut p.assignments, &path, value);
+     }
+     p.name = PICO_WIFI_INSET;
+-    p.subtitle = "90 Hz requested, 900 Mbps IP cap, 4:4:4. 5120x5120 virtual eye with a 2304x2304 native crop. Set Game render to match (SteamVR 100%). Apply on the headset to opt into gaze on trusted Wi-Fi.";
++    p.subtitle = "90 Hz requested, 900 Mbps IP cap, 4:4:4. 5120x5120 virtual eye with a 2304x2304 native crop. Set Game render to match (SteamVR 100%). Automatic gaze on private LANs with Android eye permission. Headset Off stops sharing immediately.";
+     p.menu = Some(MenuProfile {
+         label: "PICO 5K Inset",
+-        help: "Dual projections; 900 Mbps / 4:4:4. Set Game render to 5K or higher.\nApply to share eye direction on trusted Wi-Fi. Denial keeps video on.",
++        help: "Dual projections; 900 Mbps / 4:4:4. Set Game render to 5K or higher.\nAuto gaze on private LAN with Android eye permission.",
+         usb_only: false,
+     });
+     p
+@@ -673,10 +673,10 @@ pub fn streaming_profiles() -> Vec<StreamingProfile> {
+     for (i, cap) in [500, 650, 800].into_iter().enumerate() {
+         let mut p = dfe_profile(pico_wifi(true), cap);
+         p.name = DFE_PROFILES[i];
+-        p.subtitle = "Opt in on the headset. Gaze direction goes only to the selected PC over trusted private Wi-Fi (not encrypted). Adjust the fixed IP wire cap in Settings; changing it reconnects. No measured FPS claim.";
++        p.subtitle = "Automatic gaze on private LANs with Android eye permission. Use trusted Wi-Fi only (not encrypted). Changing the fixed IP cap reconnects. No measured FPS claim.";
+         p.menu = Some(MenuProfile {
+             label: ["DFE 500", "DFE 650", "DFE 800"][i],
+-            help: "Apply to share eye direction with this PC on trusted Wi-Fi.\nSwitch to static to stop. Refusing permission keeps video on.",
++            help: "Auto gaze on private LAN with Android eye permission.\nSwitch to Static to stop. Refusing permission keeps video on.",
+             usb_only: false,
+         });
+         profiles.push(p);
+diff --git a/alvr/session/src/settings.rs b/alvr/session/src/settings.rs
+index 00a06285f5e1ac2a4a63cc747f11c9eb8c9bdbe4..d8959529e96cdb5a5b827d909447845893d2558b 100644
+--- a/alvr/session/src/settings.rs
++++ b/alvr/session/src/settings.rs
+@@ -678,14 +678,14 @@ pub struct PyroWaveConfig {
+         flag = "steamvr-restart",
+         strings(
+             display_name = "PICO dynamic gaze (trusted Wi-Fi only)",
+-            help = "Requires Constant bitrate (100–4000 Mbps), matching PWS2, 4:4:4 Light at 90 Hz. The bitrate is an IP wire cap including protection. Changing it reconnects the stream; higher caps may exceed Wi-Fi capacity."
++            help = "PWS2 shares gaze automatically on private LANs with Android eye permission. Requires Constant bitrate (100–4000 Mbps IP cap including protection), 4:4:4 Light at 90 Hz. Cap changes reconnect."
+         )
+     )]
+     pub pico_dfe: bool,
+     #[serde(default)]
+     #[schema(flag = "steamvr-restart", strings(
+         display_name = "PICO Dual-Projection Inset (4:4:4)",
+-        help = "Same switch as Presets. On: 90 Hz dual projection over Wi-Fi, 4:4:4, 5120 or 5600x5176. Apply On in the headset menu to share gaze. Off: pure single layer, no DFE or FFR; unsafe stream sizes return to 3840x3840. May restart SteamVR."
++        help = "On: 90 Hz dual projection, 4:4:4, 5120 or 5600x5176. Automatic gaze on private LANs with Android eye permission. Off: pure single layer, no gaze, DFE or FFR; unsafe sizes return to 3840x3840. Headset Off stops sharing immediately. May restart SteamVR."
+     ))]
+     pub pico_inset: bool,
+     #[serde(default)]

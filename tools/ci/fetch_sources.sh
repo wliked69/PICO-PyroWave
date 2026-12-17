@@ -34,6 +34,12 @@ pyrowave_only=${Q3PW_PYROWAVE_ONLY:-0}
 if [ "$pyrowave_only" != 1 ]; then
 checkout https://github.com/alvr-org/ALVR "$dest/ALVR-20.13.0" "$ALVR_BASE"
 [ -n "$base_repos" ] || git -C "$dest/ALVR-20.13.0" submodule update -q --init --recursive --depth 1   # openvr headers
+# The pinned research patch creates this file with a final empty line, and
+# quest3-alvr deletes that exact blob. Preserve it verbatim during PICO replay;
+# no other file (or surviving PICO source) has a whitespace exception.
+case "${P4PW_PICO:-0}" in
+    1) printf '%s\n' 'alvr/client_core/src/video_decoder/pyrowave_udp.rs whitespace=-blank-at-eof' >> "$dest/ALVR-20.13.0/.git/info/attributes" ;;
+esac
 git -C "$dest/ALVR-20.13.0" apply --binary "$repo/patches/alvr-20.13.0-server-instrumentation.patch"
 git -C "$dest/ALVR-20.13.0" apply --binary "$repo/patches/quest3-alvr.patch"
 if [ "${P4PW_PICO:-0}" = 1 ]; then
@@ -43,6 +49,7 @@ if [ "${P4PW_PICO:-0}" = 1 ]; then
     git -C "$dest/ALVR-20.13.0" apply --binary --whitespace=error "$repo/patches/pico-windows-restart-alvr.patch"
     git -C "$dest/ALVR-20.13.0" apply --binary --whitespace=error "$repo/patches/pico-android-lifecycle-alvr.patch"
     git -C "$dest/ALVR-20.13.0" apply --binary --whitespace=error "$repo/patches/pico-inset-toggle-alvr.patch"
+    git -C "$dest/ALVR-20.13.0" apply --binary --whitespace=error "$repo/patches/pico-gaze-auto-diag-alvr.patch"
     cp "$repo/tools/pico/phase_b_vectors.json" "$dest/ALVR-20.13.0/alvr/packets/src/phase_b_vectors.json"
 fi
 cp "$repo/tools/foveation/light.glsl" "$dest/ALVR-20.13.0/alvr/graphics/resources/light_foveation.glsl"

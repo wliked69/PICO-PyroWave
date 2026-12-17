@@ -40,8 +40,10 @@ not prove which path caused a particular failed icon tap.
   after `android_main` returns, so the XR, input, decoder, overlay and network
   workers are gone first. The network worker also releases the actual Wi-Fi lock on
   suspend. EGL unbinds and destroys the app-owned resources; wgpu
-  still owns the primary context/display. Eye opt-in remains per foreground Activity:
-  queued permission dialogs verify the Activity generation on the Android UI thread.
+  still owns the primary context/display. Private or link-local PWS2 streams arm gaze
+  automatically. Eye reads require Android permission, a resumed Activity and XR focus.
+  Only the dialog also requires Android window focus. Queued dialogs verify the Activity
+  generation on the UI thread; there is at most one eye prompt per Activity.
   The microphone prompt is deferred until a focused submitted frame.
 - Retry transient loader/session startup failures boundedly. Do not detach a hung
   vendor call and return an invalid Activity context to Android. A 4 s Destroy

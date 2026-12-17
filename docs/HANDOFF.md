@@ -3,17 +3,28 @@
 Prepared October 4, 2026, with dated updates below. Read [AGENTS.md](../AGENTS.md) first.
 Machine-specific state, raw captures, signing material and rollback snapshots stay outside this repo.
 
-## December 17: PICO dual-layer switch (paired Windows and headset)
+## December 17: PICO gaze activation and diagnostics (paired Windows and headset)
 
-Windows-only profile selection did not opt the headset into gaze. Presets, the advanced
-Inset switch and the Space Pro menu now use one projection plan. On requests 90 Hz PDF2
-and keeps a valid fixed cap. Off clears PDF1, Light and client FFR, keeps the game render
-and uses 3840x3840 Static for unsafe stream sizes. In VR, **right then Apply** works even
-when the PC already selected On; the same private peer must acknowledge and reconnect.
-Offline: 290 Python tests plus 113 subtests, pinned recipe verification and 310 Rust tests
-passed (two ignored). Next: verify the permission prompt, gaze response and both 5K-to-
-Static reconnects on the matched hardware. No headset or SteamVR session was used.
-See [Dual Inset](PICO-DUAL-INSET.md#switch-modes).
+The owner's pre-fix Space Pro run submitted both Inset layers successfully but reported
+37 seconds of zero valid gaze and 90–91 fallbacks/s with Android permission granted.
+The client required a menu acknowledgement retained only in RAM. That gate is gone.
+Each private or link-local PWS2 negotiation (DFE or Inset) now arms gaze automatically,
+including cold starts and PC-only changes. Reads still require Android eye permission,
+a resumed Activity, focused XR and an acknowledged view. Window focus gates the dialog
+only. Applying Off or a Static profile in VR revokes sharing before the PC replies.
+Public peers, Static and stream teardown disarm it.
+
+The preset, advanced switch and VR menu still select the same plan. On requests 90 Hz
+PDF2 and keeps a valid fixed cap. Off clears PDF1, Light and client FFR, preserves game
+render size and uses 3840x3840 Static for unsafe stream sizes. Compact and Full show
+**Gaze** only during PWS2. Active counts successful local sends, not tracking delivery.
+See [Dual Inset](PICO-DUAL-INSET.md#check-the-gaze-path) for the three logcat markers.
+
+Offline: 294 Python tests plus 114 subtests, pinned recipe replay and 318 Rust tests
+passed (two ignored). No deployment or live retest. Next: with a matched pair verify
+cold start, PC On, VR Off, denial/revocation, focus loss/refocus and both reconnects.
+Compare client sent/skipped with PC valid/held/fallback and check visible tracking
+before drawing conclusions about the feather.
 
 ## December 7: PICO NativeActivity launch and resume (client only)
 
@@ -145,7 +156,7 @@ Wi-Fi throughput, and sustained pacing remain separate acceptance steps.
 The separate PICO product now binds one immutable integer gaze grid to each composed, encoded,
 decoded and displayed frame. Three opt-in 4:4:4 profiles use an IP-byte cap including UDP, PWS2
 and redundancy. The 700/600 Mbps static references are unchanged. The dashboard and headset share
-the preset table; only the paired headset can opt in to eye data. Both LL4 redundancy and outer
+the preset table; see the December 17 entry for the current gaze gate. Both LL4 redundancy and outer
 chroma pruning default off. No live or perceptual performance claim follows from these changes.
 A real offscreen D3D11→Vulkan encode caught and fixed the CDF 5/3 sequence-code mismatch that
 handwritten packets missed. The synthetic checkerboard shifted quality inward at the same budget,

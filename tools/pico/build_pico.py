@@ -24,6 +24,7 @@ from tools.pico import artifacts
 
 LOCK = json.loads((REPO / "sources.lock.json").read_text(encoding="utf-8"))
 DEFAULT_ROOT = REPO.parent / "fast"
+LOCAL_ROOT = REPO / "ws" / "pico-fast"
 DEFAULT_TOOLS = REPO.parent / "tools"
 DEFAULT_SOURCES = REPO.parent / "research"
 ALVR = fb.TREES[0]
@@ -78,7 +79,7 @@ def clone_pinned(src, dest, sha):
                                          "--ignore-submodules=all"], text=True)
         artifacts.require(not dirty, f"modified pinned dependency: {dest}")
     else:
-        subprocess.run(["git", "-c", "core.longpaths=true", "clone", "-q", "--local", "--no-checkout",
+        subprocess.run(["git", "-c", "core.longpaths=true", "clone", "-q", "--no-local", "--no-checkout",
                         "--config", "core.autocrlf=false", "--config", "core.longpaths=true", src, dest], check=True)
         subprocess.run(["git", "-C", dest, "checkout", "-q", "--detach", sha], check=True)
     entries = subprocess.check_output(["git", "-C", dest, "ls-tree", "-rz", sha]).split(b"\0")
@@ -88,11 +89,23 @@ def clone_pinned(src, dest, sha):
             clone_pinned(src / path, dest / path, meta.split()[-1])
 
 
+def check_build_root(root):
+    # Allow exactly one explicitly selected, Git-ignored scratch tree in
+    # repo-only workspaces. Never sync over a checkout or a redirected ws/.
+    if root == LOCAL_ROOT:
+        artifacts.require(root.resolve() == LOCAL_ROOT and
+                          subprocess.run(["git", "check-ignore", "-q", "ws/pico-fast/"],
+                                         cwd=REPO).returncode == 0,
+                          "local build root must be an ignored, non-redirected scratch directory")
+    else:
+        artifacts.require(not root.resolve().is_relative_to(REPO), "build root must be outside the public repo")
+
+
 def reconstruct(root, sources, build=False):
+    check_build_root(root)
     dest = root / "research"
     artifacts.require(root != sources and not root.is_relative_to(sources) and not dest == sources,
                       "never use the input research tree as build root")
-    artifacts.require(not root.is_relative_to(REPO), "build root must be outside the public repo")
     root.mkdir(parents=True, exist_ok=True)
     marker = root / ".p4pw-build-root"
     if build:
@@ -190,13 +203,15 @@ def build_env(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", choices=["verify", "doctor", "test", "build"], nargs="?", default="build")
-    parser.add_argument("--root", type=Path, default=DEFAULT_ROOT)
+    parser.add_argument("--root", type=Path,
+                        default=LOCAL_ROOT if os.getenv("P4PW_REPO_BUILD") == "1" else DEFAULT_ROOT)
     parser.add_argument("--sources", type=Path, default=DEFAULT_SOURCES)
     parser.add_argument("--tools", type=Path, default=DEFAULT_TOOLS)
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--client", action="store_true")
     group.add_argument("--streamer", action="store_true")
     args = parser.parse_args(argv)
+    check_build_root(args.root.absolute())
     args.root, args.sources, args.tools = (p.resolve() for p in (args.root, args.sources, args.tools))
     if args.command == "verify":
         return reconstruct(args.root, args.sources)
@@ -215,6 +230,9 @@ def main(argv=None):
     if args.command == "test":
         crates = ("adb", "client_core", "client_openxr", "common", "dashboard", "filesystem", "graphics",
                   "packets", "server_core", "server_io", "server_openvr", "session", "system_info", "xtask")
+        # Rust tests link rlibs. Don't generate unused MSVC DLL import/export
+        # sidecars (localized "Creating library" is a rustc linker warning).
+        env["_LINK_"] = (env.get("_LINK_", "") + " /NOIMPLIB /NOEXP").strip()
         env.update(CARGO_NET_OFFLINE="true", CARGO_TARGET_DIR=str(root / "rust-target-phase-b"),
                    PATH=os.pathsep.join([str(alvr / "build/alvr_streamer_windows/bin/win64"),
                                          str(alvr / "openvr/bin/win64"), env["PATH"]]))

@@ -10,11 +10,13 @@ The separate [Dual Inset profile](PICO-DUAL-INSET.md) uses PDF2 instead of this 
 | Static 700 / 600 Mbps | Legacy Wi-Fi UDP; target codec rate | No gaze, 4:4:4 / 4:2:0 |
 | DFE 100–4000 Mbps fixed; 500 / 650 / 800 shortcuts | PWS2, **IP wire cap** | Full BT.709 4:4:4, CDF 5/3; Light by default, Balanced/Strong optional |
 
-A fresh install still defaults to static 700. On the same trusted private LAN, pair the two ends
-and explicitly apply a DFE profile in the **headset** settings menu. Choosing the server preset
-alone is not consent to gaze transmission. No eye extension, unsupported hardware, permission
-denial/revocation or a background session must not prevent video. Reselecting a preset never
-loops the permission dialog. After denial, permission can be granted in Android's app settings.
+A fresh install still defaults to Static 700. Choose a DFE profile on the PC **or** headset.
+Each negotiated PWS2 stream to a private or link-local peer automatically uses gaze with
+Android eye permission, including after a cold start. Use a trusted LAN only. A missing
+source, denial/revocation or loss of focus leaves video usable without gaze. Android's app
+settings can restore permission; reconnecting does not repeat a denied prompt. Apply Off
+in VR to stop sharing immediately and return to Static. See the
+[Gaze indicator and local diagnostics](PICO-DUAL-INSET.md#check-the-gaze-path).
 
 ## Plan B: binocular correction and lower-overhead presentation
 
@@ -89,8 +91,9 @@ or **1,032,352** with XOR4. At **4000 Mbps** those ceilings are **5,247,392** an
   that eye's FOV and mirrored in right X exactly once.
 * Reliable control carries views/geometry and acknowledgement on configuration changes. Optional
   samples ride tracking; a missing sample holds for up to two 90 Hz periods then returns smoothly
-  to the straight-ahead projection by about 100 ms. No forward prediction. Permission, focus and
-  consent are checked locally; telemetry contains only state, counts and time buckets.
+  to the straight-ahead projection by about 100 ms. No forward prediction. Peer eligibility,
+  permission, focus and Activity state are checked locally; gaze telemetry contains only
+  state, booleans, flags, counts and time buckets.
 * A 48-byte LE `PDF1` at the start of a complete codec frame identifies the stream, geometry,
   frame sequence, pose time, two integer shift pairs and codec length. Pose timestamps are **not**
   frame keys. The composition slot and decoded frame lease carry the applied grid; redrawing
@@ -380,8 +383,8 @@ data offsets. Zipalign and Windows ZIP verification passed. No deployment.
    plan; do not change existing SteamVR/PICO Connect driver registrations. Check the exact artifact
    hashes, independent app ID, actual 90 Hz period (~11.11 ms), a **fresh decoded frame** on both eyes,
    controller input, color/range and the 700/600 static references.
-2. Test no consent, deny, grant, revoke, focus loss, pause and resume; no repeat dialogs, no gaze
-   uplink while unauthorized, and usable static fallback. Verify nine-point gaze, head-only and
+2. Test Static, PC-only On, cold start, headset Off, deny, grant, revoke, focus loss, pause and resume;
+   no repeat dialogs, no unauthorized uplink and usable fallback. Verify nine-point gaze, head-only and
    eye-only movement, canted FOV, recenter/reconnect and repeated/held frames on both display paths.
    Inspect a synthetic seam/padding chart before using any human gaze. Do not capture raw tracking.
 3. Fix scene, resolution, refresh and clocks/thermal condition. At each IP cap compare Off /

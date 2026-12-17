@@ -1,6 +1,6 @@
 # PICO Dual-Projection Inset (4:4:4)
 
-**Opt-in; host acceptance only.** Use the matched Windows ZIP and PICO APK. No Quad Views
+**Optional profile.** Use the matched Windows ZIP and PICO APK. No Quad Views
 extension is required in a game. The two standard stereo projection layers give the **selected
 crop** the sample density of the virtual full eye. They do not turn the entire panel into a 5K
 panel, and do not guarantee an optical PPD, a fresh FPS rate, or a perceptual result.
@@ -13,14 +13,15 @@ panel, and do not guarantee an optical PPD, a fresh FPS rate, or a perceptual re
    stream and can restart SteamVR.
 2. **Space Pro:** hold both thumbsticks, select **Dual-layer inset** below Profile, push
    **right for On** or **left for Off**, then A/X to jump to Apply and A/X again to confirm.
-   Apply the mode separately from a profile or individual edits. **If Windows already shows
-   On, still push right and apply in VR** to consent to sharing gaze with this PC over trusted
-   private Wi-Fi. Allow eye tracking when prompted. Windows alone cannot grant consent.
+   Apply the mode separately from a profile or individual edits. **Either switch is enough.**
+   Allow eye tracking in Android when prompted. With permission already granted, a cold
+   start or PC-side On needs no second Apply in VR.
 3. **On** selects PyroWave CDF 5/3 Compute, 8-bit SDR/full-range 4:4:4, PWS2/UDP, 90 Hz
    requested and no single-layer warp. It retains an active fixed 100–4000 Mbps cap (even
    off-step); Adaptive or an invalid rate becomes 900 Mbps. The virtual eye stays exactly
    **5600x5176** or **5120x5120**; any other setting becomes **5120x5120**.
-4. **Off** selects pure single layer, including from a legacy DFE profile. It clears Inset,
+4. **Off** selects pure single layer, including from a legacy DFE profile. Applying Off
+   in VR stops gaze sharing immediately, before the PC replies. It clears Inset,
    PDF1 DFE, Light peripheral encoding, generic foveated encoding and client FFR. Bitrate,
    refresh, chroma and Game render resolution stay as configured. See the size rule below.
    Choosing a **DFE** profile separately still requests the older warped single layer.
@@ -31,13 +32,38 @@ changes **Game render resolution**. Set it separately to **5K** or **5.6K Inset*
 and check the game's actual render size at SteamVR global/per-app 100%. Upsampling a smaller
 render on the PC before cropping cannot supply missing detail.
 
-The headset sends an optional JSON `pico_inset` boolean. Missing means no toggle, **not**
-Off. After a matching applied/reconnect acknowledgement, only a PWS2 stream from the same
-private or link-local peer can use the existing foreground Activity permission bridge.
-Headset Off stops sharing immediately; Static or changing peer clears consent. This does
-not revoke Android's permission. Without consent, a supported gaze source or permission,
-the crop settles at head-forward (about 22 ms hold, fallback by 100 ms). After a denial,
-use Android app permissions; reconnecting does not loop permission prompts.
+The optional JSON `pico_inset` field still means **no change** when absent. At each video
+start, **Inset and DFE automatically share gaze with the connected private or link-local
+PC** after Android grants `com.picovr.permission.EYE_TRACKING`. This includes a different
+eligible PC on a later connection. Use a trusted LAN only; the transport is not encrypted.
+Static, public peers and disconnected sessions never share gaze. Selecting a Static
+profile in VR also stops sharing immediately. Off does not revoke Android permission.
+
+Reads require a live, resumed Activity, a focused OpenXR session, an acknowledged view
+and valid tracking. Android window focus is required to **post a dialog**, not to read
+with permission in a focused XR container. At most one request is posted per Activity;
+after denial or revocation use Android app permissions. Without usable input, video
+continues and the crop settles at head-forward (about 22 ms hold, fallback by 100 ms).
+
+### Check the gaze path
+
+Compact and Full show **Gaze** only on PWS2, even while waiting for PC statistics:
+**Active** means the client sent a valid sample, **No perm** means a permission or
+bridge block, **No track** means a missing or unusable tracking source, and **Center**
+means another fallback such as focus loss or a pending view acknowledgement.
+Active does not prove arrival, server selection or visible crop motion.
+
+- Android logcat: `[P4PW_GAZE_INIT]` records extension, system support, action,
+  binding suggestion and space creation once per interaction setup. `[P4PW_PERM]`
+  records permission transitions.
+- Tag `q3pw_copy`: `[P4PW_GAZE_CLIENT]` reports the first poll and at most one line
+  per second thereafter. The overlay state changes on each transition; fast transitions
+  coalesce to the latest state in the log. `sent` and `skipped` count input polls since
+  the last line, **not frames**. Flags are zero and booleans false for stages not reached.
+  `window_focus=false` can coexist with `Active`.
+- Compare the PC's `[P4PW_GAZE]` valid/held/fallback counts. If the client is Active
+  but the PC stays in fallback, check transport, geometry acknowledgements and freshness
+  before changing the feather. Keep only state, flags and counts, never eye data.
 
 ### Single-layer resolution on Off
 
@@ -163,7 +189,10 @@ three tiles independently left each held-out tile bit-identical after decode:
 This distinguishes cross-tile bleed from the normal quantization error of the textured
 chart. An IP cap is not measured Wi-Fi payload or airtime.
 
-Run in the isolated build tree, with SteamVR not running:
+Run from the repo with SteamVR not running. By default `build_pico.py` uses the
+sibling `fast/`. To isolate its working tree and outputs **inside** the checkout,
+set `$env:P4PW_REPO_BUILD = '1'` for the build commands. Only Git-ignored
+`ws/pico-fast/` is eligible; toolchain and pinned input locations are unchanged.
 
 ```powershell
 python -m pytest -q tests

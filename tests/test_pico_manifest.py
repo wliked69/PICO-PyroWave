@@ -41,6 +41,17 @@ def elf(*alignments):
 
 
 class PicoManifestTests(unittest.TestCase):
+    def test_only_the_dedicated_ignored_local_build_root_is_eligible(self):
+        for path in (build.REPO, build.REPO / "ws", build.REPO / "ws/edit", build.REPO / "patches"):
+            with self.assertRaisesRegex(ValueError, "build root"):
+                build.check_build_root(path)
+        with patch("subprocess.run") as git:
+            git.return_value.returncode = 0
+            build.check_build_root(build.LOCAL_ROOT)
+            git.return_value.returncode = 1
+            with self.assertRaisesRegex(ValueError, "ignored"):
+                build.check_build_root(build.LOCAL_ROOT)
+
     def test_product_metadata_and_permission_boundaries(self):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "Cargo.toml"
