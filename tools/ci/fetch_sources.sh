@@ -42,6 +42,7 @@ if [ "${P4PW_PICO:-0}" = 1 ]; then
     git -C "$dest/ALVR-20.13.0" apply --binary --whitespace=error "$repo/patches/pico-dual-inset-alvr.patch"
     git -C "$dest/ALVR-20.13.0" apply --binary --whitespace=error "$repo/patches/pico-windows-restart-alvr.patch"
     git -C "$dest/ALVR-20.13.0" apply --binary --whitespace=error "$repo/patches/pico-android-lifecycle-alvr.patch"
+    git -C "$dest/ALVR-20.13.0" apply --binary --whitespace=error "$repo/patches/pico-inset-toggle-alvr.patch"
     cp "$repo/tools/pico/phase_b_vectors.json" "$dest/ALVR-20.13.0/alvr/packets/src/phase_b_vectors.json"
 fi
 cp "$repo/tools/foveation/light.glsl" "$dest/ALVR-20.13.0/alvr/graphics/resources/light_foveation.glsl"

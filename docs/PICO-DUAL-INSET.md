@@ -7,26 +7,54 @@ panel, and do not guarantee an optical PPD, a fresh FPS rate, or a perceptual re
 
 ## Switch modes
 
-1. Select **PICO 5K Dual-Projection Inset (900 Mbps 4:4:4)** in the Dashboard, or **PICO 5K Inset**
-   under **Profile** in the headset menu (hold both thumbsticks). The profile selects PyroWave
-   CDF 5/3, SDR/full-range BT.709 4:4:4, PWS2/UDP, fixed 900 Mbps IP cap, protection Off,
-   90 Hz requested and virtual Stream resolution **5120x5120**. Mode and size changes may
-   restart SteamVR, as for other encoder geometry changes.
-2. Set **Game render resolution** independently to **5K** for the 5120 canvas; verify what the
-   game really renders at SteamVR global/per-app 100%. For the matching 5600x5176 mode, select
-   **5.6K Inset** in both size lists. Inset takes those exact virtual dimensions, without the
-   single-layer 32px rounding. A game rendering below this size is resampled on the PC before
-   the integer crop; it cannot supply missing detail.
-3. Apply the profile **on the headset** to opt in to sharing gaze with the paired PC on a
-   trusted private Wi-Fi LAN. Windows selection alone does not grant consent. Without gaze,
-   including permission denial, the crop settles on the head-forward ray. Samples hold for
-   about 22 ms and fall back by 100 ms; there is no gaze timestamp lookup at presentation.
-4. To switch back, choose **PICO Wi-Fi 444** (Static), **PICO 4K DFE** (Light),
-   **4K DFE Balanced**, or **4K DFE Strong**. The older 500/650/800 profiles still use PDF1.
-   The new shortcuts do not change the default or the legacy inverse. The advanced
-   **PICO Dual-Projection Inset (4:4:4)** switch maps to
-   `session_settings.video.pyrowave.pico_inset`; when on it takes precedence over the
-   legacy DFE switch. Missing fields in old session files mean off.
+1. **Dashboard → Presets → Dual-layer foveated inset** is between Streaming profile and
+   Stream resolution. **Video → PyroWave → PICO Dual-Projection Inset (4:4:4)** uses the
+   same setting and transaction. Save the game first: mode or size changes reconnect the
+   stream and can restart SteamVR.
+2. **Space Pro:** hold both thumbsticks, select **Dual-layer inset** below Profile, push
+   **right for On** or **left for Off**, then A/X to jump to Apply and A/X again to confirm.
+   Apply the mode separately from a profile or individual edits. **If Windows already shows
+   On, still push right and apply in VR** to consent to sharing gaze with this PC over trusted
+   private Wi-Fi. Allow eye tracking when prompted. Windows alone cannot grant consent.
+3. **On** selects PyroWave CDF 5/3 Compute, 8-bit SDR/full-range 4:4:4, PWS2/UDP, 90 Hz
+   requested and no single-layer warp. It retains an active fixed 100–4000 Mbps cap (even
+   off-step); Adaptive or an invalid rate becomes 900 Mbps. The virtual eye stays exactly
+   **5600x5176** or **5120x5120**; any other setting becomes **5120x5120**.
+4. **Off** selects pure single layer, including from a legacy DFE profile. It clears Inset,
+   PDF1 DFE, Light peripheral encoding, generic foveated encoding and client FFR. Bitrate,
+   refresh, chroma and Game render resolution stay as configured. See the size rule below.
+   Choosing a **DFE** profile separately still requests the older warped single layer.
+
+The **PICO 5K Dual-Projection Inset (900 Mbps 4:4:4)** profile (**PICO 5K Inset** in VR)
+remains a full preset, including 900 Mbps, protection Off and 5120x5120. Neither switch
+changes **Game render resolution**. Set it separately to **5K** or **5.6K Inset** to match,
+and check the game's actual render size at SteamVR global/per-app 100%. Upsampling a smaller
+render on the PC before cropping cannot supply missing detail.
+
+The headset sends an optional JSON `pico_inset` boolean. Missing means no toggle, **not**
+Off. After a matching applied/reconnect acknowledgement, only a PWS2 stream from the same
+private or link-local peer can use the existing foreground Activity permission bridge.
+Headset Off stops sharing immediately; Static or changing peer clears consent. This does
+not revoke Android's permission. Without consent, a supported gaze source or permission,
+the crop settles at head-forward (about 22 ms hold, fallback by 100 ms). After a denial,
+use Android app permissions; reconnecting does not loop permission prompts.
+
+### Single-layer resolution on Off
+
+Keep an Absolute stream size only when **both axes are explicit, each 32–4096 inclusive
+and divisible by 32**. Scale, implicit height, unaligned sizes and larger virtual canvases
+fall back to **3840x3840 per eye** (the existing 4K Static preset). This conservative
+transition rule is not a universal panel limit or a ban on other manual size selections.
+
+- Static encodes SBS, not the PDF2 atlas. The fallback is 7680x3840 coded and 11520x1920
+  packed 4:4:4. Even the retained 4096-square case is 8192x4096 coded and 12288x2048
+  packed, inside the 16384 D3D11/PyroWave extent and the 16384 layout-7 example in
+  [Phase B](PICO-PHASE-B.md#boundary-audit). XR still fits the output to the smaller
+  of both eyes' reported maxima and the GLES limit; the coded source is separate.
+- With both PICO modes false, `uses_pws2()` is false. The matched Wi-Fi pair returns to
+  legacy PyroWave UDP slices, not PDF1 or PDF2. The 64 MiB limit applies to a compressed
+  frame, not its texture. A fixed IP cap becomes the same numeric **codec** target.
+  Allocation, actual reconnect and gaze steering still require headset acceptance.
 
 The PC luma **Sharpening** control (location PC) sharpens the Inset only, using a clamped cross
 kernel. Background uses an area box in linear light. It shares the BT.709 matrix and uses the

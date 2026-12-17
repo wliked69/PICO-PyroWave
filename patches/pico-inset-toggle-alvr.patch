@@ -1,0 +1,1217 @@
+diff --git a/alvr/client_core/src/connection.rs b/alvr/client_core/src/connection.rs
+index 1ca2f9f..cd1ff85 100644
+--- a/alvr/client_core/src/connection.rs
++++ b/alvr/client_core/src/connection.rs
+@@ -19,13 +19,17 @@ use alvr_packets::{
+     StreamConfigPacket, Tracking, VideoPacketHeader, VideoStreamingCapabilities, ViewParams, AUDIO,
+     HAPTICS, STATISTICS, TRACKING, VIDEO,
+ };
+-use alvr_session::{settings_schema::Switch, SocketProtocol};
++use alvr_session::{
++    headset_settings::{HeadsetSettingsAck, HeadsetSettingsRequest},
++    settings_schema::Switch, SocketProtocol,
++};
+ use alvr_sockets::{
+     ControlSocketSender, PeerType, ProtoControlSocket, StreamSender, StreamSocketBuilder,
+     KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT,
+ };
+ use std::{
+     collections::VecDeque,
++    net::IpAddr,
+     sync::{mpsc, Arc},
+     thread,
+     time::{Duration, Instant},
+@@ -65,13 +69,19 @@ const MAX_UNREAD_PACKETS: usize = 10; // Applies per stream
+ 
+ pub type DecoderCallback = dyn FnMut(Duration, &[u8], Option<alvr_packets::pws2::FrameMeta>) -> bool + Send;
+ 
++#[derive(Default)]
++struct GazeConsent {
++    pending_request: Option<u32>,
++    approved_peer: Option<IpAddr>,
++    active: bool,
++}
++
+ #[derive(Default)]
+ pub struct ConnectionContext {
+     pub pico_openxr: bool,
+     pub pico_drained: std::sync::atomic::AtomicBool,
+     pub dfe_stream:Mutex<Option<alvr_packets::pws2::StreamV2>>,
+-    pub dfe_peer:Mutex<Option<std::net::IpAddr>>,
+-    pub consent_peer:Mutex<Option<std::net::IpAddr>>,
++    gaze: Mutex<GazeConsent>,
+     pub geometry:std::sync::atomic::AtomicU32,
+     pub acknowledged:std::sync::atomic::AtomicU32,    pub state: RwLock<ConnectionState>,
+     pub disconnected_notif: Condvar,
+@@ -91,7 +101,7 @@ pub struct ConnectionContext {
+     pub velocities_multiplier: RwLock<f32>,
+     pub max_prediction: RwLock<Duration>,
+     pub performance: RwLock<Option<(alvr_packets::PerformanceSnapshot, Instant)>>,
+-    pub settings_ack: Mutex<Option<alvr_session::headset_settings::HeadsetSettingsAck>>,
++    pub settings_ack: Mutex<Option<HeadsetSettingsAck>>,
+ }
+ 
+ impl ConnectionContext {
+@@ -99,10 +109,59 @@ impl ConnectionContext {
+         Self { pico_openxr, pico_drained: std::sync::atomic::AtomicBool::new(true), ..Self::default() }
+     }
+ 
++    // Only an explicit Apply in the headset can arm the foreground permission
++    // bridge. Windows selection and an old server ignoring the field cannot.
++    pub fn menu_request(&self, request: &HeadsetSettingsRequest) {
++        let share = request.profile.as_deref()
++            .map(alvr_session::beta::is_pico_dfe_profile)
++            .or(request.pico_inset);
++        let mut gaze = self.gaze.lock();
++        gaze.pending_request = (share == Some(true)).then_some(request.request_id);
++        if share == Some(false) {
++            *gaze = GazeConsent::default();
++        }
++    }
++
++    fn menu_ack(&self, peer: IpAddr, ack: HeadsetSettingsAck) {
++        let mut gaze = self.gaze.lock();
++        if gaze.pending_request == Some(ack.request_id) {
++            gaze.pending_request = None;
++            if ack.applied && ack.reconnect {
++                // Do not post a dialog from the outgoing stream: its Drop
++                // cancels outstanding foreground permission callbacks.
++                gaze.approved_peer = Some(peer);
++            }
++        }
++        *self.settings_ack.lock() = Some(ack);
++    }
++
++    fn begin_video(&self, peer: IpAddr, stream: Option<alvr_packets::pws2::StreamV2>) {
++        let private = match peer {
++            IpAddr::V4(v) => v.is_private() || v.is_link_local(),
++            IpAddr::V6(v) => v.is_unique_local() || v.is_unicast_link_local(),
++        };
++        let mut gaze = self.gaze.lock();
++        if !private || stream.is_none() || gaze.approved_peer != Some(peer) {
++            *gaze = GazeConsent::default();
++        } else {
++            gaze.active = true;
++        }
++        *self.dfe_stream.lock() = stream;
++    }
++
++    pub fn dfe_consent(&self) -> bool {
++        self.gaze.lock().active
++    }
++
+     /// Drop everything tied to the stream that just ended.
+     fn end_stream(&self) {
+         *self.dfe_stream.lock()=None;
+-        *self.dfe_peer.lock()=None;
++        {
++            let mut gaze = self.gaze.lock();
++            gaze.pending_request = None;
++            gaze.active = false;
++        }
++        *self.settings_ack.lock() = None;
+         self.acknowledged.store(0,std::sync::atomic::Ordering::Release);
+         *self.performance.write() = None;
+         *self.control_sender.lock() = None;
+@@ -328,8 +387,6 @@ fn connection_pipeline(
+             alvr_common::con_bail!("Invalid PWS2 negotiation");
+         }
+     }
+-    *ctx.dfe_stream.lock()=pws2;*ctx.dfe_peer.lock()=Some(server_ip);
+-    if *ctx.consent_peer.lock()!=Some(server_ip){*ctx.consent_peer.lock()=None;}
+     ctx.geometry.store(0,std::sync::atomic::Ordering::Release);ctx.acknowledged.store(0,std::sync::atomic::Ordering::Release);
+     let streaming_start_event = ClientCoreEvent::StreamingStarted(Box::new(stream_config.clone()));
+ 
+@@ -449,6 +506,8 @@ fn connection_pipeline(
+         }
+     } else { None };
+ 
++    // A negotiation that returned Restarting never owns consent or a video receiver.
++    ctx.begin_video(server_ip, pws2);
+     info!("Connected to server");
+ 
+     let mut video_receiver =
+@@ -728,7 +787,7 @@ fn connection_pipeline(
+                             text.strip_prefix(alvr_packets::HEADSET_SETTINGS_ACK_PREFIX)
+                         {
+                             if let Ok(ack) = serde_json::from_str(json) {
+-                                *ctx.settings_ack.lock() = Some(ack);
++                                ctx.menu_ack(server_ip, ack);
+                             }
+                         }
+                     }
+@@ -838,6 +897,74 @@ fn connection_pipeline(
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use alvr_packets::{
++        inset::InsetGeometry,
++        pws2::{ProjectionGeometry, Protection, StreamV2},
++    };
++
++    fn inset_stream() -> Option<StreamV2> {
++        Some(StreamV2 {
++            epoch: 1,
++            geometry: ProjectionGeometry::Inset(InsetGeometry::new(1, [5120; 2]).unwrap()),
++            mode: Protection::Off, cap_mbps: 900, mtu: 1500, ipv6: false,
++        })
++    }
++
++    fn ack(request_id: u32, applied: bool, reconnect: bool) -> HeadsetSettingsAck {
++        HeadsetSettingsAck { request_id, applied, reconnect, message: String::new() }
++    }
++
++    #[test]
++    fn headset_on_and_inset_profile_arm_the_same_gaze_gate_after_reconnect() {
++        let peer = IpAddr::from([192, 168, 1, 1]);
++        for request in [
++            HeadsetSettingsRequest { pico_inset: Some(true), ..Default::default() },
++            HeadsetSettingsRequest { profile: Some(alvr_session::beta::PICO_WIFI_INSET.into()), ..Default::default() },
++        ] {
++            let ctx = ConnectionContext::new(true);
++            ctx.begin_video(peer, inset_stream());
++            assert!(!ctx.dfe_consent(), "PC selection is not consent");
++            ctx.menu_request(&request);
++            ctx.menu_ack(peer, ack(0, true, true));
++            assert!(!ctx.dfe_consent(), "outgoing stream must not post the dialog");
++            ctx.end_stream();
++            ctx.begin_video(peer, inset_stream());
++            assert!(ctx.dfe_consent());
++            ctx.menu_request(&HeadsetSettingsRequest { bitrate_mbps: Some(800), ..Default::default() });
++            assert!(ctx.dfe_consent());
++            ctx.menu_request(&HeadsetSettingsRequest { pico_inset: Some(false), ..Default::default() });
++            assert!(!ctx.dfe_consent(), "Off revokes even before the ack");
++            ctx.end_stream();
++            ctx.begin_video(peer, inset_stream());
++            assert!(!ctx.dfe_consent());
++        }
++    }
++
++    #[test]
++    fn gaze_needs_matching_applied_ack_private_peer_and_pws2() {
++        let peer = IpAddr::from([192, 168, 1, 1]);
++        let other = IpAddr::from([192, 168, 1, 2]);
++        let public = IpAddr::from([203, 0, 113, 1]);
++        for (sent, next, reply, video) in [
++            (peer, peer, ack(0, false, false), inset_stream()),
++            (peer, peer, ack(0, true, false), inset_stream()), // pre-toggle server
++            (peer, peer, ack(1, true, true), inset_stream()),
++            (peer, other, ack(0, true, true), inset_stream()),
++            (public, public, ack(0, true, true), inset_stream()),
++            (peer, peer, ack(0, true, true), None),
++        ] {
++            let ctx = ConnectionContext::new(true);
++            ctx.begin_video(sent, None);
++            ctx.menu_request(&HeadsetSettingsRequest { pico_inset: Some(true), ..Default::default() });
++            ctx.menu_ack(sent, reply);
++            ctx.end_stream();
++            ctx.begin_video(next, video);
++            assert!(!ctx.dfe_consent());
++            ctx.end_stream();
++            ctx.begin_video(peer, inset_stream());
++            assert!(!ctx.dfe_consent());
++        }
++    }
+ 
+     #[test]
+     fn pico_disconnect_is_not_lost_if_decoder_or_socket_exits_before_wait() {
+diff --git a/alvr/client_core/src/lib.rs b/alvr/client_core/src/lib.rs
+index 327644b..f8d9424 100644
+--- a/alvr/client_core/src/lib.rs
++++ b/alvr/client_core/src/lib.rs
+@@ -299,11 +299,8 @@ impl ClientCoreContext {
+         &self,
+         request: alvr_session::headset_settings::HeadsetSettingsRequest,
+     ) -> bool {
+-        if let Some(profile)=request.profile.as_deref(){
+-            let peer=*self.connection_context.dfe_peer.lock();
+-            *self.connection_context.consent_peer.lock()=peer.filter(|_|alvr_session::beta::is_pico_dfe_profile(profile));
+-        }
+         if let Some(sender) = &mut *self.connection_context.control_sender.lock() {
++            self.connection_context.menu_request(&request);
+             sender
+                 .send(&alvr_packets::encode_reserved_client_control_packet(
+                     &ReservedClientControlPacket::HeadsetSettings(request),
+@@ -344,8 +341,8 @@ impl ClientCoreContext {
+         }
+     }
+ 
+-    pub fn dfe_consent(&self)->bool{
+-        let ctx=&self.connection_context;let p=*ctx.dfe_peer.lock();p.is_some_and(|ip|match ip{std::net::IpAddr::V4(v)=>v.is_private() || v.is_link_local(),std::net::IpAddr::V6(v)=>v.is_unique_local() || v.is_unicast_link_local()}) && *ctx.consent_peer.lock()==p && ctx.dfe_stream.lock().is_some()
++    pub fn dfe_consent(&self) -> bool {
++        self.connection_context.dfe_consent()
+     }
+     pub fn invalidate_dfe_views(&self){self.connection_context.acknowledged.store(0,std::sync::atomic::Ordering::Release);}
+     pub fn dfe_view_id(&self)->u32{self.connection_context.acknowledged.load(std::sync::atomic::Ordering::Acquire)}
+diff --git a/alvr/client_core/src/performance.rs b/alvr/client_core/src/performance.rs
+index 3535283..30f6c79 100644
+--- a/alvr/client_core/src/performance.rs
++++ b/alvr/client_core/src/performance.rs
+@@ -219,6 +219,7 @@ pub struct MenuInput {
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum MenuRow {
+     Profile,
++    PicoInset,
+     Refresh,
+     Bitrate,
+     StreamSize,
+@@ -274,6 +275,10 @@ pub struct SettingsMenu {
+     overlay: OverlayMode,
+     pyrowave: bool,
+     pws2: bool,
++    running_inset: bool,
++    // Explicit direction, not just a difference from the PC setting: reapplying
++    // On is the headset opt-in when Windows already selected Inset.
++    inset_edit: Option<bool>,
+     next_request_id: u32,
+     pub pending: Option<(u32, Instant)>,
+     pub status: String,
+@@ -405,12 +410,20 @@ impl SettingsMenu {
+             overlay,
+             pyrowave,
+             pws2: false,
++            running_inset: false,
++            inset_edit: None,
+             next_request_id: 1,
+             pending: None,
+             status: String::new(),
+         }
+     }
+ 
++    pub fn with_pico_inset(mut self, running: bool) -> Self {
++        self.rows.insert(1, MenuRow::PicoInset);
++        self.running_inset = running;
++        self
++    }
++
+     pub fn with_pws2_cap(mut self, cap_mbps: u32) -> Self {
+         self.pws2 = true;
+         // A Dashboard value need not be on the headset menu's 50 Mbps step.
+@@ -434,6 +447,7 @@ impl SettingsMenu {
+     pub fn needs_reconnect(&self) -> bool {
+         let (a, b) = (&self.values, &self.initial);
+         self.profile_changed()
++            || self.inset_edit.is_some()
+             || (self.pws2 && a.bitrate_mbps != b.bitrate_mbps)
+             || (a.refresh_hz - b.refresh_hz).abs() >= 0.01
+             || a.chroma_444 != b.chroma_444
+@@ -453,21 +467,22 @@ impl SettingsMenu {
+             .profile_changed()
+             .then(|| self.profile.map(|i| self.profiles[i].0.clone()))
+             .flatten();
+-        let request = if profile.is_some() {
++        let request = if profile.is_some() || self.inset_edit.is_some() {
+             HeadsetSettingsRequest {
+                 request_id: self.next_request_id,
+                 profile,
++                pico_inset: self.inset_edit,
+                 ..Default::default()
+             }
+         } else {
+             HeadsetSettingsRequest {
+-            request_id: self.next_request_id,
+-            refresh_hz: ((a.refresh_hz - b.refresh_hz).abs() >= 0.01).then_some(a.refresh_hz),
+-            bitrate_mbps: (a.bitrate_mbps != b.bitrate_mbps).then_some(a.bitrate_mbps),
+-            chroma_444: (a.chroma_444 != b.chroma_444).then_some(a.chroma_444),
+-            stream_percent: changed_resolution(a.stream_eye, b.stream_eye, &self.stream_choices),
+-            render_percent: changed_resolution(a.render_eye, b.render_eye, &self.render_choices),
+-            profile: None,
++                request_id: self.next_request_id,
++                refresh_hz: ((a.refresh_hz - b.refresh_hz).abs() >= 0.01).then_some(a.refresh_hz),
++                bitrate_mbps: (a.bitrate_mbps != b.bitrate_mbps).then_some(a.bitrate_mbps),
++                chroma_444: (a.chroma_444 != b.chroma_444).then_some(a.chroma_444),
++                stream_percent: changed_resolution(a.stream_eye, b.stream_eye, &self.stream_choices),
++                render_percent: changed_resolution(a.render_eye, b.render_eye, &self.render_choices),
++                ..Default::default()
+             }
+         };
+         self.next_request_id = self.next_request_id.wrapping_add(1);
+@@ -476,6 +491,9 @@ impl SettingsMenu {
+ 
+     /// A live change (bitrate) becomes the new baseline once the server confirms it.
+     pub fn confirm_applied(&mut self) {
++        // An older streamer can ignore the new field and acknowledge no changes.
++        // Only a new negotiated stream can change the running projection.
++        self.inset_edit = None;
+         self.initial = self.values.clone();
+         self.initial_profile = self.profile;
+     }
+@@ -491,12 +509,15 @@ impl SettingsMenu {
+         if input.horizontal != 0 {
+             let d = input.horizontal;
+             let row = self.selected_row();
+-            // A profile sets every value, so picking one drops the value edits, and editing a
+-            // value leaves the profile the session runs with.
+-            if row == MenuRow::Profile {
+-                self.values = self.initial.clone();
+-            } else if !matches!(row, MenuRow::Overlay | MenuRow::Apply | MenuRow::Close) {
+-                self.profile = self.initial_profile;
++            // Profile, projection and individual edits are mutually exclusive.
++            if !matches!(row, MenuRow::Overlay | MenuRow::Apply | MenuRow::Close) {
++                self.inset_edit = None;
++                if row != MenuRow::Profile {
++                    self.profile = self.initial_profile;
++                }
++                if matches!(row, MenuRow::Profile | MenuRow::PicoInset) {
++                    self.values = self.initial.clone();
++                }
+             }
+             let v = &mut self.values;
+             match row {
+@@ -511,6 +532,7 @@ impl SettingsMenu {
+                         self.profile = Some(index as usize);
+                     }
+                 }
++                MenuRow::PicoInset => self.inset_edit = Some(d > 0),
+                 MenuRow::Refresh => {
+                     let index = self
+                         .refresh_rates
+@@ -599,6 +621,9 @@ impl SettingsMenu {
+                          together; Quality 120 is the best over USB."
+                     .into(),
+             },
++            MenuRow::PicoInset => "Left: pure single layer. Right: On, even if already set on PC.\n\
++                                   Apply On to share gaze with this PC on trusted Wi-Fi."
++                .into(),
+             MenuRow::Refresh => "Higher is smoother with lower latency, but each frame gets fewer\n\
+                                  bits and less decode time. 120 Hz is the best balance."
+                 .into(),
+@@ -622,6 +647,14 @@ impl SettingsMenu {
+             MenuRow::Overlay => "Performance overlay: Compact, Full or Hidden. A short press of\n\
+                                  both thumbsticks also cycles it."
+                 .into(),
++            MenuRow::Apply if self.inset_edit == Some(true) => {
++                "Enable dual projection at 90 Hz and share gaze with this PC.\n\
++                 Allow eye tracking on the headset. SteamVR may restart.".into()
++            }
++            MenuRow::Apply if self.inset_edit == Some(false) => {
++                "Pure single layer without DFE or FFR. Unsafe stream sizes\n\
++                 return to 3840 x 3840 per eye. SteamVR may restart.".into()
++            }
+             MenuRow::Apply if self.pws2 => {
+                 "Saves on the PC and reconnects the stream. A profile can\n\
+                  restart SteamVR: save your game first."
+@@ -643,13 +676,33 @@ impl SettingsMenu {
+                 let (label, value, changed, adjustable) = match row {
+                     MenuRow::Profile => (
+                         "Profile",
+-                        match self.profile {
++                        match self.profile.filter(|_| self.inset_edit.is_none()) {
+                             Some(p) => self.profiles[p].1.label.into(),
+                             None => "Custom".into(),
+                         },
+                         self.profile_changed(),
+                         !self.profiles.is_empty(),
+                     ),
++                    MenuRow::PicoInset => {
++                        let on = if self.profile_changed() {
++                            self.profile.is_some_and(|p| self.profiles[p].0 == alvr_session::beta::PICO_WIFI_INSET)
++                        } else {
++                            self.inset_edit.unwrap_or(self.running_inset)
++                        };
++                        let label = if on {
++                            "On"
++                        } else if self.pws2 && self.inset_edit.is_none() && !self.profile_changed() {
++                            "Off (DFE active)"
++                        } else {
++                            "Off"
++                        };
++                        (
++                            "Dual-layer inset",
++                            label.into(),
++                            self.inset_edit.is_some() || on != self.running_inset,
++                            true,
++                        )
++                    }
+                     MenuRow::Refresh => (
+                         "Refresh rate",
+                         format!("{:.0} Hz", v.refresh_hz),
+@@ -837,6 +890,58 @@ mod tests {
+     const A: MenuInput = MenuInput { vertical: 0, horizontal: 0, confirm: true, back: false };
+     const B: MenuInput = MenuInput { vertical: 0, horizontal: 0, confirm: false, back: true };
+ 
++    #[test]
++    fn only_swan_adds_a_direct_inset_choice_and_can_reapply_windows_on() {
++        let new = || SettingsMenu::new(values(), &[90., 120.], OverlayMode::Compact, true);
++        assert!(!new().rows.contains(&MenuRow::PicoInset));
++        for (running, on) in [(false, true), (true, false), (true, true), (false, false)] {
++            let mut menu = new().with_pico_inset(running);
++            press(&mut menu, DOWN);
++            assert_eq!(menu.selected_row(), MenuRow::PicoInset);
++            assert_eq!(menu.lines()[1].value, if running { "On" } else { "Off" });
++            assert!(menu.help().contains("share gaze"));
++            assert!(!menu.has_changes());
++            assert_eq!(menu.request().pico_inset, None);
++            for _ in 0..2 {
++                press(&mut menu, if on { RIGHT } else { LEFT });
++            }
++            assert!(menu.needs_reconnect() && menu.lines()[1].changed);
++            assert_eq!(menu.lines()[1].value, if on { "On" } else { "Off" });
++            press(&mut menu, A);
++            assert_eq!(menu.selected_row(), MenuRow::Apply);
++            assert_eq!(menu.help().contains("share gaze"), on);
++            let MenuAction::Apply(req) = press(&mut menu, A) else { panic!("no request") };
++            assert_eq!(req, HeadsetSettingsRequest {
++                request_id: 2, pico_inset: Some(on), ..Default::default()
++            });
++        }
++    }
++
++    #[test]
++    fn profile_toggle_and_value_edits_never_send_two_plans() {
++        let mut m = SettingsMenu::new(values(), &[90., 120.], OverlayMode::Compact, true)
++            .with_pico_inset(false).with_pws2_cap(1234);
++        press(&mut m, RIGHT);
++        assert!(m.request().profile.is_some());
++        press(&mut m, DOWN);
++        press(&mut m, RIGHT);
++        assert_eq!(m.request().profile, None);
++        press(&mut m, DOWN);
++        press(&mut m, DOWN);
++        press(&mut m, LEFT);
++        assert_eq!(m.request().pico_inset, None);
++        assert_eq!(m.values().bitrate_mbps, 1184);
++        press(&mut m, MenuInput { vertical: -2, ..Default::default() });
++        press(&mut m, LEFT); // Clear single-layer DFE even though Inset wasn't active.
++        assert_eq!(m.request().bitrate_mbps, None);
++        assert_eq!(m.values().bitrate_mbps, 1234);
++        assert_eq!(m.request().pico_inset, Some(false));
++        press(&mut m, MenuInput { vertical: -1, ..Default::default() });
++        press(&mut m, RIGHT);
++        assert_eq!(m.request().pico_inset, None);
++        assert!(m.request().profile.is_some());
++    }
++
+     #[test]
+     fn bitrate_only_change_sends_just_bitrate_and_stays_live() {
+         let mut m = menu();
+diff --git a/alvr/client_openxr/src/performance.rs b/alvr/client_openxr/src/performance.rs
+index e02e242..4636cff 100644
+--- a/alvr/client_openxr/src/performance.rs
++++ b/alvr/client_openxr/src/performance.rs
+@@ -125,6 +125,7 @@ struct StreamInfo {
+     pyrowave: bool,
+     bitrate_mbps: Option<u64>,
+     pws2_cap_mbps: Option<u32>,
++    pico_inset: bool,
+     chroma_444: bool,
+     stream_eye: (u32, u32),
+     render_eye: (u32, u32),
+@@ -147,7 +148,7 @@ pub struct PerformanceOverlay {
+     local_space: xr::Space,
+     strip: Surface,
+     panel: Surface,
+-    /// The menu is taller than the stats panel: nine rows and the selected row's help
++    /// Up to ten rows plus the selected row's help
+     menu_panel: Surface,
+     rasterizer: PanelRasterizer,
+     chord: ThumbstickChord,
+@@ -251,6 +252,7 @@ impl PerformanceOverlay {
+                 _ => None,
+             },
+             pws2_cap_mbps: n.pws2.map(|s| s.cap_mbps),
++            pico_inset: n.pws2.is_some_and(|s| s.geometry.inset().is_some()),
+             chroma_444: pyrowave && v.pyrowave.chroma_444,
+             stream_eye: configured(&v.transcoding_view_resolution),
+             render_eye: configured(&v.emulated_headset_view_resolution),
+@@ -303,6 +305,11 @@ impl PerformanceOverlay {
+             self.mode,
+             stream.pyrowave,
+         );
++        let menu = if self.swan {
++            menu.with_pico_inset(stream.pico_inset)
++        } else {
++            menu
++        };
+         self.menu = Some(if let Some(cap) = stream.pws2_cap_mbps {
+             menu.with_pws2_cap(cap)
+         } else {
+diff --git a/alvr/dashboard/src/dashboard/components/settings.rs b/alvr/dashboard/src/dashboard/components/settings.rs
+index bd2963b..46016d2 100644
+--- a/alvr/dashboard/src/dashboard/components/settings.rs
++++ b/alvr/dashboard/src/dashboard/components/settings.rs
+@@ -4,10 +4,10 @@ use super::{
+ };
+ use crate::dashboard::ServerRequest;
+ use alvr_gui_common::{theme, DisplayString};
+-use alvr_packets::{AudioDevicesList, PathValuePair};
++use alvr_packets::{parse_path, AudioDevicesList, PathSegment, PathValuePair};
+ use alvr_session::{
+     headset_settings::{MAX_BITRATE_MBPS, MIN_BITRATE_MBPS},
+-    SessionSettings, Settings,
++    SessionConfig, SessionSettings, Settings,
+ };
+ use eframe::egui::{self, Align, Frame, Grid, Layout, RichText, ScrollArea, Ui};
+ #[cfg(target_arch = "wasm32")]
+@@ -134,7 +134,7 @@ impl SettingsTab {
+         }
+     }
+ 
+-    pub fn ui(&mut self, ui: &mut Ui) -> Vec<ServerRequest> {
++    pub fn ui(&mut self, ui: &mut Ui, session: Option<&SessionConfig>) -> Vec<ServerRequest> {
+         let mut requests = vec![];
+ 
+         let now = Instant::now();
+@@ -188,6 +188,13 @@ impl SettingsTab {
+                             path_value_pairs.extend(self.streaming_profile_preset.ui(ui));
+                             ui.end_row();
+ 
++                            if let Some(session) = session {
++                                if let Some(on) = pico_inset_row(ui, &session.session_settings) {
++                                    path_value_pairs = inset_edits(session, on);
++                                }
++                                ui.end_row();
++                            }
++
+                             path_value_pairs.extend(self.stream_resolution_preset.ui(ui));
+                             ui.end_row();
+ 
+@@ -245,7 +252,9 @@ impl SettingsTab {
+                                 );
+ 
+                                 if let Some(response) = response {
+-                                    path_value_pairs.push(response);
++                                    if let Some(session) = session {
++                                        path_value_pairs = advanced_edit(session, response);
++                                    }
+                                 }
+ 
+                                 ui.end_row();
+@@ -262,22 +271,168 @@ impl SettingsTab {
+     }
+ }
+ 
++fn pico_inset_row(ui: &mut Ui, settings: &SessionSettings) -> Option<bool> {
++    let v = &settings.video;
++    let on = v.pyrowave.pico_inset;
++    let warped = !on && (v.pyrowave.pico_dfe || v.pyrowave.light_foveated_encoding
++        || v.foveated_encoding.enabled || v.clientside_foveation.enabled);
++    ui.label("Dual-layer foveated inset");
++    let mut edit = None;
++    ui.vertical(|ui| {
++        ui.horizontal(|ui| {
++            // Explicit choices let a legacy DFE user go straight to pure single layer.
++            if ui.selectable_label(!on && !warped, "Off").clicked() {
++                edit = Some(false);
++            }
++            if ui.selectable_label(on, "On").clicked() {
++                edit = Some(true);
++            }
++            if warped {
++                ui.label("DFE / FFR active");
++            }
++        });
++        ui.small("Off: pure single layer. On: dual projection at 90 Hz.");
++        ui.small("Apply On in VR to allow eye tracking. May restart SteamVR.");
++    });
++    edit
++}
++
++fn inset_edits(session: &SessionConfig, on: bool) -> Vec<PathValuePair> {
++    alvr_session::beta::pico_inset_assignments(&session.to_settings(), on)
++        .into_iter()
++        .map(|(key, value)| PathValuePair {
++            path: parse_path(&format!("session_settings.{key}")),
++            value,
++        })
++        .collect()
++}
++
++// Expand only the direct Advanced switch (including Reset). A complete profile
++// has its own contract and may intentionally select PDF1 with pico_inset=false.
++fn advanced_edit(session: &SessionConfig, edit: PathValuePair) -> Vec<PathValuePair> {
++    if matches!(edit.path.last(), Some(PathSegment::Name(name)) if name == "pico_inset") {
++        return inset_edits(session, edit.value == true);
++    }
++    vec![edit]
++}
++
++#[cfg(all(test, not(target_arch = "wasm32")))]
++mod inset_tests {
++    use super::*;
++    use alvr_packets::inset::InsetGeometry;
++    use alvr_server_io::{openvr_config::pico_startup_config, ServerSessionManager};
++    use alvr_session::{BitrateMode, CodecType, FrameSize, PyroWaveDecodePath, PyroWaveTransport, PyroWaveWavelet};
++
++    fn toggle(manager: &mut ServerSessionManager, on: bool, advanced: bool) {
++        let edit = PathValuePair {
++            path: parse_path("session_settings.video.pyrowave.pico_inset"),
++            value: on.into(),
++        };
++        let preset = inset_edits(manager.session(), on);
++        let direct = advanced_edit(manager.session(), edit);
++        assert_eq!(json::to_value(&preset).unwrap(), json::to_value(&direct).unwrap());
++        manager.set_values(if advanced { direct } else { preset }).unwrap();
++        let v = &manager.settings().video;
++        assert_eq!(v.pyrowave.pico_inset, on);
++        assert_eq!(v.pyrowave.uses_pws2(), on);
++        assert!(!v.pyrowave.pico_dfe && !v.pyrowave.light_foveated_encoding);
++        assert!(!v.foveated_encoding.enabled() && !v.clientside_foveation.enabled());
++        let driver = pico_startup_config(manager.session(), None, &|_| None);
++        assert_eq!(driver.pico_inset, on);
++        assert!(!driver.enable_foveated_encoding);
++        let FrameSize::Absolute { width, height: Some(height) } = v.transcoding_view_resolution else {
++            panic!("toggle left unresolved axes");
++        };
++        assert_eq!((driver.eye_resolution_width, driver.eye_resolution_height), (width, height));
++        if on {
++            assert!(InsetGeometry::new(1, [width, height]).is_some());
++            assert!(driver.use_full_range_encoding && !driver.use_10bit_encoder && !driver.enable_hdr);
++        }
++    }
++
++    #[test]
++    fn preset_on_then_advanced_off_normalizes_driver_and_preserves_game_render() {
++        let mut manager = ServerSessionManager::new(None);
++        {
++            let mut session = manager.session_mut();
++            let v = &mut session.session_settings.video;
++            v.transcoding_view_resolution.Absolute.width = 5600;
++            v.transcoding_view_resolution.Absolute.height.content = 5176;
++            v.emulated_headset_view_resolution.Absolute.width = 5120;
++            v.bitrate.mode.ConstantMbps = 1234;
++            v.preferred_fps = 120.;
++            v.preferred_codec.variant = alvr_session::CodecTypeDefaultVariant::H264;
++            v.pyrowave.chroma_444 = false;
++            v.pyrowave.transport.variant = alvr_session::PyroWaveTransportDefaultVariant::Tcp;
++            v.pyrowave.wavelet.variant = alvr_session::PyroWaveWaveletDefaultVariant::Haar;
++            v.pyrowave.decode_path.variant = alvr_session::PyroWaveDecodePathDefaultVariant::Fragment;
++            v.pyrowave.pico_dfe = true;
++            v.pyrowave.light_foveated_encoding = true;
++            v.foveated_encoding.enabled = true;
++            v.clientside_foveation.enabled = true;
++            v.encoder_config.use_full_range = false;
++            v.encoder_config.enable_hdr = true;
++            v.encoder_config.use_10bit = true;
++        }
++        let render = json::to_value(&manager.settings().video.emulated_headset_view_resolution).unwrap();
++        toggle(&mut manager, true, false);
++        let v = &manager.settings().video;
++        assert_eq!(v.preferred_codec, CodecType::PyroWave);
++        assert_eq!(v.pyrowave.transport, PyroWaveTransport::Udp);
++        assert_eq!(v.pyrowave.wavelet, PyroWaveWavelet::Cdf53);
++        assert_eq!(v.pyrowave.decode_path, PyroWaveDecodePath::Compute);
++        assert!(matches!(v.transcoding_view_resolution, FrameSize::Absolute { width: 5600, height: Some(5176) }));
++        assert!(matches!(v.bitrate.mode, BitrateMode::ConstantMbps(1234)));
++        assert!(v.pyrowave.chroma_444 && v.preferred_fps == 90.);
++        toggle(&mut manager, false, true);
++        let v = &manager.settings().video;
++        assert!(matches!(v.transcoding_view_resolution, FrameSize::Absolute { width: 3840, height: Some(3840) }));
++        assert!(matches!(v.bitrate.mode, BitrateMode::ConstantMbps(1234)));
++        assert!(v.pyrowave.chroma_444 && v.preferred_fps == 90.);
++        assert_eq!(json::to_value(&v.emulated_headset_view_resolution).unwrap(), render);
++    }
++
++    #[test]
++    fn preset_off_also_clears_legacy_warps_without_changing_other_preferences() {
++        let mut manager = ServerSessionManager::new(None);
++        {
++            let mut session = manager.session_mut();
++            let v = &mut session.session_settings.video;
++            v.pyrowave.pico_dfe = true;
++            v.pyrowave.light_foveated_encoding = true;
++            v.foveated_encoding.enabled = true;
++            v.clientside_foveation.enabled = true;
++            v.pyrowave.chroma_444 = false;
++            v.preferred_fps = 72.;
++            v.bitrate.mode.variant = alvr_session::BitrateModeDefaultVariant::Adaptive;
++        }
++        toggle(&mut manager, false, false);
++        let v = &manager.settings().video;
++        assert!(matches!(v.bitrate.mode, BitrateMode::Adaptive { .. }));
++        assert!(!v.pyrowave.chroma_444 && v.preferred_fps == 72.);
++        assert!(matches!(v.transcoding_view_resolution, FrameSize::Absolute { width: 2048, height: Some(2048) }));
++        toggle(&mut manager, true, true);
++        assert!(matches!(manager.settings().video.bitrate.mode, BitrateMode::ConstantMbps(900)));
++    }
++}
++
+ fn bitrate_controls(ui: &mut Ui, settings: &mut json::Value) -> Vec<PathValuePair> {
+     let mut changes = Vec::new();
+     let pyrowave = settings["video"]["preferred_codec"]["variant"] == "PyroWave";
+     let pw = &settings["video"]["pyrowave"];
+-    let pico_dfe = pw["pico_dfe"] == true || pw["pico_inset"] == true;
++    let inset = pw["pico_inset"] == true;
++    let pws2 = pw["pico_dfe"] == true || inset;
+     let mode = &mut settings["video"]["bitrate"]["mode"];
+     let mut automatic = mode["variant"] == "Adaptive";
+     ui.label("Auto bitrate");
+-    let help = match (pico_dfe, automatic) {
+-        (true, true) => "Turn off Auto bitrate for PICO DFE",
+-        (true, false) => "PICO DFE requires fixed bitrate",
++    let help = match (pws2, automatic) {
++        (true, true) => "Turn off Auto bitrate for PICO DFE or Inset",
++        (true, false) => "PICO DFE and Inset require fixed bitrate",
+         (false, _) => "Adapt to network / encoder feedback",
+     };
+     if ui
+         .add_enabled(
+-            !pico_dfe || automatic, // let the user turn off an incompatible saved mode
++            !pws2 || automatic, // let the user turn off an incompatible saved mode
+             egui::Checkbox::new(&mut automatic, help),
+         )
+         .changed()
+@@ -325,30 +480,32 @@ fn bitrate_controls(ui: &mut Ui, settings: &mut json::Value) -> Vec<PathValuePai
+         }
+     }
+     ui.end_row();
+-    if automatic && pyrowave && !pico_dfe {
++    if automatic && pyrowave && !pws2 {
+         ui.label("PyroWave Auto");
+         ui.label("Decoder latency limiter is ignored: fixed GPU cost needs lower resolution or fewer passes.");
+         ui.end_row();
+     }
+-    let mut mbps = if automatic && !pico_dfe {
++    let mut mbps = if automatic && !pws2 {
+         mode["Adaptive"]["max_throughput_mbps"]["content"].as_u64()
+     } else {
+         mode["ConstantMbps"].as_u64()
+     }
+     .unwrap_or(400);
+-    ui.label(if pico_dfe {
++    ui.label(if inset {
++        "Inset wire cap"
++    } else if pws2 {
+         "DFE wire cap"
+     } else if automatic {
+         "Auto bitrate ceiling"
+     } else {
+         "Video bitrate"
+     });
+-    let min = if pico_dfe { MIN_BITRATE_MBPS } else { 5 };
++    let min = if pws2 { MIN_BITRATE_MBPS } else { 5 };
+     let mut slider = egui::Slider::new(&mut mbps, min..=MAX_BITRATE_MBPS).suffix(" Mbps");
+-    if pico_dfe {
++    if pws2 {
+         slider = slider.clamping(egui::SliderClamping::Edits);
+     }
+-    if ui.add_enabled(!pico_dfe || !automatic, slider).changed() {
++    if ui.add_enabled(!pws2 || !automatic, slider).changed() {
+         let mut path = vec![
+             "session_settings".into(),
+             "video".into(),
+@@ -385,9 +542,9 @@ fn bitrate_controls(ui: &mut Ui, settings: &mut json::Value) -> Vec<PathValuePai
+         });
+     }
+     ui.end_row();
+-    if pico_dfe {
++    if pws2 {
+         // The nominal codec ratio/Quest quality floor below do not describe a PWS2 cap.
+-        ui.label("PICO DFE");
++        ui.label(if inset { "PICO Inset" } else { "PICO DFE" });
+         ui.label(format!(
+             "Fixed {MIN_BITRATE_MBPS}–{MAX_BITRATE_MBPS} Mbps; changes reconnect the stream."
+         ))
+diff --git a/alvr/dashboard/src/dashboard/components/settings_controls/section.rs b/alvr/dashboard/src/dashboard/components/settings_controls/section.rs
+index 04bd50e..72e766a 100644
+--- a/alvr/dashboard/src/dashboard/components/settings_controls/section.rs
++++ b/alvr/dashboard/src/dashboard/components/settings_controls/section.rs
+@@ -220,6 +220,13 @@ fn entry_ui(
+         ui.label(" ");
+     }
+ 
++    if session_fragment["pico_inset"] == true
++        && matches!(entry.id.id.as_str(), "pico_dfe" | "light_foveated_encoding")
++    {
++        ui.label("Turn off Dual-layer inset first");
++        return None;
++    }
++
+     entry
+         .control
+         .ui(ui, &mut session_fragment[&entry.id.id], true)
+diff --git a/alvr/dashboard/src/dashboard/mod.rs b/alvr/dashboard/src/dashboard/mod.rs
+index 23d5be0..2d67d7f 100644
+--- a/alvr/dashboard/src/dashboard/mod.rs
++++ b/alvr/dashboard/src/dashboard/mod.rs
+@@ -292,7 +292,7 @@ impl eframe::App for Dashboard {
+                                 }
+                             }
+                             Tab::Settings => {
+-                                requests.extend(self.settings_tab.ui(ui));
++                                requests.extend(self.settings_tab.ui(ui, self.session.as_ref()));
+                             }
+                             #[cfg(not(target_arch = "wasm32"))]
+                             Tab::Installation => {
+diff --git a/alvr/graphics/src/panel.rs b/alvr/graphics/src/panel.rs
+index 0bf3a57..a6734da 100644
+--- a/alvr/graphics/src/panel.rs
++++ b/alvr/graphics/src/panel.rs
+@@ -484,7 +484,7 @@ mod tests {
+         let menu = PanelView::Menu(MenuView {
+             title: "Stream settings".into(),
+             subtitle: "".into(),
+-            lines: (0..9)
++            lines: (0..10)
+                 .map(|i| MenuViewLine {
+                     label: format!("Row {i}"),
+                     value: "100%  (2064 x 2208)".into(),
+diff --git a/alvr/server_core/src/connection.rs b/alvr/server_core/src/connection.rs
+index 39ac776..b4b7dcd 100644
+--- a/alvr/server_core/src/connection.rs
++++ b/alvr/server_core/src/connection.rs
+@@ -307,12 +307,12 @@ impl UdpVideoSender {
+ 
+ /// Validates a headset menu request and saves it to the session, as a dashboard edit would.
+ fn apply_headset_settings(
++    session_manager: &mut alvr_server_io::ServerSessionManager,
+     request: &alvr_session::headset_settings::HeadsetSettingsRequest,
+     supported_refresh_rates: &[f32],
+     wired: bool,
+ ) -> alvr_session::headset_settings::HeadsetSettingsAck {
+     use alvr_packets::{PathSegment, PathValuePair};
+-    let mut session_manager = SESSION_MANAGER.write();
+     let result = alvr_session::headset_settings::plan(
+         request,
+         session_manager.settings(),
+@@ -401,6 +401,7 @@ fn stream_start_settings(session: &SessionConfig) -> serde_json::Map<String, ser
+     for (key, value) in [
+         ("preferred_codec", serde_json::to_value(&video.preferred_codec)),
+         ("pyrowave", serde_json::to_value(&video.pyrowave)),
++        ("clientside_foveation", serde_json::to_value(&video.clientside_foveation)),
+         ("transcoding_view_resolution", serde_json::to_value(&video.transcoding_view_resolution)),
+         (
+             "emulated_headset_view_resolution",
+@@ -1909,7 +1910,9 @@ fn connection_pipeline(
+ 
+                         match reserved {
+                             ReservedClientControlPacket::HeadsetSettings(request) => {
+-                                let ack = apply_headset_settings(&request, &supported_refresh_rates, wired);
++                                let ack = apply_headset_settings(
++                                    &mut SESSION_MANAGER.write(), &request, &supported_refresh_rates, wired,
++                                );
+                                 info!("Headset settings request {}: {}", ack.request_id, ack.message);
+                                 let reconnect = ack.reconnect;
+                                 if let Ok(json) = serde_json::to_string(&ack) {
+@@ -2294,6 +2297,33 @@ mod beta_tests {
+         );
+     }
+ 
++    #[test]
++    fn inset_wire_toggle_reconnects_both_directions_and_leaves_static_udp_unwarped() {
++        use alvr_session::headset_settings::HeadsetSettingsRequest;
++        let mut manager = alvr_server_io::ServerSessionManager::new(None);
++        for (id, on, eye) in [(1, true, 5120), (2, false, 3840)] {
++            let before = stream_start_settings(manager.session());
++            let packet = ReservedClientControlPacket::HeadsetSettings(HeadsetSettingsRequest {
++                request_id: id, pico_inset: Some(on), ..Default::default()
++            });
++            let ClientControlPacket::Reserved(json) = alvr_packets::encode_reserved_client_control_packet(&packet)
++                else { panic!("wrong control envelope") };
++            let ReservedClientControlPacket::HeadsetSettings(req) = serde_json::from_str(&json).unwrap()
++                else { panic!("wrong menu packet") };
++            let ack = apply_headset_settings(&mut manager, &req, &[90.], false);
++            assert!(ack.applied && ack.reconnect && ack.request_id == id);
++            let changed = changed_settings(&before, &stream_start_settings(manager.session()));
++            assert!(changed.iter().any(|key| key == "pico_inset"));
++            let video = &manager.settings().video;
++            let effective = alvr_session::beta::pyrowave_effective(manager.settings(), &|_| None);
++            assert!(effective.enabled && effective.udp && effective.wavelet_53);
++            assert_eq!(effective.follow_gaze, on);
++            assert_eq!(video.pyrowave.uses_pws2(), on);
++            assert!(!VideoChoice::for_client(manager.settings(), None).enable_foveated_encoding);
++            assert_eq!(get_view_res(&video.transcoding_view_resolution, UVec2::ZERO), Some(UVec2::splat(eye)));
++        }
++    }
++
+     #[test]
+     fn dfe_dashboard_bitrate_change_reconnects_without_changing_openvr_config() {
+         let mut session = SessionConfig::default();
+diff --git a/alvr/server_io/src/lib.rs b/alvr/server_io/src/lib.rs
+index ae0f5c0..ae79032 100644
+--- a/alvr/server_io/src/lib.rs
++++ b/alvr/server_io/src/lib.rs
+@@ -260,13 +260,15 @@ impl ServerSessionManager {
+             *session_ref = desc.value.clone();
+         }
+ 
+-        // session_json has been updated
+-        self.session_config = serde_json::from_value(session_json)?;
+-        self.settings = self.session_config.to_settings();
+-
++        // Publish the complete batch only after the atomic file replacement.
++        // A rejected headset toggle must not trigger a reconnect via the watcher.
++        let session: SessionConfig = serde_json::from_value(session_json)?;
++        let settings = session.to_settings();
+         if let Some(session_path) = &self.session_path {
+-            save_session(&self.session_config, self.openvr_caps.as_ref(), session_path)?;
++            save_session(&session, self.openvr_caps.as_ref(), session_path)?;
+         }
++        self.session_config = session;
++        self.settings = settings;
+ 
+         alvr_events::send_event(EventType::Session(Box::new(self.session_config.clone())));
+ 
+@@ -481,6 +483,17 @@ mod initialization_tests {
+         let next = OpenvrConfig { refresh_rate: 90, ..prior.clone() };
+         assert!(manager.commit_openvr(next, None).is_err());
+         assert_eq!(manager.session().openvr_config, prior);
++        let before = json::to_value(manager.session()).unwrap();
++        let toggle = alvr_session::beta::pico_inset_assignments(manager.settings(), true)
++            .into_iter()
++            .map(|(key, value)| PathValuePair {
++                path: alvr_packets::parse_path(&format!("session_settings.{key}")),
++                value,
++            })
++            .collect();
++        assert!(manager.set_values(toggle).is_err());
++        assert_eq!(json::to_value(manager.session()).unwrap(), before);
++        assert!(!manager.settings().video.pyrowave.pico_inset);
+         fs::remove_dir(path).unwrap();
+         fs::remove_dir(dir).unwrap();
+     }
+diff --git a/alvr/session/src/beta.rs b/alvr/session/src/beta.rs
+index 5f9d8ae..183a515 100644
+--- a/alvr/session/src/beta.rs
++++ b/alvr/session/src/beta.rs
+@@ -17,6 +17,8 @@ pub const RECOMMENDED_PROFILE: &str = PICO_WIFI_444;
+ // An explicit comparison size, not a claim about the Swan panel or its optical resolution.
+ pub const PICO_BASELINE_EYE: (u32, u32) = (2048, 2048);
+ pub const PICO_4K_EYE: (u32, u32) = (3840, 3840);
++const PICO_INSET_EYE: (u32, u32) = (5120, 5120);
++const PICO_INSET_DP_EYE: (u32, u32) = (5600, 5176);
+ pub const PICO_INSET_TILE: u32 = 2304;
+ pub const PICO_MAX_PRESET_EYE: (u32, u32) = (5500, 5500);
+ /// 8192 per eye is also the D3D11 / PyroWave SBS width ceiling (16384 pixels).
+@@ -36,9 +38,9 @@ pub const PICO_EYE_PRESETS: [(&str, (u32, u32)); 9] = [
+     ("4K", PICO_4K_EYE),
+     ("4K+", (4096, 4096)),
+     ("4.5K", (4608, 4608)),
+-    ("5K", (5120, 5120)),
++    ("5K", PICO_INSET_EYE),
+     ("Max", PICO_MAX_PRESET_EYE),
+-    ("5.6K Inset", (5600, 5176)),
++    ("5.6K Inset", PICO_INSET_DP_EYE),
+ ];
+ 
+ /// Resolve a saved setting before wire/texture alignment. An unset Absolute height
+@@ -583,14 +585,79 @@ fn pico_wifi_dfe_strength(strong: bool) -> StreamingProfile {
+     profile
+ }
+ 
++/// One transaction for both Dashboard switches and the headset. Do not apply
++/// the whole streaming profile: in particular, leave the game render size alone.
++pub fn pico_inset_assignments(settings: &Settings, enabled: bool) -> Vec<(String, json::Value)> {
++    use crate::{BitrateMode, FrameSize};
++    let eye = match settings.video.transcoding_view_resolution {
++        FrameSize::Absolute { width, height: Some(height) } => Some((width, height)),
++        _ => None, // Scale and implicit aspect can't be bounded offline.
++    };
++    let cap = match settings.video.bitrate.mode {
++        BitrateMode::ConstantMbps(mbps) => Some(mbps),
++        _ => None,
++    };
++    projection_edits(enabled, eye, cap)
++}
++
++fn projection_edits(
++    enabled: bool,
++    eye: Option<(u32, u32)>,
++    cap: Option<u64>,
++) -> Vec<(String, json::Value)> {
++    use crate::headset_settings::{MAX_BITRATE_MBPS, MIN_BITRATE_MBPS};
++    let mut edits = vec![
++        assign("video.pyrowave.pico_inset", enabled.into()),
++        assign("video.pyrowave.pico_dfe", false.into()),
++        // VideoChoice and the fixed FFR inverse read this independently of generic FFE.
++        assign("video.pyrowave.light_foveated_encoding", false.into()),
++        assign("video.pyrowave.chroma_roi", false.into()),
++        assign("video.foveated_encoding.enabled", false.into()),
++        assign("video.foveated_encoding.content.follow_gaze", false.into()),
++        assign("video.clientside_foveation.enabled", false.into()),
++    ];
++    if !enabled {
++        // Conservative Static transition policy, not a hardware claim. Both
++        // axes must already be 32-aligned, 32..=4096: SBS <= 8192x4096 and
++        // packed 444 <= 12288x2048. XR still clamps to the runtime/GLES limit.
++        let safe = |n: u32| (32..=4096).contains(&n) && n % 32 == 0;
++        if !eye.is_some_and(|(w, h)| safe(w) && safe(h)) {
++            edits.extend(absolute_stream(PICO_4K_EYE));
++        }
++        return edits;
++    }
++
++    // PDF2 virtual axes are not SBS axes: keep the exact 5176 height.
++    let virtual_eye = match eye {
++        Some(PICO_INSET_DP_EYE) => PICO_INSET_DP_EYE,
++        _ => PICO_INSET_EYE,
++    };
++    let mbps = cap.filter(|v| (MIN_BITRATE_MBPS..=MAX_BITRATE_MBPS).contains(v)).unwrap_or(900);
++    edits.extend(absolute_stream(virtual_eye));
++    edits.extend([
++        assign("video.preferred_codec.variant", "PyroWave".into()),
++        assign("video.preferred_fps", json::json!(90.0)),
++        assign("video.pyrowave.transport.variant", "Udp".into()),
++        assign("video.pyrowave.wavelet.variant", "Cdf53".into()),
++        assign("video.pyrowave.decode_path.variant", "Compute".into()),
++        assign("video.pyrowave.chroma_444", true.into()),
++        assign("video.encoder_config.server_overrides_use_10bit", true.into()),
++        assign("video.encoder_config.use_10bit", false.into()),
++        assign("video.encoder_config.server_overrides_enable_hdr", true.into()),
++        assign("video.encoder_config.enable_hdr", false.into()),
++        assign("video.encoder_config.server_overrides_use_full_range", true.into()),
++        assign("video.encoder_config.use_full_range", true.into()),
++        assign("video.bitrate.mode.variant", "ConstantMbps".into()),
++        assign("video.bitrate.mode.ConstantMbps", mbps.into()),
++    ]);
++    edits
++}
++
+ fn pico_wifi_inset() -> StreamingProfile {
+     let mut p = pico_wifi(true);
+-    p.assignments.retain(|(path, _)| !path.starts_with("video.transcoding_view_resolution."));
+-    p.assignments.extend(absolute_stream((5120, 5120)));
+-    set(&mut p.assignments, "video.pyrowave.pico_inset", true.into());
+-    set(&mut p.assignments, "video.bitrate.mode.ConstantMbps", 900.into());
+-    set(&mut p.assignments, "video.encoder_config.server_overrides_use_10bit", true.into());
+-    set(&mut p.assignments, "video.encoder_config.use_10bit", false.into());
++    for (path, value) in projection_edits(true, None, None) {
++        set(&mut p.assignments, &path, value);
++    }
+     p.name = PICO_WIFI_INSET;
+     p.subtitle = "90 Hz requested, 900 Mbps IP cap, 4:4:4. 5120x5120 virtual eye with a 2304x2304 native crop. Set Game render to match (SteamVR 100%). Apply on the headset to opt into gaze on trusted Wi-Fi.";
+     p.menu = Some(MenuProfile {
+diff --git a/alvr/session/src/headset_settings.rs b/alvr/session/src/headset_settings.rs
+index 8960541..42088ba 100644
+--- a/alvr/session/src/headset_settings.rs
++++ b/alvr/session/src/headset_settings.rs
+@@ -34,6 +34,9 @@ pub struct HeadsetSettingsRequest {
+     /// A `beta::headset_profiles()` name. When set, the profile replaces every other field.
+     #[serde(default)]
+     pub profile: Option<String>,
++    /// Standalone projection change. None must not clear legacy DFE on other edits.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub pico_inset: Option<bool>,
+ }
+ 
+ #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+@@ -152,6 +155,22 @@ pub fn plan(
+         return Ok(plan);
+     }
+ 
++    if let Some(enabled) = request.pico_inset {
++        if request.bitrate_mbps.is_some() || request.refresh_hz.is_some()
++            || request.stream_percent.is_some() || request.render_percent.is_some()
++            || request.chroma_444.is_some()
++        {
++            return Err("Apply Dual-layer inset separately from individual edits.".into());
++        }
++        if enabled && (wired || !supported_refresh.iter().any(|hz| (hz - 90.).abs() < 0.01)) {
++            return Err("Dual-layer inset requires Wi-Fi and a confirmed 90 Hz mode.".into());
++        }
++        plan.assignments = crate::beta::pico_inset_assignments(settings, enabled);
++        plan.changes.push(if enabled { "Dual-layer inset" } else { "Pure single layer" }.into());
++        plan.reconnect = true;
++        return Ok(plan);
++    }
++
+     if video.pyrowave.pico_inset && (request.chroma_444 == Some(false)
+         || request.refresh_hz.is_some_and(|rate| !rate.is_finite() || (rate - 90.).abs() >= 0.01))
+     {
+@@ -255,6 +274,85 @@ mod tests {
+     use super::*;
+     use crate::SessionConfig;
+ 
++    #[test]
++    fn inset_request_preserves_old_json_and_distinguishes_off_from_absent() {
++        let old = json::json!({
++            "request_id": 7, "refresh_hz": null, "bitrate_mbps": 800, "chroma_444": null,
++            "stream_percent": null, "render_percent": null, "profile": null
++        });
++        let request: HeadsetSettingsRequest = json::from_value(old.clone()).unwrap();
++        assert_eq!(request.pico_inset, None);
++        assert_eq!(json::to_value(request).unwrap(), old);
++        for on in [true, false] {
++            let request = HeadsetSettingsRequest { pico_inset: Some(on), ..Default::default() };
++            let wire = json::to_value(&request).unwrap();
++            assert_eq!(wire["pico_inset"], on);
++            assert_eq!(json::from_value::<HeadsetSettingsRequest>(wire).unwrap(), request);
++        }
++    }
++
++    #[test]
++    fn inset_menu_uses_the_dashboard_plan_and_never_combines_conflicting_edits() {
++        let s = settings();
++        for on in [true, false] {
++            let mut request = HeadsetSettingsRequest { pico_inset: Some(on), ..Default::default() };
++            let p = plan(&request, &s, &[90.], false).unwrap();
++            assert!(p.reconnect);
++            assert_eq!(p.assignments, crate::beta::pico_inset_assignments(&s, on));
++            assert_eq!(plan(&request, &s, &[90.], true).is_err(), on);
++            assert_eq!(plan(&request, &s, &[72., 120.], false).is_err(), on);
++            request.stream_percent = Some(pico_resolution_value((5600, 5176)));
++            assert!(plan(&request, &s, &[90.], false).is_err());
++        }
++    }
++
++    #[test]
++    fn inset_cap_keeps_valid_fixed_integers_only() {
++        let mut s = settings();
++        for (input, expected) in [(99, 900), (100, 100), (1234, 1234), (4000, 4000), (4001, 900)] {
++            s.video.bitrate.mode = BitrateMode::ConstantMbps(input);
++            let edits = crate::beta::pico_inset_assignments(&s, true);
++            assert!(matches!(apply(&edits).video.bitrate.mode, BitrateMode::ConstantMbps(n) if n == expected));
++        }
++        let adaptive = apply(&[("video.bitrate.mode.variant".into(), "Adaptive".into())]);
++        let edits = crate::beta::pico_inset_assignments(&adaptive, true);
++        assert!(matches!(apply(&edits).video.bitrate.mode, BitrateMode::ConstantMbps(900)));
++    }
++
++    #[test]
++    fn toggle_only_keeps_approved_virtual_or_safe_static_sizes() {
++        let mut s = settings();
++        let size = |w, h| FrameSize::Absolute { width: w, height: h };
++        let fallback = crate::beta::PICO_4K_EYE;
++        let normal = (5120, 5120);
++        for (saved, on, off) in [
++            (size(5600, Some(5176)), (5600, 5176), fallback),
++            (size(5120, Some(5120)), normal, fallback),
++            (size(4096, Some(4096)), normal, (4096, 4096)),
++            (size(3552, Some(3840)), normal, (3552, 3840)),
++            (size(32, Some(2048)), normal, (32, 2048)),
++            (size(4128, Some(2048)), normal, fallback),
++            (size(2048, Some(4128)), normal, fallback),
++            (size(3600, Some(2048)), normal, fallback),
++            (size(2048, Some(4095)), normal, fallback),
++            (size(0, Some(32)), normal, fallback),
++            (size(2048, None), normal, fallback),
++            (FrameSize::Scale(1.), normal, fallback),
++        ] {
++            s.video.transcoding_view_resolution = saved;
++            for (enabled, expected) in [(true, on), (false, off)] {
++                let request = HeadsetSettingsRequest { pico_inset: Some(enabled), ..Default::default() };
++                let edits = plan(&request, &s, &[90.], false).unwrap().assignments;
++                if edits.iter().any(|(k, _)| k.starts_with("video.transcoding_view_resolution.")) {
++                    assert!(size_matches(&apply(&edits).video.transcoding_view_resolution, expected));
++                } else {
++                    assert!(size_matches(&s.video.transcoding_view_resolution, expected));
++                }
++                assert!(!edits.iter().any(|(k, _)| k.starts_with("video.emulated_headset_view_resolution.")));
++            }
++        }
++    }
++
+     #[test]
+     fn inset_menu_rejects_unstreamable_edits_but_allows_dp_size_and_profile_switch() {
+         let mut current = settings();
+@@ -321,6 +419,7 @@ mod tests {
+             stream_percent: Some(80),
+             render_percent: Some(150),
+             profile: None,
++            pico_inset: None,
+         };
+         let p = plan(&request, &settings(), &[90.0, 120.0], true).unwrap();
+         let s = apply(&p.assignments);
+diff --git a/alvr/session/src/settings.rs b/alvr/session/src/settings.rs
+index 133f8c9..00a0628 100644
+--- a/alvr/session/src/settings.rs
++++ b/alvr/session/src/settings.rs
+@@ -685,7 +685,7 @@ pub struct PyroWaveConfig {
+     #[serde(default)]
+     #[schema(flag = "steamvr-restart", strings(
+         display_name = "PICO Dual-Projection Inset (4:4:4)",
+-        help = "Overrides the single-layer peripheral encoding mode. Stream resolution is the virtual full-eye canvas (use 5120 or 5600x5176); the headset submits 1536 and 2304 pixel projections. Use the 900 Mbps Inset preset to set up trusted Wi-Fi, CDF 5/3 and full range. Eye permission and sharing remain opt-in on the headset."
++        help = "Same switch as Presets. On: 90 Hz dual projection over Wi-Fi, 4:4:4, 5120 or 5600x5176. Apply On in the headset menu to share gaze. Off: pure single layer, no DFE or FFR; unsafe stream sizes return to 3840x3840. May restart SteamVR."
+     ))]
+     pub pico_inset: bool,
+     #[serde(default)]

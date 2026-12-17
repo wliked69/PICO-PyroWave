@@ -3,6 +3,18 @@
 Prepared October 4, 2026, with dated updates below. Read [AGENTS.md](../AGENTS.md) first.
 Machine-specific state, raw captures, signing material and rollback snapshots stay outside this repo.
 
+## December 17: PICO dual-layer switch (paired Windows and headset)
+
+Windows-only profile selection did not opt the headset into gaze. Presets, the advanced
+Inset switch and the Space Pro menu now use one projection plan. On requests 90 Hz PDF2
+and keeps a valid fixed cap. Off clears PDF1, Light and client FFR, keeps the game render
+and uses 3840x3840 Static for unsafe stream sizes. In VR, **right then Apply** works even
+when the PC already selected On; the same private peer must acknowledge and reconnect.
+Offline: 290 Python tests plus 113 subtests, pinned recipe verification and 310 Rust tests
+passed (two ignored). Next: verify the permission prompt, gaze response and both 5K-to-
+Static reconnects on the matched hardware. No headset or SteamVR session was used.
+See [Dual Inset](PICO-DUAL-INSET.md#switch-modes).
+
 ## December 7: PICO NativeActivity launch and resume (client only)
 
 The old client started OpenXR before `InitWindow`, treated `EXITING` as session recreation,
