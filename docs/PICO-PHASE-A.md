@@ -29,10 +29,13 @@ python tools/pico/build_pico.py doctor  # compilers/SDK only; no adb or driver c
 python tools/pico/build_pico.py build   # both APK and streamer ZIP; --client or --streamer for one
 ```
 
-- `tools/ci/fetch_sources.sh` adds `patches/pico-space-pro-alvr.patch` only with `P4PW_PICO=1`,
-  after the existing ALVR patches. PyroWave/Granite use the existing locked revisions and patch
-  chain; native Android bridge changes live in `tools/pyroclient/`. The standard Quest path does
-  not apply the PICO tail. Updates to the PICO manifest retain full-file diff context for the
+- `tools/ci/fetch_sources.sh` applies the PICO chain only with `P4PW_PICO=1`. The ALVR chain
+  starts with `pico-space-pro-alvr.patch` and ends with `pico-gaze-auto-diag-alvr.patch`
+  followed by the checked `pico-controller-pacing-alvr.patch`. The Windows host test compiles
+  the real controller path table and downsample predicate before running the Rust suites.
+  During a PICO build, `pico-native-build.patch` fixes compiler and CMake diagnostics on
+  isolated PyroWave, Granite and bridge copies. The build reverses it on exit. The standard
+  Quest path applies neither tail. Updates to the PICO manifest retain full-file diff context for the
   offline metadata and blob-identity test.
 - Local toolchain exercised: Rust 1.97.1 (MSVC host and `aarch64-linux-android`), pinned cargo-apk
   fork from `sources.lock.json`, cargo-ndk 4.1.2, cbindgen 0.29.4, VS 2022 x64 C++ and libclang,

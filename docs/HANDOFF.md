@@ -3,6 +3,27 @@
 Prepared October 4, 2026, with dated updates below. Read [AGENTS.md](../AGENTS.md) first.
 Machine-specific state, raw captures, signing material and rollback snapshots stay outside this repo.
 
+## December 22 — PICO ringless input and 90 Hz pacing
+
+The owner's 800 Mbps Inset trace showed 90–91 encodes/s, 74–78 sends/s, 9–13 deadline
+drops/s and 2–6 queue drops/s. The RX 9070 XT spent about 5.5 ms composing the stereo
+image. With protection Off, IPv4 and MTU 1500, the reported 1,082,964 IP bytes left
+3.78 µs per period. The new encoder target allows 996,420 IP bytes and 891.41 µs of
+slack at full size. Windows gives the PWS2 sender higher priority and spins for the
+last 250 µs. The renderer now skips the adaptive filter for each 4096 → 5120 eye.
+
+New PICO sessions select the ringless vrlink models. Existing sessions keep their
+saved mode and calibration. See [controller alignment and pacing](PICO-PHASE-B.md#ringless-controllers)
+for the transform, protection tradeoff and checks. The ALVR tail follows gaze diagnostics
+in the PICO branch of the recipe. Both Quest source trees matched their previous
+reconstruction byte for byte across 683 files.
+
+Offline checks passed for the native path table and draw policy, 298 Python tests
+and 116 subtests, plus 325 Rust tests across 14 packages (two ignored). The timing
+bounds exclude OS jitter. No headset, SteamVR or live network test
+was run. Next, compare hands, haptics, native and supersampled game submissions, sender
+drops, composition time, CPU use and fresh displayed frames under the same game load.
+
 ## December 17: PICO gaze activation and diagnostics (paired Windows and headset)
 
 The owner's pre-fix Space Pro run submitted both Inset layers successfully but reported

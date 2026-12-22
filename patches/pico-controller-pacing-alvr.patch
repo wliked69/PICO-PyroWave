@@ -1,0 +1,855 @@
+diff --git a/alvr/client_core/src/c_api.rs b/alvr/client_core/src/c_api.rs
+index 2394ae8..a767510 100644
+--- a/alvr/client_core/src/c_api.rs
++++ b/alvr/client_core/src/c_api.rs
+@@ -220,13 +220,13 @@ pub unsafe extern "C" fn alvr_log(level: AlvrLogLevel, message: *const c_char) {
+ }
+ 
+ #[no_mangle]
+-pub unsafe extern "C" fn alvr_dbg_client_impl(message: *const c_char) {
+-    alvr_common::dbg_client_impl!("{}", CStr::from_ptr(message).to_str().unwrap())
++pub unsafe extern "C" fn alvr_dbg_client_impl(_message: *const c_char) {
++    alvr_common::dbg_client_impl!("{}", CStr::from_ptr(_message).to_str().unwrap())
+ }
+ 
+ #[no_mangle]
+-pub unsafe extern "C" fn alvr_dbg_decoder(message: *const c_char) {
+-    alvr_common::dbg_decoder!("{}", CStr::from_ptr(message).to_str().unwrap())
++pub unsafe extern "C" fn alvr_dbg_decoder(_message: *const c_char) {
++    alvr_common::dbg_decoder!("{}", CStr::from_ptr(_message).to_str().unwrap())
+ }
+ 
+ #[no_mangle]
+diff --git a/alvr/client_openxr/src/lib.rs b/alvr/client_openxr/src/lib.rs
+index afb807e..07758ac 100644
+--- a/alvr/client_openxr/src/lib.rs
++++ b/alvr/client_openxr/src/lib.rs
+@@ -25,7 +25,7 @@ use alvr_common::{
+     glam::{Quat, UVec2, Vec3},
+     info,
+     parking_lot::RwLock,
+-    Fov, Pose, HAND_LEFT_ID,
++    Fov, Pose, HAND_LEFT_ID, HAND_RIGHT_ID,
+ };
+ use alvr_graphics::GraphicsContext;
+ use alvr_session::{BodyTrackingBDConfig, BodyTrackingSourcesConfig};
+@@ -43,6 +43,85 @@ use passthrough::PassthroughLayer;
+ use std::{path::Path, rc::Rc, sync::Arc, thread, time::{Duration, Instant}};
+ use stream::StreamContext;
+ 
++fn update_pico_profile(
++    id: &mut u64,
++    missing_only: bool,
++    query: impl FnOnce() -> xr::Result<Option<String>>,
++) -> bool {
++    if missing_only && *id != 0 {
++        return false;
++    }
++    // A failed query (e.g. before xrBeginSession) does not mean a disconnect.
++    let Ok(path) = query() else { return false };
++    let active = path.as_deref().map(alvr_common::hash_string)
++        .filter(|id| alvr_common::CONTROLLER_PROFILE_INFO.contains_key(id))
++        .unwrap_or(0);
++    let changed = active != *id;
++    *id = active;
++    changed
++}
++
++fn refresh_pico_profiles(
++    session: &xr::Session<xr::OpenGlEs>,
++    interaction: &RwLock<InteractionContext>,
++    streaming: Option<&ClientCoreContext>,
++    missing_only: bool,
++) {
++    let instance = session.instance();
++    let mut ctx = interaction.write();
++    for (hand, device) in ctx.hands_interaction.iter_mut().zip([*HAND_LEFT_ID, *HAND_RIGHT_ID]) {
++        let path = alvr_common::DEVICE_ID_TO_PATH[&device];
++        let id = &mut hand.controllers_profile_id;
++        if update_pico_profile(id, missing_only, || {
++            let active = session.current_interaction_profile(instance.string_to_path(path)?)?;
++            if active == xr::Path::NULL {
++                Ok(None)
++            } else {
++                instance.path_to_string(active).map(Some)
++            }
++        }) {
++            let profile = alvr_common::CONTROLLER_PROFILE_INFO.get(id).map_or("none", |p| p.path);
++            info!("[P4PW_XR] hand={path} active_profile={profile}");
++            if let Some(core) = streaming.filter(|_| *id != 0) {
++                core.send_active_interaction_profile(device, *id);
++            }
++        }
++    }
++}
++
++fn haptic_hand(device: u64) -> Option<usize> {
++    [*HAND_LEFT_ID, *HAND_RIGHT_ID].iter().position(|id| *id == device)
++}
++
++#[cfg(test)]
++mod pico_controller_tests {
++    use super::*;
++    use alvr_common::{PICO4S_CONTROLLER_PROFILE_ID, PICO4S_CONTROLLER_PROFILE_PATH};
++
++    #[test]
++    fn late_profile_resolves_once_and_transient_errors_preserve_it() {
++        let mut id = 0;
++        let pico = || Ok(Some(PICO4S_CONTROLLER_PROFILE_PATH.to_owned()));
++        assert!(!update_pico_profile(&mut id, false, || Ok(None)));
++        assert!(update_pico_profile(&mut id, true, pico));
++        assert!(!update_pico_profile(&mut id, true, || panic!("already resolved")));
++        assert!(!update_pico_profile(&mut id, false, pico));
++        assert!(!update_pico_profile(&mut id, false, || Err(xr::sys::Result::ERROR_SESSION_NOT_RUNNING)));
++        assert_eq!(id, *PICO4S_CONTROLLER_PROFILE_ID);
++        assert!(update_pico_profile(&mut id, false, || Ok(None)));
++        assert_eq!(id, 0);
++        assert!(!update_pico_profile(&mut id, true, || Ok(Some("/unsupported".into()))));
++        assert!(update_pico_profile(&mut id, false, pico));
++    }
++
++    #[test]
++    fn haptics_only_reach_the_addressed_vibration_action() {
++        assert_eq!(haptic_hand(*HAND_LEFT_ID), Some(0));
++        assert_eq!(haptic_hand(*HAND_RIGHT_ID), Some(1));
++        assert_eq!(haptic_hand(0), None);
++    }
++}
++
+ fn from_xr_vec3(v: xr::Vector3f) -> Vec3 {
+     Vec3::new(v.x, v.y, v.z)
+ }
+@@ -780,6 +859,12 @@ fn run_openxr(platform: Platform, activity: Option<&ActivitySignals>) -> Result<
+                                 }
+                             }
+                             SessionEvent::Continue => {
++                                if swan && matches!(state, xr::SessionState::READY | xr::SessionState::FOCUSED) {
++                                    refresh_pico_profiles(
++                                        &xr_session, &interaction_context,
++                                        stream_context.as_ref().map(|_| core_context.as_ref()), false,
++                                    );
++                                }
+                                 pico_eye::focus(xr_state.focused && (!swan || android.is_none_or(|s| s.ready())));
+                                 if swan && xr_state.running && xr_state.focused && android.is_none_or(|s| s.ready()) {
+                                     if stream_context.is_some() {
+@@ -824,21 +909,10 @@ fn run_openxr(platform: Platform, activity: Option<&ActivitySignals>) -> Result<
+                         );
+                     }
+                     xr::Event::InteractionProfileChanged(_) if swan => {
+-                        let mut interaction = interaction_context.write();
+-                        for (id, (path, device_id)) in [("/user/hand/left", *HAND_LEFT_ID), ("/user/hand/right", *alvr_common::HAND_RIGHT_ID)].into_iter().enumerate() {
+-                            let profile = xr_instance.string_to_path(path)
+-                                .and_then(|p| xr_session.current_interaction_profile(p))
+-                                .and_then(|p| xr_instance.path_to_string(p));
+-                            interaction.hands_interaction[id].controllers_profile_id = 0;
+-                            if let Ok(profile) = profile {
+-                                error!("[P4PW_XR] hand={path} active_profile={profile}");
+-                                let hash = alvr_common::hash_string(&profile);
+-                                if alvr_common::CONTROLLER_PROFILE_INFO.contains_key(&hash) {
+-                                    interaction.hands_interaction[id].controllers_profile_id = hash;
+-                                    if stream_context.is_some() { core_context.send_active_interaction_profile(device_id, hash); }
+-                                }
+-                            }
+-                        }
++                        refresh_pico_profiles(
++                            &xr_session, &interaction_context,
++                            stream_context.as_ref().map(|_| core_context.as_ref()), false,
++                        );
+                     }
+                     xr::Event::PassthroughStateChangedFB(_) => {
+                         // todo
+@@ -957,8 +1031,8 @@ fn run_openxr(platform: Platform, activity: Option<&ActivitySignals>) -> Result<
+                         if let Some(lobby) = &mut lobby { lobby.update_hud_message(&message); }
+                     }
+                     ClientCoreEvent::StreamingStarted(config) => {
+-                        if cadence_probe.take().is_some() {
+-                            error!("[Q3PW_CADENCE] aborted=stream_started");
++                        if let Some(probe) = cadence_probe.take() {
++                            error!("[Q3PW_CADENCE] aborted=stream_started frames={}", probe.summary().frames);
+                         }
+                         if let Some(overlay) = &mut performance_overlay { overlay.set_stream(&config, &refresh_rates, default_view_resolution); }
+                         let config = ParsedStreamConfig::new(&config);
+@@ -1050,7 +1124,7 @@ fn run_openxr(platform: Platform, activity: Option<&ActivitySignals>) -> Result<
+                         frequency,
+                         amplitude,
+                     } => {
+-                        let idx = if device_id == *HAND_LEFT_ID { 0 } else { 1 };
++                        let Some(idx) = haptic_hand(device_id) else { continue };
+                         let action =
+                             &interaction_context.read().hands_interaction[idx].vibration_action;
+ 
+diff --git a/alvr/client_openxr/src/stream.rs b/alvr/client_openxr/src/stream.rs
+index 7890497..ce9ae9b 100644
+--- a/alvr/client_openxr/src/stream.rs
++++ b/alvr/client_openxr/src/stream.rs
+@@ -404,6 +404,11 @@ impl StreamContext {
+             ), None)
+         };
+ 
++        // The initial profile event may predate the stream. Always send cached
++        // profiles on a new connection, even if neither hand changed.
++        if platform == Platform::PicoSpacePro {
++            crate::refresh_pico_profiles(&xr_session, &interaction_ctx, None, true);
++        }
+         for (hand, device_id) in [*HAND_LEFT_ID, *HAND_RIGHT_ID].into_iter().enumerate() {
+             let id = interaction_ctx.read().hands_interaction[hand].controllers_profile_id;
+             if id != 0 { core_ctx.send_active_interaction_profile(device_id, id); }
+@@ -1466,7 +1471,16 @@ fn stream_input_loop(
+     let polls_per_frame = input_polls_per_frame(
+         &crate::extra_extensions::perf_settings::system_property("debug.q3pw.input_polls_per_frame"));
+     info!("[Q3PW_INPUT_RATE] polls_per_frame={polls_per_frame} interval_us={}", (frame_interval / polls_per_frame).as_micros());
++    let mut profile_retry = deadline + frame_interval;
+     while running.value() {
++        // Some runtimes have no active profile until the first action sync.
++        // Retry missing hands off the hot path, before taking the poll's read lock.
++        if platform == Platform::PicoSpacePro && deadline >= profile_retry {
++            profile_retry = deadline + Duration::from_secs(1);
++            if interaction_ctx.read().hands_interaction.iter().any(|h| h.controllers_profile_id == 0) {
++                crate::refresh_pico_profiles(&xr_session, interaction_ctx, Some(core_ctx), true);
++            }
++        }
+         let int_ctx = &*interaction_ctx.read();
+         // Streaming related inputs are updated here. Make sure every input poll is done in this
+         // thread
+diff --git a/alvr/packets/src/pws2.rs b/alvr/packets/src/pws2.rs
+index 1309d2f..00433cd 100644
+--- a/alvr/packets/src/pws2.rs
++++ b/alvr/packets/src/pws2.rs
+@@ -213,6 +213,20 @@ impl Budget {
+             encoder_cap_b_per_frame: frame_cap - FRAME_META_BYTES,
+         })
+     }
++    /// Encoder policy only. The peer, queue and packet planner still use the full cap.
++    pub fn paced_encoder_cap(&self, mode: Protection) -> usize {
++        let hard = self.encoder_cap_b_per_frame;
++        let target = if mode == Protection::SelectiveDuplicate {
++            // Critical spans are only known after encoding. The 13% estimate in
++            // new() is not a bound: every shard can require a second copy.
++            let slots = self.wire_per_frame() * 92 / 200 / usize::from(self.mtu);
++            slots * self.stride - FRAME_META_BYTES
++        } else {
++            hard * 92 / 100
++        };
++        (target & !3).clamp(MIN_FRAME - FRAME_META_BYTES, hard)
++    }
++
+     pub fn frame_cap(&self) -> usize {
+         self.encoder_cap_b_per_frame + FRAME_META_BYTES
+     }
+diff --git a/alvr/server_core/src/connection.rs b/alvr/server_core/src/connection.rs
+index b4b7dcd..7cbed25 100644
+--- a/alvr/server_core/src/connection.rs
++++ b/alvr/server_core/src/connection.rs
+@@ -1256,9 +1256,10 @@ fn connection_pipeline(
+             stream_view_resolution.x, stream_view_resolution.y
+         );
+     }
+-    let quality_floor_mbps = if let Some(b) = pws2.and_then(|s| s.budget()) {
+-        let max = b.encoder_cap_b_per_frame as u64 * 720 / 1_000_000;
+-        info!("[P4PW_FRAME] quality_target_unmet={} encoder_cap_B_per_frame={}",
++    let quality_floor_mbps = if let Some((b, mode)) = pws2.and_then(|s| s.budget().map(|b| (b, s.mode))) {
++        let paced = b.paced_encoder_cap(mode);
++        let max = paced as u64 * 720 / 1_000_000;
++        info!("[P4PW_FRAME] quality_target_unmet={} encoder_cap_B_per_frame={} paced_encoder_B_per_frame={paced}",
+             quality_floor_mbps.is_some_and(|floor| floor > max), b.encoder_cap_b_per_frame);
+         quality_floor_mbps.map(|floor| floor.min(max))
+     } else if pico_client {
+@@ -1360,6 +1361,16 @@ fn connection_pipeline(
+     let video_send_thread = thread::spawn({
+         let client_hostname = client_hostname.clone();
+         move || {
++            #[cfg(windows)]
++            if pws2.is_some() {
++                use windows_sys::Win32::System::Threading::{
++                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
++                };
++                // Best effort, only on this dedicated sender for its lifetime.
++                unsafe {
++                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
++                }
++            }
+             while is_streaming(&client_hostname) {
+                 let VideoPacket { header, payload, enqueued } =
+                     match video_channel_receiver.recv_timeout(STREAMING_RECV_TIMEOUT) {
+@@ -1675,10 +1686,12 @@ fn connection_pipeline(
+                 ButtonMappingManager::new_manual(mappings)
+             } else {
+                 ButtonMappingManager::new_automatic(
+-                    &CONTROLLER_PROFILE_INFO
+-                        .get(&alvr_common::hash_string(QUEST_CONTROLLER_PROFILE_PATH))
+-                        .unwrap()
+-                        .button_set,
++                    // Match the client's action superset until XR reports the active profile.
++                    &CONTROLLER_PROFILE_INFO[&alvr_common::hash_string(if pico_client {
++                        alvr_common::PICO4S_CONTROLLER_PROFILE_PATH
++                    } else {
++                        QUEST_CONTROLLER_PROFILE_PATH
++                    })].button_set,
+                     &config.emulation_mode,
+                     &config.button_mapping_config,
+                 )
+diff --git a/alvr/server_core/src/dfe.rs b/alvr/server_core/src/dfe.rs
+index b1f8284..b5732d1 100644
+--- a/alvr/server_core/src/dfe.rs
++++ b/alvr/server_core/src/dfe.rs
+@@ -161,7 +161,7 @@ impl Producer {
+                 region,
+                 codec_bytes: 0,
+             },
+-            cap: s.budget()?.encoder_cap_b_per_frame,
++            cap: s.budget()?.paced_encoder_cap(s.mode),
+             grid: s.geometry.single(),
+             roi: self.roi && s.geometry.single().is_some(),
+         })
+diff --git a/alvr/server_core/src/input_mapping.rs b/alvr/server_core/src/input_mapping.rs
+index 38340f8..a32dd2b 100644
+--- a/alvr/server_core/src/input_mapping.rs
++++ b/alvr/server_core/src/input_mapping.rs
+@@ -18,8 +18,8 @@ pub fn registered_button_set(
+             .unwrap()
+             .button_set
+             .clone(),
+-        ControllersEmulationMode::Pico4 => CONTROLLER_PROFILE_INFO
+-            .get(&PICO4_CONTROLLER_PROFILE_ID)
++        ControllersEmulationMode::Pico4 | ControllersEmulationMode::Pico4Ultra => CONTROLLER_PROFILE_INFO
++            .get(&PICO4S_CONTROLLER_PROFILE_ID)
+             .unwrap()
+             .button_set
+             .clone(),
+@@ -242,6 +242,14 @@ pub fn automatic_bindings(
+ 
+     let mut bindings = HashMap::new();
+ 
++    // PICO exposes system independently of menu. SteamVR aliases the left menu
++    // to both system and application_menu in Paths.cpp.
++    for id in [*LEFT_SYSTEM_CLICK_ID, *RIGHT_SYSTEM_CLICK_ID] {
++        if s_set.contains(&id) && d_set.contains(&id) {
++            bindings.insert(id, vec![passthrough(id)]);
++        }
++    }
++
+     // Menu buttons
+     if s_set.contains(&*LEFT_MENU_CLICK_ID) {
+         let click = click(*LEFT_MENU_CLICK_ID);
+@@ -663,3 +671,62 @@ impl ButtonMappingManager {
+         destination_buttons
+     }
+ }
++
++#[cfg(test)]
++mod pico_tests {
++    use super::*;
++
++    #[test]
++    fn all_pico_inputs_reach_the_ringless_controller() {
++        let mode = ControllersEmulationMode::Pico4Ultra;
++        let registered = registered_button_set(&mode);
++        assert_eq!(registered, registered_button_set(&ControllersEmulationMode::Pico4));
++        assert_eq!(registered, CONTROLLER_PROFILE_INFO[&*PICO4_CONTROLLER_PROFILE_ID].button_set);
++        let settings = alvr_session::SessionConfig::default().to_settings();
++        let config = &settings.headset.controllers.as_option().unwrap().button_mapping_config;
++
++        for profile in [PICO4S_CONTROLLER_PROFILE_PATH, PICO4_CONTROLLER_PROFILE_PATH,
++                        PICO_ULTRA_CONTROLLER_PROFILE_PATH] {
++            let buttons = &CONTROLLER_PROFILE_INFO[&hash_string(profile)].button_set;
++            let mut manager = ButtonMappingManager::new_automatic(buttons, &mode, config);
++            let mut expected = HashSet::new();
++            for (hand, face) in [("left", ["x", "y"]), ("right", ["a", "b"])] {
++                let mut paths = vec![
++                    "system/click", "trigger/click", "trigger/touch", "trigger/value",
++                    "squeeze/click", "squeeze/value", "thumbstick/x", "thumbstick/y",
++                    "thumbstick/click", "thumbstick/touch",
++                ];
++                if hand == "left" {
++                    paths.push("menu/click");
++                }
++                if profile != PICO_ULTRA_CONTROLLER_PROFILE_PATH {
++                    paths.push("thumbrest/touch");
++                }
++                for suffix in paths.into_iter().map(String::from).chain(face.into_iter().flat_map(
++                    |key| [format!("{key}/click"), format!("{key}/touch")],
++                )) {
++                    let path = format!("/user/hand/{hand}/input/{suffix}");
++                    let path_id = hash_string(&path);
++                    expected.insert(path_id);
++                    let values = match suffix.as_str() {
++                        "thumbstick/x" | "thumbstick/y" => [ButtonValue::Scalar(-0.7), ButtonValue::Scalar(0.4)],
++                        "squeeze/value" | "trigger/value" => [ButtonValue::Scalar(0.7), ButtonValue::Scalar(0.0)],
++                        _ => [ButtonValue::Binary(true), ButtonValue::Binary(false)],
++                    };
++                    for value in values {
++                        let mapped = manager.map_button(&ButtonEntry { path_id, value });
++                        assert_eq!(mapped.len(), 1, "{profile} {path}");
++                        assert_eq!(mapped[0].path_id, path_id);
++                        assert!(match (value, mapped[0].value) {
++                            (ButtonValue::Binary(a), ButtonValue::Binary(b)) => a == b,
++                            (ButtonValue::Scalar(a), ButtonValue::Scalar(b)) => a == b,
++                            _ => false,
++                        });
++                    }
++                }
++            }
++            assert_eq!(buttons, &expected);
++            assert_eq!(manager.mappings.len(), expected.len());
++        }
++    }
++}
+diff --git a/alvr/server_core/src/pws2_send.rs b/alvr/server_core/src/pws2_send.rs
+index 0cf0a52..8dcecca 100644
+--- a/alvr/server_core/src/pws2_send.rs
++++ b/alvr/server_core/src/pws2_send.rs
+@@ -96,7 +96,8 @@ impl Clock for SystemClock {
+         }
+         // Keep short gaps and the last part of a timer wait out of the
+         // scheduler tick. Also works where a high-resolution timer is unavailable.
+-        if remaining > Duration::from_micros(50) {
++        const SPIN_TAIL: Duration = Duration::from_micros(if cfg!(windows) { 250 } else { 50 });
++        if remaining > SPIN_TAIL {
+             self.yield_now();
+         } else {
+             std::hint::spin_loop();
+@@ -488,6 +489,61 @@ mod tests {
+         panic!("rejected frame emitted a datagram");
+     }
+ 
++    #[test]
++    fn paced_cap_covers_worst_case_protection_and_batch_rounding_at_90_hz() {
++        use alvr_packets::pws2::{Budget, FRAME_META_BYTES, MAX_CAP_MBPS, MIN_CAP_MBPS};
++
++        for mode in [Protection::Off, Protection::XorK4, Protection::XorK8, Protection::SelectiveDuplicate] {
++            for ipv6 in [false, true] {
++                for mtu in 1280..=1500 {
++                    for mbps in MIN_CAP_MBPS..=MAX_CAP_MBPS {
++                        let b = Budget::new(mbps, ipv6, mtu, mode).unwrap();
++                        let codec = b.paced_encoder_cap(mode);
++                        assert_eq!(codec % 4, 0);
++                        assert!((8..=b.encoder_cap_b_per_frame).contains(&codec));
++                        let frame = codec + FRAME_META_BYTES;
++                        let shards = frame.div_ceil(b.stride);
++                        let data = frame + shards * b.overhead;
++                        // All shards critical, including a short last shard. XOR always
++                        // sends a full MTU per group, even for an incomplete group.
++                        let (wire, packets) = match mode {
++                            Protection::Off => (data, shards),
++                            Protection::SelectiveDuplicate => (data * 2, shards * 2),
++                            _ => {
++                                let groups = shards.div_ceil(mode.group());
++                                (data + groups * usize::from(mtu), shards + groups)
++                            }
++                        };
++                        assert!(wire <= b.wire_per_frame());
++                        let time = service(wire, b.wire_cap_bps - b.reserve_bps)
++                            + Duration::from_nanos(packets.div_ceil(BATCH_DATAGRAMS) as u64);
++                        assert!(time < Duration::from_micros(10_400),
++                            "{mode:?} {mbps} Mbps IPv6={ipv6} MTU={mtu} {time:?}");
++                    }
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn paced_producer_absorbs_a_late_batch_without_reducing_admission() {
++        let (mut producer, mut sender, stream) = start();
++        assert!(producer.configure(stream.epoch, views(1)));
++        let cap = producer.compose(99).unwrap().cap;
++        assert_eq!(cap, 945_832);
++        let hard = vectors::framed_near_cap(&stream, 1);
++        assert!(hard.len() > cap + 48 && packet_plan(&hard, &stream).is_some());
++
++        // Use the same synthetic blocks at the next lower whole-shard budget.
++        let frame = vectors::framed_near_cap(&StreamV2 { cap_mbps: 737, ..stream }, 2);
++        assert!((cap - 3000..=cap).contains(&(frame.len() - 48)));
++        let clock = TestClock::new();
++        let start = clock.now();
++        clock.overshoot.set(Duration::from_micros(800));
++        sender.send_frame(&frame, start, &clock, |buf| Ok(buf.len())).unwrap();
++        assert!(sender.next_batch.unwrap() < start + Duration::from_nanos(1_000_000_000 / 90));
++    }
++
+     #[test]
+     fn active_geometry_follows_views_and_round_trips_with_the_original_handshake() {
+         let (mut producer, mut sender, handshake) = start();
+diff --git a/alvr/server_core/src/tracking/mod.rs b/alvr/server_core/src/tracking/mod.rs
+index 5d210c9..af9de46 100644
+--- a/alvr/server_core/src/tracking/mod.rs
++++ b/alvr/server_core/src/tracking/mod.rs
+@@ -328,6 +328,42 @@ pub fn extrapolate_head_motion(base: Duration, motion: DeviceMotion, target: Dur
+     }
+ }
+ 
++#[cfg(test)]
++#[test]
++fn ringless_model_handgrip_recovers_both_openxr_grips() {
++    let mut headset = alvr_session::SessionConfig::default().to_settings().headset;
++    let grip = DeviceMotion {
++        pose: Pose {
++            orientation: Quat::from_euler(EulerRot::YXZ, 0.7, -0.2, 0.1),
++            position: Vec3::new(0.3, 1.6, -0.4),
++        },
++        ..Default::default()
++    };
++    let hands = [(*HAND_LEFT_ID, grip), (*HAND_RIGHT_ID, grip)];
++    let mut tracking = TrackingManager::new(4);
++    tracking.report_device_motions(&headset, Duration::ZERO, &hands);
++    for (id, _) in hands {
++        let model = tracking.get_device_motion(id, Duration::ZERO).unwrap().pose;
++        let orientation = model.orientation * Quat::from_rotation_x(5.037_f32.to_radians());
++        let position = model.position + model.orientation * Vec3::new(0.0, 0.003, 0.097);
++        assert!(orientation.abs_diff_eq(grip.pose.orientation, 1e-6));
++        assert!(position.abs_diff_eq(grip.pose.position, 1e-6));
++    }
++
++    // User calibration still replaces the defaults and mirrors X on the right.
++    let Switch::Enabled(c) = &mut headset.controllers else { panic!() };
++    c.left_controller_rotation_offset = [0.0; 3];
++    c.left_controller_position_offset = [0.01, 0.0, 0.0];
++    let now = Duration::from_millis(1);
++    tracking.report_device_motions(&headset, now, &hands);
++    for (id, x) in [(*HAND_LEFT_ID, 0.01), (*HAND_RIGHT_ID, -0.01)] {
++        let model = tracking.get_device_motion(id, now).unwrap().pose;
++        assert!(model.orientation.abs_diff_eq(grip.pose.orientation, 1e-6));
++        let expected = grip.pose.position + grip.pose.orientation * Vec3::new(x, 0.0, 0.0);
++        assert!(model.position.abs_diff_eq(expected, 1e-6));
++    }
++}
++
+ #[cfg(test)]
+ mod extrapolation_tests {
+     use super::*;
+diff --git a/alvr/server_io/src/openvr_config.rs b/alvr/server_io/src/openvr_config.rs
+index 59bc94b..9ff6fd1 100644
+--- a/alvr/server_io/src/openvr_config.rs
++++ b/alvr/server_io/src/openvr_config.rs
+@@ -55,6 +55,7 @@ pub fn openvr_config_with_env(
+             ControllersEmulationMode::Quest3Plus => 2,
+             ControllersEmulationMode::QuestPro => 3,
+             ControllersEmulationMode::Pico4 => 10,
++            ControllersEmulationMode::Pico4Ultra => 11,
+             ControllersEmulationMode::ValveIndex => 20,
+             ControllersEmulationMode::ViveWand => 40,
+             ControllersEmulationMode::ViveTracker => 41,
+@@ -471,6 +472,18 @@ mod tests {
+         )
+     }
+ 
++    #[test]
++    fn ringless_controller_has_a_distinct_driver_snapshot() {
++        use alvr_session::ControllersEmulationModeDefaultVariant as Mode;
++
++        let mut session = SessionConfig::default();
++        assert_eq!(handshake(&session, &caps())._controller_profile, 11);
++        session.session_settings.headset.controllers.content.emulation_mode.variant = Mode::Pico4;
++        assert_eq!(handshake(&session, &caps())._controller_profile, 10);
++        session.session_settings.headset.controllers.content.emulation_mode.variant = Mode::Quest3Plus;
++        assert_eq!(handshake(&session, &caps())._controller_profile, 2);
++    }
++
+     #[test]
+     fn pico_presets_take_offline_edits_on_the_first_connect_and_stay_stable() {
+         let caps = caps();
+diff --git a/alvr/server_openvr/cpp/alvr_server/Controller.cpp b/alvr/server_openvr/cpp/alvr_server/Controller.cpp
+index 1754b81..5277bec 100644
+--- a/alvr/server_openvr/cpp/alvr_server/Controller.cpp
++++ b/alvr/server_openvr/cpp/alvr_server/Controller.cpp
+@@ -25,6 +25,8 @@ bool Controller::activate() {
+ 
+     SetOpenvrProps(this->device_id);
+ 
++    m_buttonHandles.clear();
++    m_systemClick = {};
+     RegisterButtons(this->device_id);
+ 
+     vr_driver_input->CreateHapticComponent(this->prop_container, "/output/haptic", &m_compHaptic);
+@@ -118,9 +120,11 @@ void Controller::RegisterButton(uint64_t id) {
+ 
+     if (buttonInfo.type == ButtonType::Binary) {
+         for (auto path : buttonInfo.steamvr_paths) {
+-            vr::VRDriverInput()->CreateBooleanComponent(
+-                this->prop_container, path, &m_buttonHandles[PathStringToHash(path)]
+-            );
++            // Menu and system share /input/system/click. Register that handle once.
++            auto [it, inserted] = m_buttonHandles.try_emplace(PathStringToHash(path));
++            if (inserted) {
++                vr::VRDriverInput()->CreateBooleanComponent(this->prop_container, path, &it->second);
++            }
+         }
+     } else {
+         auto scalarType = buttonInfo.type == ButtonType::ScalarOneSided
+@@ -146,13 +150,15 @@ void Controller::SetButton(uint64_t id, FfiButtonValue value) {
+         return;
+     }
+ 
+-    for (auto id : ALVR_TO_STEAMVR_PATH_IDS[id]) {
++    static const auto systemClick = PathStringToHash("/input/system/click");
++    for (auto target : ALVR_TO_STEAMVR_PATH_IDS[id]) {
+         if (value.type == BUTTON_TYPE_BINARY) {
+-            vr::VRDriverInput()->UpdateBooleanComponent(
+-                m_buttonHandles[id], (bool)value.binary, 0.0
+-            );
++            const bool pressed = target == systemClick
++                ? m_systemClick.update(id, value.binary != 0)
++                : value.binary != 0;
++            vr::VRDriverInput()->UpdateBooleanComponent(m_buttonHandles[target], pressed, 0.0);
+         } else {
+-            vr::VRDriverInput()->UpdateScalarComponent(m_buttonHandles[id], value.scalar, 0.0);
++            vr::VRDriverInput()->UpdateScalarComponent(m_buttonHandles[target], value.scalar, 0.0);
+         }
+     }
+ 
+diff --git a/alvr/server_openvr/cpp/alvr_server/Controller.h b/alvr/server_openvr/cpp/alvr_server/Controller.h
+index 33cf747..8e2a95e 100644
+--- a/alvr/server_openvr/cpp/alvr_server/Controller.h
++++ b/alvr/server_openvr/cpp/alvr_server/Controller.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "ALVR-common/packet_types.h"
++#include "Paths.h"
+ #include "TrackedDevice.h"
+ #include "openvr_driver_wrap.h"
+ #include <map>
+@@ -18,6 +19,7 @@ private:
+     static const int ANIMATION_FRAME_COUNT = 15;
+ 
+     std::map<uint64_t, vr::VRInputComponentHandle_t> m_buttonHandles;
++    SystemClickState m_systemClick;
+ 
+     vr::VRInputComponentHandle_t m_compHaptic;
+     vr::VRInputComponentHandle_t m_compSkeleton = vr::k_ulInvalidInputComponentHandle;
+diff --git a/alvr/server_openvr/cpp/alvr_server/Paths.h b/alvr/server_openvr/cpp/alvr_server/Paths.h
+index 43afb5b..131ce8f 100644
+--- a/alvr/server_openvr/cpp/alvr_server/Paths.h
++++ b/alvr/server_openvr/cpp/alvr_server/Paths.h
+@@ -5,8 +5,6 @@
+ #include <set>
+ #include <vector>
+ 
+-#include "openvr_driver_wrap.h"
+-
+ extern uint64_t HEAD_ID;
+ extern uint64_t HAND_LEFT_ID;
+ extern uint64_t HAND_RIGHT_ID;
+@@ -55,6 +53,22 @@ struct ButtonInfo {
+     ButtonType type;
+ };
+ 
++// Multiple physical buttons can drive one SteamVR system component. Keep the
++// state per controller so releasing menu never releases a held system button.
++class SystemClickState {
++    std::set<uint64_t> pressed;
++
++public:
++    bool update(uint64_t source, bool down) {
++        if (down) {
++            pressed.insert(source);
++        } else {
++            pressed.erase(source);
++        }
++        return !pressed.empty();
++    }
++};
++
+ extern std::set<uint64_t> BODY_IDS;
+ extern std::map<uint64_t, ButtonInfo> LEFT_CONTROLLER_BUTTON_MAPPING;
+ extern std::map<uint64_t, ButtonInfo> RIGHT_CONTROLLER_BUTTON_MAPPING;
+diff --git a/alvr/server_openvr/cpp/platform/win32/FrameRender.cpp b/alvr/server_openvr/cpp/platform/win32/FrameRender.cpp
+index aaab0d2..26d358e 100644
+--- a/alvr/server_openvr/cpp/platform/win32/FrameRender.cpp
++++ b/alvr/server_openvr/cpp/platform/win32/FrameRender.cpp
+@@ -1,4 +1,5 @@
+ #include "FrameRender.h"
++#include "PicoDownsample.h"
+ #include <cstring>
+ #include "alvr_server/Logger.h"
+ #include "alvr_server/Settings.h"
+@@ -363,9 +364,9 @@ bool FrameRender::Startup() {
+ 
+     // Game render -> stream downsample. The game renders at the SteamVR recommendation, which
+     // can be larger than the stream; one bilinear tap per stream pixel would skip most of those
+-    // pixels and alias. The adaptive shader widens a Catmull-Rom kernel to each pixel's source
+-    // footprint instead, and is the identity when both sizes match. On any failure the
+-    // previous single-tap shader stays in use.
++    // pixels and alias. Compile the selected filter once. Each draw checks the actual
++    // submitted span per eye because it can differ from the recommended size.
++    // Equal-size, upscaled and fallback draws use the single-tap shader.
+     Info("[FrameRender] game render %dx%d per eye -> stream %dx%d per eye (%.2fx per axis), %s downsample\n",
+         Settings::Instance().m_recommendedTargetWidth / 2, Settings::Instance().m_recommendedTargetHeight,
+         Settings::Instance().m_renderWidth / 2, Settings::Instance().m_renderHeight,
+@@ -1181,7 +1182,16 @@ bool FrameRender::RenderFrame(
+               1 + (inputColorAdjust * 2) },
+         };
+ 
++        bool filterLeft = false, filterRight = false;
+         if (m_pDownsamplePixelShader) {
++            D3D11_TEXTURE2D_DESC rightDesc = srcDesc;
++            if (textures[1] != textures[0]) {
++                textures[1]->GetDesc(&rightDesc);
++            }
++            filterLeft = PicoNeedsDownsample(bound[0], srcDesc, m_viewportL);
++            filterRight = PicoNeedsDownsample(bound[1], rightDesc, m_viewportR);
++        }
++        if (filterLeft || filterRight) {
+             // Clamp the downsample kernel to each eye's submitted region, so a side-by-side
+             // texture never bleeds the other eye into the edge.
+             const float eyeBounds[8] = { bound[0].uMin, bound[0].vMin, bound[0].uMax, bound[0].vMax,
+@@ -1234,21 +1244,27 @@ bool FrameRender::RenderFrame(
+         //
+ 
+         m_pD3DRender->GetContext()->VSSetShader(m_pVertexShader.Get(), nullptr, 0);
+-        if (m_pDownsamplePixelShader) {
+-            m_pD3DRender->GetContext()->PSSetShader(m_pDownsamplePixelShader.Get(), nullptr, 0);
++        if (filterLeft || filterRight) {
+             m_pD3DRender->GetContext()->PSSetConstantBuffers(
+                 1, 1, m_pDownsampleBoundsCBuffer.GetAddressOf()
+             );
+             m_pD3DRender->GetContext()->PSSetSamplers(1, 1, m_pSamplerClamp.GetAddressOf());
+-        } else {
+-            m_pD3DRender->GetContext()->PSSetShader(m_pPixelShader.Get(), nullptr, 0);
+         }
++        auto bindEyeShader = [&](bool filter) {
++            m_pD3DRender->GetContext()->PSSetShader(
++                filter ? m_pDownsamplePixelShader.Get() : m_pPixelShader.Get(), nullptr, 0
++            );
++        };
++        bindEyeShader(filterLeft);
+ 
+         ID3D11ShaderResourceView* shaderResourceView[2]
+             = { pShaderResourceView[0].Get(), pShaderResourceView[1].Get() };
+         m_pD3DRender->GetContext()->PSSetShaderResources(0, 2, shaderResourceView);
+ 
+-        m_pD3DRender->GetContext()->PSSetSamplers(0, 1, m_pSamplerLinear.GetAddressOf());
++        // FrameRenderPS samples s0. Despite its name, the legacy sampler is
++        // anisotropic. Use the adaptive path's linear clamp sampler for bypasses.
++        auto* sampler = m_pDownsamplePixelShader ? m_pSamplerClamp.Get() : m_pSamplerLinear.Get();
++        m_pD3DRender->GetContext()->PSSetSamplers(0, 1, &sampler);
+ 
+         //
+         // Draw
+@@ -1260,6 +1276,9 @@ bool FrameRender::RenderFrame(
+         m_pD3DRender->GetContext()->DrawIndexed(VERTEX_INDEX_COUNT / 2, 0, 0);
+ 
+         // Right eye
++        if (filterRight != filterLeft) {
++            bindEyeShader(filterRight);
++        }
+         m_pD3DRender->GetContext()->RSSetViewports(1, &m_viewportR);
+         m_pD3DRender->GetContext()->RSSetScissorRects(1, &m_scissorR);
+         m_pD3DRender->GetContext()->DrawIndexed(
+diff --git a/alvr/server_openvr/cpp/platform/win32/PicoDownsample.h b/alvr/server_openvr/cpp/platform/win32/PicoDownsample.h
+new file mode 100644
+index 0000000..a959af8
+--- /dev/null
++++ b/alvr/server_openvr/cpp/platform/win32/PicoDownsample.h
+@@ -0,0 +1,12 @@
++#pragma once
++
++#include <cmath>
++
++// Bounds are normalized within the submitted texture, which may be shared
++// side-by-side, cropped or flipped. Allow half a pixel of rounding error.
++template <typename Bounds, typename Texture, typename Viewport>
++inline bool PicoNeedsDownsample(const Bounds& bounds, const Texture& texture, const Viewport& dst) {
++    const float srcW = std::abs(bounds.uMax - bounds.uMin) * static_cast<float>(texture.Width);
++    const float srcH = std::abs(bounds.vMax - bounds.vMin) * static_cast<float>(texture.Height);
++    return srcW > dst.Width + 0.5f || srcH > dst.Height + 0.5f;
++}
+diff --git a/alvr/server_openvr/src/props.rs b/alvr/server_openvr/src/props.rs
+index 69159c2..551d5a5 100644
+--- a/alvr/server_openvr/src/props.rs
++++ b/alvr/server_openvr/src/props.rs
+@@ -133,6 +133,7 @@ fn serial_number(device_id: u64) -> String {
+                 ControllersEmulationMode::QuestPro => "230YXXXXXXXXXX_Controller", // 230YT left, 230YV right
+                 ControllersEmulationMode::RiftSTouch
+                 | ControllersEmulationMode::Pico4
++                | ControllersEmulationMode::Pico4Ultra
+                 | ControllersEmulationMode::ValveIndex
+                 | ControllersEmulationMode::ViveWand
+                 | ControllersEmulationMode::ViveTracker => "ALVR Remote Controller",
+@@ -394,10 +395,26 @@ pub extern "C" fn set_device_openvr_props(device_id: u64) {
+                     }
+                     set_oculus_common_props();
+                 }
+-                ControllersEmulationMode::Pico4 => {
++                ControllersEmulationMode::Pico4 | ControllersEmulationMode::Pico4Ultra => {
+                     set_prop(TrackingSystemNameString, "vrlink");
+                     set_prop(ManufacturerNameString, "ByteDance");
+-                    if left_hand {
++                    // Both vrlink models use the same controller type and input profile.
++                    let ultra = config.emulation_mode == ControllersEmulationMode::Pico4Ultra;
++                    if ultra && left_hand {
++                        set_prop(ModelNumberString, "PICO 4 Ultra (Left Controller)");
++                        set_prop(
++                            RenderModelNameString,
++                            "{vrlink}/rendermodels/pico_4_ultra_controller_left",
++                        );
++                        set_icons("{vrlink}/icons/left_pico4u");
++                    } else if ultra && right_hand {
++                        set_prop(ModelNumberString, "PICO 4 Ultra (Right Controller)");
++                        set_prop(
++                            RenderModelNameString,
++                            "{vrlink}/rendermodels/pico_4_ultra_controller_right",
++                        );
++                        set_icons("{vrlink}/icons/right_pico4u");
++                    } else if left_hand {
+                         set_prop(ModelNumberString, "PICO 4 (Left Controller)");
+                         set_prop(
+                             RenderModelNameString,
+diff --git a/alvr/session/src/settings.rs b/alvr/session/src/settings.rs
+index d895952..5ca7f84 100644
+--- a/alvr/session/src/settings.rs
++++ b/alvr/session/src/settings.rs
+@@ -1298,6 +1298,8 @@ pub enum ControllersEmulationMode {
+     QuestPro,
+     #[schema(strings(display_name = "Pico 4"))]
+     Pico4,
++    #[schema(strings(display_name = "Pico 4 Ultra / Space Pro"))]
++    Pico4Ultra,
+     #[schema(strings(display_name = "Valve Index"))]
+     ValveIndex,
+     #[schema(strings(display_name = "Vive Wand"))]
+@@ -2308,7 +2310,7 @@ pub fn session_settings_default() -> SettingsDefault {
+                                 content: vec![],
+                             },
+                         },
+-                        variant: ControllersEmulationModeDefaultVariant::Quest3Plus,
++                        variant: ControllersEmulationModeDefaultVariant::Pico4Ultra,
+                     },
+                     extra_openvr_props: default_custom_openvr_props,
+                     button_mappings: OptionalDefault {
+@@ -2375,13 +2377,15 @@ pub fn session_settings_default() -> SettingsDefault {
+                     steamvr_pipeline_frames: 2.1,
+                     linear_velocity_cutoff: 0.05,
+                     angular_velocity_cutoff: 10.0,
++                    // OpenXR supplies the grip. Tracking applies the rotation first, then
++                    // translates in the rotated model axes, so negate both handgrip fields.
+                     left_controller_position_offset: ArrayDefault {
+                         gui_collapsed: true,
+-                        content: [0.0, 0.0, -0.11],
++                        content: [0.0, -0.003, -0.097],
+                     },
+                     left_controller_rotation_offset: ArrayDefault {
+                         gui_collapsed: true,
+-                        content: [-20.0, 0.0, 0.0],
++                        content: [-5.037, 0.0, 0.0],
+                     },
+                     left_hand_tracking_position_offset: ArrayDefault {
+                         gui_collapsed: true,
+diff --git a/alvr/xtask/src/build.rs b/alvr/xtask/src/build.rs
+index d4df23a..cf1d49c 100644
+--- a/alvr/xtask/src/build.rs
++++ b/alvr/xtask/src/build.rs
+@@ -128,6 +128,13 @@ pub fn build_streamer(
+         sh.set_var("ALVR_ROOT_DIR", root);
+     }
+ 
++    // The driver is loaded by path. Skip unused import/export sidecars and the
++    // localized linker stdout that rustc otherwise diagnoses as a warning.
++    if cfg!(windows) {
++        let flags = env::var("_LINK_").unwrap_or_default();
++        sh.set_var("_LINK_", format!("{flags} /NOIMPLIB /NOEXP"));
++    }
++
+     // build server
+     {
+         let gpl_flag = gpl.then(|| vec!["--features", "gpl"]).unwrap_or_default();

@@ -5,6 +5,66 @@ wire layout is unchanged. The offline tests exercise packet and geometry contrac
 OpenXR runtime, panel, access point or human observer.
 The separate [Dual Inset profile](PICO-DUAL-INSET.md) uses PDF2 instead of this single-layer PDF1 path.
 
+## Ringless controllers
+
+New PICO sessions default to **Pico 4 Ultra / Space Pro**. Existing sessions retain
+saved choices. For an existing Quest 3 Touch Plus session, select the ringless model
+and reset the two controller offsets if the old calibration is still present. The
+Windows driver snapshot uses 11 for this model and 10 for the original PICO 4.
+SteamVR supplies the vrlink models, status icons and `pico_controller` profile.
+The build does not redistribute those assets.
+
+The app creates identity action spaces for OpenXR `grip/pose`. Use the supplied
+vrlink handgrip transform from model to grip, with rotation H = Rx(5.037°) and
+translation h = (0, 0.003, 0.097) metres in model axes. For a recentered OpenXR
+grip (R, p), the desired model pose is M = R H⁻¹ and m = p − M h.
+`TrackingManager` multiplies the rotation first and adds the translation in the
+**resulting** axes. Enter (−5.037°, 0°, 0°) and (0, −0.003, −0.097) m. Applying
+the model handgrip then gives M H = R and m + M h = p. Right-hand mirroring negates
+translation X and rotation Y/Z, all zero here. A two-hand test recovers a rotated
+synthetic grip within 1e−6 and checks an edited offset. Physical alignment still
+depends on the runtime reporting that same grip convention.
+
+Space Pro checks both hands on READY, FOCUSED and profile changes. Stream start sends
+both known profiles and queries missing ones. An unresolved hand retries after action
+sync and at one-second intervals. The PICO 4 and 4S profiles each have 31 inputs.
+The BD Ultra profile has 29, omitting both thumbrest touches. Left menu drives
+system and application menu. A separate system press keeps system down when menu
+is released. Haptics go to the addressed hand's output action.
+
+## Pacing at 90 Hz
+
+The PWS2 IP limit, 20 Mbps reserve, deadline, 32-datagram batches, queue depth and
+wire formats are unchanged. Let C be the hard codec cap from `Budget::new` and W
+the integer IP bytes available per 90 Hz frame. The producer sends the following
+byte target through `dfe_compose` to PyroWave. The encoder also respects its rate
+target. Admission still checks the full frame cap and exact packet plan.
+
+* Off, XOR4 and XOR8 use floor(0.92 C).
+* SelectiveDuplicate uses floor(0.92 W / (2 × MTU)) × stride − 48. A 13% estimate
+  cannot bound the number of critical spans before encoding. This reserves room
+  even for a copy of every shard. It costs detail when few shards are critical.
+* Round down to a multiple of four and clamp to [8, C]. At 800 Mbps, IPv4, MTU 1500,
+  Off, C = 1,028,080 B and the target is 945,832 B. Adding 48 B of frame metadata
+  and 665 × 76 B of headers gives 996,420 B. At 780 Mbps the sum of rounded batch
+  intervals is 10.219699 ms. SelectiveDuplicate targets 472,720 codec bytes here.
+
+The host test sweeps 6,896,968 combinations of integer caps (100–4000 Mbps), MTUs
+(1280–1500), IPv4/IPv6 and protection. Counting all groups as critical and adding
+one ns per batch for rounding gives a maximum bound of 10.370703 ms. A simulated
+800 µs overshoot fits one period at the 800 Mbps Off target. These are service
+times before real scheduler, socket and Wi-Fi delays. Windows requests highest
+thread priority for the PWS2 sender only. It spins at ≤250 µs, yields above that
+and retains the existing high-resolution timer above 700 µs.
+
+For each layer and eye, the source span is |uMax − uMin| × texture width by
+|vMax − vMin| × texture height. The destination viewport is half the stereo
+render width by the full height. Bicubic or Lanczos runs only if a span exceeds
+its destination by more than 0.5 px. All other draws use the standard bilinear
+shader. Mixed-size eyes can select different shaders within one layer.
+
+## Streaming profiles
+
 | Mode (90 Hz requested) | Transport | Gaze / image |
 |---|---|---|
 | Static 700 / 600 Mbps | Legacy Wi-Fi UDP; target codec rate | No gaze, 4:4:4 / 4:2:0 |

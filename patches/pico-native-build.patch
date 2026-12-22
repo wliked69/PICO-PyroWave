@@ -1,0 +1,62 @@
+diff --git a/Granite/CMakeLists.txt b/Granite/CMakeLists.txt
+index a2b682a..c1ce844 100644
+--- a/Granite/CMakeLists.txt
++++ b/Granite/CMakeLists.txt
+@@ -1,4 +1,4 @@
+-cmake_minimum_required(VERSION 3.6)
++cmake_minimum_required(VERSION 3.6...3.10)
+ set(CMAKE_CXX_STANDARD 14)
+ set(CMAKE_C_STANDARD 99)
+ project(Granite LANGUAGES CXX C)
+diff --git a/Granite/vulkan/command_buffer.cpp b/Granite/vulkan/command_buffer.cpp
+index 9f2534d..054ad81 100644
+--- a/Granite/vulkan/command_buffer.cpp
++++ b/Granite/vulkan/command_buffer.cpp
+@@ -372,6 +372,7 @@ void CommandBuffer::barrier(VkPipelineStageFlags2 src_stages, VkAccessFlags2 src
+ 	barrier(dep);
+ }
+ 
++#ifdef VULKAN_DEBUG
+ static inline bool is_legacy_layout(VkImageLayout layout)
+ {
+ 	switch (layout)
+@@ -386,6 +387,7 @@ static inline bool is_legacy_layout(VkImageLayout layout)
+ 		return false;
+ 	}
+ }
++#endif
+ 
+ void CommandBuffer::barrier(const VkDependencyInfo &dep)
+ {
+diff --git a/pyrowave_decoder.cpp b/pyrowave_decoder.cpp
+index 78e8950..203f1c4 100644
+--- a/pyrowave_decoder.cpp
++++ b/pyrowave_decoder.cpp
+@@ -1257,10 +1257,11 @@ bool Decoder::Impl::idwt(CommandBuffer &cmd, const ViewBuffers &views)
+     }
+ 
+     const bool dedicated_pairs = haar && haar_pairs_mode != 0;
+-    if (dedicated_pairs)
++    if (dedicated_pairs) {
+         cmd.set_program(shaders.idwt_haar_pairs[Configuration::get().get_precision()][haar_pairs_mode - 1]);
+-    else
+-	cmd.set_program(shaders.idwt[Configuration::get().get_precision()]);
++    } else {
++        cmd.set_program(shaders.idwt[Configuration::get().get_precision()]);
++    }
+ 	cmd.enable_subgroup_size_control(false);
+ 
+ 	auto start_idwt = timestamp_recording ? cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) : QueryPoolHandle{};
+diff --git a/surface_probe.cpp b/surface_probe.cpp
+index 1d1c052..254d339 100644
+--- a/surface_probe.cpp
++++ b/surface_probe.cpp
+@@ -257,7 +257,7 @@ extern "C" int pyroclient_present_surface_chart(void *opaque) {
+     vkGetPhysicalDeviceMemoryProperties(p.gpu, &memory);
+     uint32_t type = UINT32_MAX;
+     for (uint32_t i = 0; i < memory.memoryTypeCount; ++i) {
+-        auto wanted = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++        const VkMemoryPropertyFlags wanted = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+         if ((requirements.memoryTypeBits & (1u << i)) && (memory.memoryTypes[i].propertyFlags & wanted) == wanted) { type = i; break; }
+     }
+     if (type == UINT32_MAX) return -22;

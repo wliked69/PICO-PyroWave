@@ -2,10 +2,11 @@
 
 verify  reconstruct the recipe using the local pinned Git objects; no downloads
 doctor  inspect the local compiler/SDK/tools (no setup and no device enumeration)
-test    rebuild the patch tree and run the affected host Rust suites, offline
+test    rebuild the patch tree and run the native and Rust host suites, offline
 build   verify, sync an isolated incremental tree, build and verify the selected products
 """
 import argparse
+from contextlib import contextmanager
 import json
 import os
 import re
@@ -121,7 +122,40 @@ def reconstruct(root, sources, build=False):
             openvr = subprocess.check_output(["git", "-C", stage / ALVR, "rev-parse", "HEAD:openvr"], text=True).strip()
             clone_pinned(sources / ALVR / "openvr", dest / ALVR / "openvr", openvr)
             clone_pinned(sources / "pyrowave/Granite", dest / "pyrowave/Granite", LOCK["granite"]["commit"])
+        else:
+            # Offline recipe replay normally omits submodules. Materialize just the two
+            # pinned Granite blobs needed to check the build-only native patch.
+            for file in ("CMakeLists.txt", "vulkan/command_buffer.cpp"):
+                target = stage / "pyrowave/Granite" / file
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(subprocess.check_output(
+                    ["git", "-C", sources / "pyrowave/Granite", "show", f"{LOCK['granite']['commit']}:{file}"]))
+            with native_build_inputs(stage / "pyrowave", {}):
+                pass
     print("PICO patch chain and manifest metadata: OK")
+
+
+@contextmanager
+def native_build_inputs(pw, env):
+    """Apply the PICO native fixes only to the build copies. Restore the pinned checkout on exit."""
+    probe = pw / "surface_probe.cpp"
+    artifacts.require(not probe.exists(), "unexpected file in the PyroWave scratch tree")
+    cwd = REPO if pw.is_relative_to(REPO) else pw
+    prefix = [f"--directory={pw.relative_to(REPO).as_posix()}"] if cwd == REPO else []
+    apply = ["git", "-c", "core.autocrlf=false", "-c", "core.eol=lf", "apply",
+             *prefix, "--binary", "--whitespace=error"]
+    patch = REPO / "patches/pico-native-build.patch"
+    try:
+        probe.write_text((REPO / "tools/pyroclient/surface_probe.cpp").read_text(encoding="utf-8"),
+                         encoding="utf-8", newline="\n")
+        subprocess.run([*apply, "--check", patch], cwd=cwd, check=True)
+        subprocess.run([*apply, patch], cwd=cwd, check=True)
+        try:
+            yield dict(env, P4PW_SURFACE_PROBE=probe.as_posix())
+        finally:
+            subprocess.run([*apply, "--reverse", patch], cwd=cwd, check=True)
+    finally:
+        probe.unlink(missing_ok=True)
 
 
 def build_env(args):
@@ -228,6 +262,14 @@ def main(argv=None):
     log = root / "logs" / time.strftime("pico-%Y%m%dT%H%M%S.log")
     log.parent.mkdir(exist_ok=True)
     if args.command == "test":
+        cpp = alvr / "alvr/server_openvr/cpp"
+        with tempfile.TemporaryDirectory(prefix="pico-native-", dir=root) as tmp:
+            binary = Path(tmp) / "controller-test.exe"
+            fb.run([Path(env["P4PW_MSVC_BIN"]) / "cl.exe", "/nologo", "/std:c++17", "/EHsc", "/WX", f"/I{cpp}",
+                    cpp / "alvr_server/Paths.cpp",
+                    REPO / "tests/pico_controller_pacing_test.cpp", f"/Fe:{binary}"], env, log, cwd=tmp)
+            fb.run([binary], env, log, cwd=tmp)
+        print("PICO native controller paths and downsample gate: OK")
         crates = ("adb", "client_core", "client_openxr", "common", "dashboard", "filesystem", "graphics",
                   "packets", "server_core", "server_io", "server_openvr", "session", "system_info", "xtask")
         # Rust tests link rlibs. Don't generate unused MSVC DLL import/export
@@ -246,6 +288,13 @@ def main(argv=None):
         counts = [sum(int(row[i]) for row in results) for i in range(3)]
         print(f"Rust ({len(crates)} packages): {counts[0]} passed, {counts[1]} failed, {counts[2]} ignored. Log: {log}")
         return
+    with native_build_inputs(root / "research/pyrowave", env) as native_env:
+        build_products(args, native_env, bt, timer, log)
+
+
+def build_products(args, env, bt, timer, log):
+    root = args.root
+    alvr = root / "research" / ALVR
     head = rev(REPO)
     dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=REPO))
     out = root / "out" / (head[:12] + ("-dirty" if dirty else "")) / time.strftime("PICO-%Y%m%dT%H%M%S")
