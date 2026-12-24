@@ -17,7 +17,7 @@ def test_zh_cn_is_a_checked_pico_alvr_tail_only():
     recipe = (ROOT / "tools/ci/fetch_sources.sh").read_text(encoding="utf-8")
     pico = recipe.split('if [ "${P4PW_PICO:-0}" = 1 ]; then', 1)[1].split("\nfi", 1)[0]
     assert recipe.count(PATCH.name) == 2
-    assert [line.strip() for line in pico.splitlines() if " apply " in line][-2:] == [
+    assert [line.strip() for line in pico.splitlines() if PATCH.name in line] == [
         f'git -C "$dest/ALVR-20.13.0" apply {flag}--binary --whitespace=error "$repo/patches/{PATCH.name}"'
         for flag in ("--check ", "")
     ]
