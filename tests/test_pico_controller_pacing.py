@@ -13,16 +13,18 @@ def postimage(path):
                      if line.startswith((" ", "+")))
 
 
-def test_checked_controller_patch_finishes_the_pico_alvr_chain():
+def test_checked_controller_and_gso_patches_finish_the_pico_alvr_chain():
     recipe = (ROOT / "tools/ci/fetch_sources.sh").read_text(encoding="utf-8")
     arm = recipe.split('if [ "${P4PW_PICO:-0}" = 1 ]; then', 1)[1].split("\nfi", 1)[0]
     applies = [line.strip() for line in arm.splitlines() if " apply " in line]
-    assert applies[-3].endswith('/pico-gaze-auto-diag-alvr.patch"')
-    assert applies[-2:] == [
-        f'git -C "$dest/ALVR-20.13.0" apply {flag}--binary --whitespace=error "$repo/patches/{PATCH.name}"'
+    tails = (PATCH.name, "pico-udp-gso-alvr.patch")
+    assert applies[-5].endswith('/pico-gaze-auto-diag-alvr.patch"')
+    assert applies[-4:] == [
+        f'git -C "$dest/ALVR-20.13.0" apply {flag}--binary --whitespace=error "$repo/patches/{name}"'
+        for name in tails
         for flag in ("--check ", "")
     ]
-    assert recipe.count(PATCH.name) == 2
+    assert all(recipe.count(name) == 2 for name in tails)
     paths = [line[6:] for line in PATCH.read_text(encoding="utf-8").splitlines() if line.startswith("+++ b/")]
     assert paths and all(path.startswith("alvr/") for path in paths)
     assert "alvr/packets/tests/phase_b.rs" not in paths

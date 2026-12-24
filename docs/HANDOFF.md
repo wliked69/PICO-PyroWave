@@ -3,6 +3,29 @@
 Prepared October 4, 2026, with dated updates below. Read [AGENTS.md](../AGENTS.md) first.
 Machine-specific state, raw captures, signing material and rollback snapshots stay outside this repo.
 
+## December 24 — PICO Windows PWS2 segmentation and PDF2 quality floor
+
+The owner's 2200 Mbps Inset stream dropped every frame. Windows now requests
+`UDP_SEND_MSG_SIZE` on the PWS2 socket. A short shard ends a send before any
+following protection. See [Windows UDP segmentation](PICO-PHASE-B.md#windows-udp-segmentation)
+for fallback, accounting and diagnostics. The 90 Hz 4:4:4 PDF2 floor is 950 Mbps
+at the coded atlas size. The patch changes three server core files. All 683
+reconstructed Quest files matched their pre-change bytes.
+
+An optimized Windows loopback probe ran the sender with real pacing, IPv4, MTU
+1500, protection Off, cap 2200 Mbps, a 2,129,920 B send buffer and a synthetic
+PDF2 frame (2,641,952 B including metadata, 2,783,008 IP bytes). Each ABBA arm
+had four warmups and 32 measured frames. The receiver drained and compared each
+accepted datagram after each timed send. On the final source, individual sends
+finished 0/64 frames by the 22.222 ms deadline. GSO finished 64/64 in 58 calls
+per frame for 1,856 datagrams. The two GSO medians were 13.222 and 13.013 ms,
+p95 15.630 and 15.456 ms. An earlier pass also gave 0/64 and 64/64.
+
+Those medians exceed the 11.111 ms frame period. The probe isolates frames and
+cannot establish sustained 90 Hz, NIC or headset delivery. Next, measure sender
+queueing, deadline drops, receiver completion and fresh presentation on the real
+link. No deployment or VR session was used for these checks.
+
 ## December 22 — PICO ringless input and 90 Hz pacing
 
 The owner's 800 Mbps Inset trace showed 90–91 encodes/s, 74–78 sends/s, 9–13 deadline

@@ -32,9 +32,32 @@ The BD Ultra profile has 29, omitting both thumbrest touches. Left menu drives
 system and application menu. A separate system press keeps system down when menu
 is released. Haptics go to the addressed hand's output action.
 
+## Windows UDP segmentation
+
+Windows PWS2 tries `UDP_SEND_MSG_SIZE` on the video socket. Check `[P4PW_UDP]` for
+`gso_enabled` and `gso_segment_size`. At MTU 1500 each UDP payload holds up to
+1472 bytes over IPv4 or 1452 over IPv6, including the 48-byte PWS2 header.
+One send carries at most 32 datagrams and 64,512 payload bytes. A short shard
+ends the send immediately, even when parity or a duplicate follows. The receiver
+still sees separate datagrams with their original headers and CRCs.
+
+If setup fails the sender keeps individual sends. Winsock errors 10040, 10022,
+10042 and 10045 abort the current frame, reset the option to zero and disable
+batching on this socket. Check `gso_fallback=true` and `reset_ok`. The next frame
+uses individual sends. The accepted prefix of the dropped frame stays charged.
+The Windows host test sends a synthetic 1,856-datagram PDF2 frame in 58 calls
+over IPv4 loopback and verifies the receiver's bytes, packet boundaries and CRCs.
+Its admission clock is simulated to allow time for per-packet checks in debug builds.
+
+For PDF2 the 90 Hz 4:4:4 quality floor uses the 4928 × 4160 stereo atlas.
+Its per-eye equivalent is 2464 × 4160, giving 950 Mbps for any virtual eye size.
+With protection Off, IPv4 and MTU 1500 the paced codec limits at 800, 1200, 1600
+and 2200 Mbps are 680, 1030, 1379 and 1903 Mbps. Only 800 reports
+`quality_target_unmet=true` in this set. Protection can lower those limits.
+
 ## Pacing at 90 Hz
 
-The PWS2 IP limit, 20 Mbps reserve, deadline, 32-datagram batches, queue depth and
+The PWS2 IP limit, 20 Mbps reserve, deadline, 32-datagram maximum, queue depth and
 wire formats are unchanged. Let C be the hard codec cap from `Budget::new` and W
 the integer IP bytes available per 90 Hz frame. The producer sends the following
 byte target through `dfe_compose` to PyroWave. The encoder also respects its rate
@@ -51,7 +74,9 @@ target. Admission still checks the full frame cap and exact packet plan.
 
 The host test sweeps 6,896,968 combinations of integer caps (100–4000 Mbps), MTUs
 (1280–1500), IPv4/IPv6 and protection. Counting all groups as critical and adding
-one ns per batch for rounding gives a maximum bound of 10.370703 ms. A simulated
+one ns per batch for rounding gives a maximum bound of 10.370703 ms for individual
+sends. Under GSO a short data tail can add one extra batch before protection,
+increasing the rounding bound by at most one ns. A simulated
 800 µs overshoot fits one period at the 800 Mbps Off target. These are service
 times before real scheduler, socket and Wi-Fi delays. Windows requests highest
 thread priority for the PWS2 sender only. It spins at ≤250 µs, yields above that
@@ -175,7 +200,7 @@ or **1,032,352** with XOR4. At **4000 Mbps** those ceilings are **5,247,392** an
   is checked against both the negotiated cap and the 8 MiB hard limit. The pending-byte budget
   fits at most three cap-sized frames including bitmap and XOR parity storage (4 MiB minimum,
   24 MiB hard limit). Nonblocking send-buffer requests are 512 KiB through 800 Mbps and scale
-  linearly to 2 MiB at 4000 Mbps, below the legacy 8 MiB. The frame queue depth is unchanged.
+  linearly to 4 MiB at 4000 Mbps (2,129,920 B at 2200 Mbps). The frame queue depth is unchanged.
   Receive buffer requests range from 16 to 32 MiB with the cap. `[P4PW_UDP]` logs both the
   requested and effective sizes; OS grants do not establish available bandwidth.
 * The independent **chroma ROI** switch is off by default. Only the outer Cb/Cr **HH at level 0**
@@ -193,7 +218,7 @@ python tools/pico/build_pico.py verify
 python tools/pico/build_pico.py test
 python tools/pico/build_pico.py build
 ```
-The Rust command reconstructs the two pinned PICO tails and runs 14 host packages, including
+The Rust command reconstructs the pinned PICO sources and runs 14 host packages, including
 wire golden vectors, assembler/lease state machines and a four-mode synthetic loss replay.
 When the first critical data shard was removed from each of 16 identical-input frames, Off
 completed 0/16 (409,344 IP bytes before loss), duplicate 16/16 (553,344), XOR4 16/16 (481,344)
@@ -325,15 +350,15 @@ its epoch and ID together. The sender snapshots that ID per frame; no active vie
 stale queued frames are separate rejections. PDF1/PWS2 and the existing Phase B APK are unchanged.
 
 The old send loop also discarded its next-batch timestamp and aborted at the first transient
-socket error. It now waits at each 32-datagram boundary, charges actual IP bytes and checks the
+socket error. It now waits at each batch boundary, charges actual IP bytes and checks the
 22.222 ms deadline from enqueue. On Windows, waits above 700 µs use a thread-local
 [high-resolution waitable timer](https://learn.microsoft.com/windows/win32/api/synchapi/nf-synchapi-createwaitabletimerexw)
 leaving a 350 µs tail; shorter waits and timer failures still yield/spin. It does not
 change global timer resolution. The sender rechecks admission after a late wake instead
 of sending a catch-up burst. A full batch at 800 Mbps / IPv4 / MTU 1500 is only ~492 µs
 before send work, so this change does not by itself remove the busy tail at that cap.
-`WouldBlock` and `Interrupted` retry the same datagram only until the deadline; short
-writes and other socket errors are counted separately.
+`WouldBlock` and `Interrupted` retry the same send, including the entire GSO buffer,
+only until the deadline. Short writes and other socket errors are counted separately.
 
 An offline Windows A/B/B/A wait-loop probe (1200 waits per arm, no sockets) used about
 0.52 million thread cycles per 1.2 ms wait with the timer vs 5.57–5.63 million with

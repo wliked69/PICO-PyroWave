@@ -1,0 +1,782 @@
+diff --git a/alvr/server_core/Cargo.toml b/alvr/server_core/Cargo.toml
+index d9fb34c..45e80be 100644
+--- a/alvr/server_core/Cargo.toml
++++ b/alvr/server_core/Cargo.toml
+@@ -58,4 +58,4 @@ serde_json = "1"
+ sysinfo = "0.33"
+ 
+ [target.'cfg(windows)'.dependencies]
+-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
++windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_Security", "Win32_System_Threading"] }
+diff --git a/alvr/server_core/src/connection.rs b/alvr/server_core/src/connection.rs
+index 7cbed25..08090ca 100644
+--- a/alvr/server_core/src/connection.rs
++++ b/alvr/server_core/src/connection.rs
+@@ -193,11 +193,49 @@ fn pws2_send_buffer_bytes(cap_mbps: u32) -> usize {
+     // Allow several batches plus kernel bookkeeping, while bounding queueing
+     // well below the legacy 8 MiB socket. Pace independently of this request.
+     const FLOOR: u64 = 512 << 10;
+-    const CEILING: u64 = 2 << 20;
++    const CEILING: u64 = 4 << 20;
+     let extra_mbps = cap_mbps.min(MAX_CAP_MBPS).saturating_sub(800);
+     (FLOOR + (CEILING - FLOOR) * u64::from(extra_mbps) / u64::from(MAX_CAP_MBPS - 800)) as usize
+ }
+ 
++#[cfg(windows)]
++pub(super) fn set_udp_send_msg_size(socket: &std::net::UdpSocket, size: u32) -> std::io::Result<()> {
++    use std::os::windows::io::AsRawSocket;
++    use windows_sys::Win32::Networking::WinSock::{
++        setsockopt, WSAGetLastError, IPPROTO_UDP, UDP_SEND_MSG_SIZE,
++    };
++
++    // SAFETY: socket and the native DWORD both live through the synchronous call.
++    unsafe {
++        if setsockopt(
++            socket.as_raw_socket() as _,
++            IPPROTO_UDP,
++            UDP_SEND_MSG_SIZE,
++            std::ptr::from_ref(&size).cast(),
++            std::mem::size_of::<u32>() as i32,
++        ) == 0 {
++            Ok(())
++        } else {
++            Err(std::io::Error::from_raw_os_error(WSAGetLastError()))
++        }
++    }
++}
++
++#[cfg(windows)]
++pub(super) fn handle_gso_error(socket: &std::net::UdpSocket, sender: &mut Pws2Sender, code: i32) {
++    use windows_sys::Win32::Networking::WinSock::{
++        WSAEINVAL, WSAEMSGSIZE, WSAENOPROTOOPT, WSAEOPNOTSUPP,
++    };
++    if sender.gso_enabled()
++        && matches!(code, WSAEMSGSIZE | WSAEINVAL | WSAENOPROTOOPT | WSAEOPNOTSUPP)
++    {
++        let reset = set_udp_send_msg_size(socket, 0);
++        sender.disable_gso();
++        let e = std::io::Error::from_raw_os_error(code);
++        warn!("[P4PW_UDP] gso_fallback=true err={e} reset_ok={}", reset.is_ok());
++    }
++}
++
+ impl UdpVideoSender {
+     fn new(client_ip: IpAddr, pws2: Option<Pws2Sender>) -> std::io::Result<Self> {
+         let any = if client_ip.is_ipv6() {
+@@ -207,19 +245,28 @@ impl UdpVideoSender {
+         };
+         let socket = std::net::UdpSocket::bind((any, if pws2.is_some() { 9949 } else { 0 }))?;
+         let sock = socket2::SockRef::from(&socket);
+-        if let Some(sender) = &pws2 {
++        let pws2 = if let Some(sender) = pws2 {
+             socket.set_nonblocking(true)?;
+-            let cap_mbps = sender.cap_mbps();
++            let stream = sender.stream();
++            let cap_mbps = stream.cap_mbps;
+             let requested = pws2_send_buffer_bytes(cap_mbps);
+             let set = sock.set_send_buffer_size(requested);
+             let effective = sock.send_buffer_size().map_or(-1, |n| n as i64);
++            let budget = stream.budget().ok_or(std::io::ErrorKind::InvalidInput)?;
++            let segment_size = (budget.stride + alvr_packets::pws2::HEADER) as u32;
++            #[cfg(windows)]
++            let gso_enabled = set_udp_send_msg_size(&socket, segment_size).is_ok();
++            #[cfg(not(windows))]
++            let gso_enabled = false;
+             info!(
+-                "[P4PW_UDP] cap_mbps={cap_mbps} send_buffer_requested={requested} effective={effective} set_ok={}",
++                "[P4PW_UDP] cap_mbps={cap_mbps} send_buffer_requested={requested} effective={effective} set_ok={} gso_segment_size={segment_size} gso_enabled={gso_enabled}",
+                 set.is_ok()
+             );
++            Some(sender.with_gso_segment_size(gso_enabled.then_some(segment_size as usize)))
+         } else {
+             sock.set_send_buffer_size(8 << 20)?;
+-        }
++            None
++        };
+         Ok(Self {
+             pws2,
+             socket,
+@@ -240,9 +287,21 @@ impl UdpVideoSender {
+ 
+     fn send(&mut self, packet: &VideoPacket) {
+         if let Some(sender) = &mut self.pws2 {
++            #[cfg(windows)]
++            let mut socket_error = None;
+             sender.send_v2(&packet.payload, packet.enqueued, |datagram| {
+-                self.socket.send_to(datagram, self.target)
++                let result = self.socket.send_to(datagram, self.target);
++                #[cfg(windows)]
++                if let Err(e) = &result {
++                    socket_error = e.raw_os_error();
++                }
++                result
+             });
++            // A permanent send failure aborts this frame. Never replay its accepted prefix.
++            #[cfg(windows)]
++            if let Some(code) = socket_error {
++                handle_gso_error(&self.socket, sender, code);
++            }
+             return;
+         }
+         let start = Instant::now();
+@@ -431,6 +490,27 @@ fn stream_start_settings(session: &SessionConfig) -> serde_json::Map<String, ser
+     map
+ }
+ 
++fn stream_quality_floor_mbps(
++    pws2: Option<StreamV2>,
++    view: [u32; 2],
++    fps: f64,
++    full_chroma: bool,
++) -> Option<u64> {
++    use alvr_packets::inset::ATLAS;
++    // PDF2 codes one stereo atlas regardless of the virtual eye dimensions.
++    let [width, height] = if pws2.is_some_and(|s| s.geometry.inset().is_some()) {
++        [ATLAS[0] / 2, ATLAS[1]]
++    } else {
++        view
++    };
++    alvr_session::beta::quality_floor_mbps(width, height, fps, full_chroma)
++}
++
++fn paced_quality_floor(floor: Option<u64>, paced: usize) -> (Option<u64>, bool) {
++    let max = paced as u64 * 720 / 1_000_000;
++    (floor.map(|f| f.min(max)), floor.is_some_and(|f| f > max))
++}
++
+ fn pws2_cap_mbps(
+     bitrate: &BitrateMode,
+     ipv6: bool,
+@@ -1241,9 +1321,9 @@ fn connection_pipeline(
+     let quality_floor_mbps = if initial_settings.video.preferred_codec == CodecType::PyroWave
+         && std::env::var_os("ALVR_PYROWAVE_NO_QUALITY_FLOOR").is_none()
+     {
+-        alvr_session::beta::quality_floor_mbps(
+-            stream_view_resolution.x,
+-            stream_view_resolution.y,
++        stream_quality_floor_mbps(
++            pws2,
++            stream_view_resolution.to_array(),
+             fps as f64,
+             initial_settings.video.pyrowave.chroma_444,
+         )
+@@ -1258,10 +1338,10 @@ fn connection_pipeline(
+     }
+     let quality_floor_mbps = if let Some((b, mode)) = pws2.and_then(|s| s.budget().map(|b| (b, s.mode))) {
+         let paced = b.paced_encoder_cap(mode);
+-        let max = paced as u64 * 720 / 1_000_000;
+-        info!("[P4PW_FRAME] quality_target_unmet={} encoder_cap_B_per_frame={} paced_encoder_B_per_frame={paced}",
+-            quality_floor_mbps.is_some_and(|floor| floor > max), b.encoder_cap_b_per_frame);
+-        quality_floor_mbps.map(|floor| floor.min(max))
++        let (floor, unmet) = paced_quality_floor(quality_floor_mbps, paced);
++        info!("[P4PW_FRAME] quality_target_unmet={unmet} encoder_cap_B_per_frame={} paced_encoder_B_per_frame={paced}",
++            b.encoder_cap_b_per_frame);
++        floor
+     } else if pico_client {
+         // The Quest pixels/second floor exceeds 800 Mbps at PICO 4K and 2 Gbps at Max.
+         // Static PICO must keep the selected target; do not silently triple its link load.
+@@ -2387,6 +2467,35 @@ mod beta_tests {
+         assert!(err.contains("Adaptive") && err.contains("Turn off Auto bitrate"));
+     }
+ 
++    #[test]
++    fn pdf2_quality_floor_uses_the_coded_stereo_atlas_and_paced_budget() {
++        use alvr_packets::{inset::InsetGeometry, pws2::ProjectionGeometry};
++        let view = [5600, 5176];
++        let geometry = ProjectionGeometry::Inset(InsetGeometry::new(1, view).unwrap());
++        assert_eq!(geometry.coded_frame(), Some([4928, 4160]));
++        assert_eq!(
++            stream_quality_floor_mbps(None, view, 90., true),
++            alvr_session::beta::quality_floor_mbps(view[0], view[1], 90., true)
++        );
++        for (cap_mbps, expected) in [(800, true), (1200, false), (1600, false), (2200, false)] {
++            let stream = StreamV2 {
++                epoch: 1,
++                geometry,
++                mode: Protection::Off,
++                cap_mbps,
++                mtu: 1500,
++                ipv6: false,
++            };
++            let floor = stream_quality_floor_mbps(Some(stream), view, 90., true);
++            assert_eq!(floor, Some(950));
++            let paced = stream.budget().unwrap().paced_encoder_cap(stream.mode);
++            let (bounded, unmet) = paced_quality_floor(floor, paced);
++            assert_eq!(unmet, expected, "{cap_mbps} Mbps");
++            assert_eq!(bounded, Some(if expected { 680 } else { 950 }));
++            assert_eq!(paced_quality_floor(None, paced), (None, false));
++        }
++    }
++
+     #[test]
+     fn pws2_send_buffer_increases_smoothly_above_existing_profiles() {
+         for cap in [100, 500, 650, 800] {
+@@ -2395,10 +2504,11 @@ mod beta_tests {
+         let mut previous = pws2_send_buffer_bytes(800);
+         for cap in 801..=MAX_CAP_MBPS {
+             let bytes = pws2_send_buffer_bytes(cap);
+-            assert!(bytes > previous && bytes <= (2 << 20));
++            assert!(bytes > previous && bytes <= (4 << 20));
+             previous = bytes;
+         }
+-        assert_eq!(previous, 2 << 20);
+-        assert_eq!(pws2_send_buffer_bytes(u32::MAX), 2 << 20);
++        assert_eq!(pws2_send_buffer_bytes(2200), 2_129_920);
++        assert_eq!(previous, 4 << 20);
++        assert_eq!(pws2_send_buffer_bytes(u32::MAX), 4 << 20);
+     }
+ }
+diff --git a/alvr/server_core/src/pws2_send.rs b/alvr/server_core/src/pws2_send.rs
+index 8dcecca..8ef768e 100644
+--- a/alvr/server_core/src/pws2_send.rs
++++ b/alvr/server_core/src/pws2_send.rs
+@@ -13,6 +13,7 @@ use std::{
+ 
+ const FRAME_DEADLINE: Duration = Duration::from_micros(22_222);
+ const BATCH_DATAGRAMS: usize = 32;
++const MAX_GSO_PAYLOAD: usize = 64 * 1024 - 1024; // Below both IPv4 and IPv6 UDP limits.
+ const REPORT_INTERVAL: Duration = Duration::from_secs(1);
+ const STALL_WARNING_INTERVAL: Duration = Duration::from_secs(2);
+ 
+@@ -183,11 +184,58 @@ struct SentFrame {
+     wire_bytes: usize,
+ }
+ 
++/// Winsock cuts at fixed offsets. Only the last segment in a send may be short.
++#[derive(Default)]
++struct GsoBatch {
++    batch_buf: Vec<u8>,
++    count: usize,
++    charged: usize,
++}
++
++impl GsoBatch {
++    fn flush(&mut self, send: &mut impl FnMut(&[u8], usize) -> bool) -> bool {
++        if self.count == 0 {
++            return true;
++        }
++        let ok = send(&self.batch_buf, self.charged);
++        // Retain the allocation, never an unsent suffix of a failed frame.
++        self.batch_buf.clear();
++        self.count = 0;
++        self.charged = 0;
++        ok
++    }
++
++    fn push(
++        &mut self,
++        segment_size: usize,
++        datagram: &[u8],
++        wire_len: usize,
++        send: &mut impl FnMut(&[u8], usize) -> bool,
++    ) -> bool {
++        if datagram.len() > segment_size || datagram.len() > MAX_GSO_PAYLOAD {
++            return self.flush(send) && send(datagram, wire_len);
++        }
++        if self.batch_buf.len() + datagram.len() > MAX_GSO_PAYLOAD && !self.flush(send) {
++            return false;
++        }
++        self.batch_buf.extend_from_slice(datagram);
++        self.count += 1;
++        self.charged += wire_len;
++        // A short data shard can precede full-sized copies or parity.
++        if self.count == BATCH_DATAGRAMS || datagram.len() < segment_size {
++            return self.flush(send);
++        }
++        true
++    }
++}
++
+ pub(crate) struct Pws2Sender {
+     stream: StreamV2,
+     active_geometry: Arc<ActiveGeometry>,
+     next_batch: Option<Instant>,
+     datagram: Vec<u8>,
++    gso_segment_size: Option<usize>,
++    batch: GsoBatch,
+     counters: Counters,
+     report_start: Option<Instant>,
+     first_frame_sent: bool,
+@@ -201,6 +249,8 @@ impl Pws2Sender {
+             active_geometry,
+             next_batch: None,
+             datagram: Vec::with_capacity(stream.mtu as usize),
++            gso_segment_size: None,
++            batch: GsoBatch::default(),
+             counters: Counters::default(),
+             report_start: None,
+             first_frame_sent: false,
+@@ -208,8 +258,28 @@ impl Pws2Sender {
+         }
+     }
+ 
+-    pub(crate) fn cap_mbps(&self) -> u32 {
+-        self.stream.cap_mbps
++    pub(crate) fn stream(&self) -> StreamV2 {
++        self.stream
++    }
++
++    pub(crate) fn with_gso_segment_size(mut self, segment_size: Option<usize>) -> Self {
++        self.gso_segment_size = segment_size.filter(|&size| (1..=MAX_GSO_PAYLOAD).contains(&size));
++        if let Some(size) = self.gso_segment_size {
++            self.batch
++                .batch_buf
++                .reserve(MAX_GSO_PAYLOAD.min(BATCH_DATAGRAMS * size));
++        }
++        self
++    }
++
++    #[cfg(windows)]
++    pub(crate) fn disable_gso(&mut self) {
++        self.gso_segment_size = None;
++    }
++
++    #[cfg(windows)]
++    pub(crate) fn gso_enabled(&self) -> bool {
++        self.gso_segment_size.is_some()
+     }
+ 
+     pub(crate) fn send_v2(
+@@ -259,45 +329,63 @@ impl Pws2Sender {
+         let budget = stream.budget().expect("packet_plan validated budget");
+         let rate = budget.wire_cap_bps - budget.reserve_bps;
+         let deadline = enqueued + FRAME_DEADLINE;
++        let segment_size = self.gso_segment_size;
++        // An offloaded send already represents one full pacing interval.
++        let sends_per_batch = if segment_size.is_some() {
++            1
++        } else {
++            BATCH_DATAGRAMS
++        };
+         let mut count = 0;
++        let mut start = enqueued;
+         let mut charged = 0;
+         let mut remaining = wire_bytes;
+         let mut failure = None;
+-        let complete = visit(frame, &stream, &critical, |header, data| {
++        let mut transmit = |payload: &[u8], bytes: usize| {
+             if count == 0 {
+-                let Some(start) =
++                let Some(due) =
+                     batch_start(clock, self.next_batch, service(remaining, rate), deadline)
+                 else {
+                     failure = Some(SendFailure::Deadline);
+                     return false;
+                 };
+-                self.next_batch = Some(start);
++                start = due;
+             }
+-            header.write(data, &mut self.datagram);
+             if let Err(reason) = send_datagram(
+                 clock,
+                 deadline,
+-                &self.datagram,
++                payload,
+                 &mut self.counters.would_block_retries,
+                 &mut send,
+             ) {
+                 failure = Some(reason);
+                 return false;
+             }
+-            let bytes = data.len() + budget.overhead;
+             charged += bytes;
+             remaining -= bytes;
+             self.counters.wire_bytes += bytes as u64;
+             count += 1;
+-            if count == BATCH_DATAGRAMS {
+-                self.next_batch = self.next_batch.map(|start| start + service(charged, rate));
++            if count == sends_per_batch {
++                self.next_batch = Some(start + service(charged, rate));
+                 count = 0;
+                 charged = 0;
+             }
+             true
+-        });
+-        // Bytes accepted in a partial batch count even when the frame aborts.
+-        self.next_batch = self.next_batch.map(|start| start + service(charged, rate));
++        };
++        let complete = visit(frame, &stream, &critical, |header, data| {
++            header.write(data, &mut self.datagram);
++            let wire_len = data.len() + budget.overhead;
++            if let Some(size) = segment_size {
++                self.batch
++                    .push(size, &self.datagram, wire_len, &mut transmit)
++            } else {
++                transmit(&self.datagram, wire_len)
++            }
++        }) && self.batch.flush(&mut transmit);
++        // Non-GSO sends may have accepted only part of a pacing interval.
++        if charged != 0 {
++            self.next_batch = Some(start + service(charged, rate));
++        }
+         if !complete {
+             match failure {
+                 Some(SendFailure::Deadline) => self.counters.deadline_drop += 1,
+@@ -489,6 +577,367 @@ mod tests {
+         panic!("rejected frame emitted a datagram");
+     }
+ 
++    fn configured_sender(stream: StreamV2) -> Pws2Sender {
++        let mut producer = Producer::default();
++        producer.reset(Some(stream), false);
++        assert!(producer.configure(stream.epoch, views(stream.geometry.id())));
++        Pws2Sender::new(stream, producer.active_geometry)
++    }
++
++    fn check_reassembly(stream: &StreamV2, frame: &[u8], packets: &[Vec<u8>]) {
++        let stride = stream.budget().unwrap().stride;
++        let crc = crc32c(frame);
++        let mut data = vec![0; frame.len()];
++        let mut seen = vec![false; frame.len().div_ceil(stride)];
++        for packet in packets {
++            let shard = Slice::parse(packet, stream).expect("invalid shard or CRC");
++            assert_eq!((shard.total as usize, shard.crc), (frame.len(), crc));
++            if shard.kind == 0 {
++                let index = shard.index as usize;
++                assert!(!std::mem::replace(&mut seen[index], true));
++                data[index * stride..][..packet.len() - HEADER].copy_from_slice(&packet[HEADER..]);
++            }
++        }
++        assert!(seen.into_iter().all(|v| v));
++        assert_eq!(crc32c(&data), crc);
++        assert!(data == frame);
++    }
++
++    #[test]
++    fn gso_preserves_all_protection_modes_and_paces_exact_ip_bytes_on_both_families() {
++        for mode in [
++            Protection::Off,
++            Protection::SelectiveDuplicate,
++            Protection::XorK4,
++            Protection::XorK8,
++        ] {
++            for ipv6 in [false, true] {
++                let stream = StreamV2 {
++                    mode,
++                    ipv6,
++                    ..start().2
++                };
++                let b = stream.budget().unwrap();
++                let size = b.stride + HEADER;
++                assert_eq!(size, if ipv6 { 1452 } else { 1472 });
++                let frame = vectors::framed_near_cap(&stream, 1);
++                let clock = TestClock::new();
++                let mut plain = configured_sender(stream);
++                let mut expected = Vec::new();
++                let sent = plain
++                    .send_frame(&frame, clock.now(), &clock, |buf| {
++                        expected.push(buf.to_vec());
++                        Ok(buf.len())
++                    })
++                    .unwrap();
++                let data_count = frame.len().div_ceil(b.stride);
++                assert!(expected[data_count - 1].len() < size);
++                if mode != Protection::Off {
++                    assert_eq!(expected[data_count].len(), size);
++                }
++
++                let mut sender = configured_sender(stream).with_gso_segment_size(Some(size));
++                let mut split = Vec::new();
++                let mut due = clock.now();
++                let mut calls = 0;
++                sender
++                    .send_frame(&frame, due, &clock, |buf| {
++                        assert_eq!(clock.now(), due);
++                        assert!(!buf.is_empty() && buf.len() <= MAX_GSO_PAYLOAD);
++                        let count = buf.len().div_ceil(size);
++                        assert!(count <= BATCH_DATAGRAMS);
++                        let mut charge = 0;
++                        for part in buf.chunks(size) {
++                            assert!(part == expected[split.len()]);
++                            split.push(part.to_vec());
++                            charge += part.len() + b.overhead - HEADER;
++                        }
++                        // No early flush unless the current datagram is a short tail.
++                        if split.len() < expected.len() && count < BATCH_DATAGRAMS {
++                            assert_ne!(buf.len() % size, 0);
++                        }
++                        due += service(charge, CAP_RATE);
++                        calls += 1;
++                        Ok(buf.len())
++                    })
++                    .unwrap();
++                assert_eq!(
++                    calls,
++                    data_count.div_ceil(BATCH_DATAGRAMS)
++                        + (expected.len() - data_count).div_ceil(BATCH_DATAGRAMS)
++                );
++                assert_eq!(sender.next_batch, Some(due));
++                assert_eq!(sender.counters.wire_bytes, sent.wire_bytes as u64);
++                assert!(split == expected);
++                check_reassembly(&stream, &frame, &split);
++            }
++        }
++    }
++
++    #[test]
++    fn gso_payload_limit_oversize_guard_and_short_tail_force_boundaries() {
++        let mut batch = GsoBatch::default();
++        let mut sends = Vec::new();
++        let mut send = |buf: &[u8], charged| {
++            sends.push((buf.len(), charged));
++            true
++        };
++        // Synthetic large segments hit the IP limit before the 32-packet limit.
++        let size = MAX_GSO_PAYLOAD / 2;
++        for len in [size, size, size, size + 1, size, 7, size] {
++            assert!(batch.push(size, &vec![0; len], len + IPV4_UDP_BYTES, &mut send));
++        }
++        assert!(batch.flush(&mut send));
++        assert_eq!(
++            sends,
++            [
++                (size * 2, size * 2 + 56),
++                (size, size + 28),
++                (size + 1, size + 29),
++                (size + 7, size + 63),
++                (size, size + 28),
++            ]
++        );
++    }
++
++    #[test]
++    fn gso_retries_the_whole_batch_atomically_without_double_charging() {
++        let (sender, stream, frame) = ready();
++        let mut sender = sender.with_gso_segment_size(Some(1472));
++        let expected = vectors::packets(&stream, &frame);
++        let clock = TestClock::new();
++        let mut retry = [ErrorKind::WouldBlock, ErrorKind::Interrupted].into_iter();
++        let mut sent = 0;
++        let result = sender
++            .send_frame(&frame, clock.now(), &clock, |buf| {
++                let end = (sent + BATCH_DATAGRAMS).min(expected.len());
++                assert!(buf == expected[sent..end].concat());
++                if sent == BATCH_DATAGRAMS {
++                    if let Some(kind) = retry.next() {
++                        return Err(kind.into());
++                    }
++                }
++                sent = end;
++                Ok(buf.len())
++            })
++            .unwrap();
++        assert_eq!(sent, expected.len());
++        assert_eq!(sender.counters.wire_bytes, result.wire_bytes as u64);
++        assert_eq!(sender.counters.would_block_retries, 2);
++        assert_eq!(clock.yields.get(), 2);
++        assert_eq!(
++            sender.counters.send_errors + sender.counters.deadline_drop,
++            0
++        );
++    }
++
++    #[test]
++    fn gso_rejects_unfinishable_frames_and_discards_a_failed_tail() {
++        let (sender, stream, frame) = ready();
++        let mut sender = sender.with_gso_segment_size(Some(1472));
++        let clock = TestClock::new();
++        let enqueued = clock.now();
++        let (_, wire) = packet_plan(&frame, &stream).unwrap();
++        clock.advance(FRAME_DEADLINE - service(wire, CAP_RATE) + Duration::from_nanos(1));
++        assert!(sender
++            .send_frame(&frame, enqueued, &clock, unexpected_datagram)
++            .is_none());
++        assert_eq!(sender.counters.deadline_drop, 1);
++        assert_eq!(sender.next_batch, None);
++        assert!(sender.batch.batch_buf.is_empty());
++
++        let full = wire / (BATCH_DATAGRAMS * 1500);
++        let start = clock.now();
++        assert!(sender
++            .send_frame(&frame, start, &clock, |buf| {
++                if buf.len() < BATCH_DATAGRAMS * 1472 {
++                    Ok(buf.len() - 1) // A short write cannot be resumed.
++                } else {
++                    Ok(buf.len())
++                }
++            })
++            .is_none());
++        assert_eq!(
++            sender.counters.wire_bytes,
++            (full * BATCH_DATAGRAMS * 1500) as u64
++        );
++        assert_eq!(sender.counters.send_errors, 1);
++        assert_eq!(sender.counters.sent, 0);
++        assert_eq!(
++            sender.next_batch,
++            Some(start + service(BATCH_DATAGRAMS * 1500, CAP_RATE) * full as u32)
++        );
++        assert!(sender.batch.batch_buf.is_empty());
++    }
++
++    #[test]
++    fn gso_deadline_late_wake_and_socket_failure_keep_only_the_accepted_prefix() {
++        let (_, stream, frame) = ready();
++        let first = BATCH_DATAGRAMS * 1500;
++        for (kind, late) in [
++            (ErrorKind::WouldBlock, false),
++            (ErrorKind::WouldBlock, true),
++            (ErrorKind::PermissionDenied, false),
++        ] {
++            let mut sender = configured_sender(stream).with_gso_segment_size(Some(1472));
++            let clock = TestClock::new();
++            let at = clock.now();
++            if late {
++                clock.overshoot.set(FRAME_DEADLINE);
++            }
++            let mut calls = 0;
++            assert!(sender
++                .send_frame(&frame, at, &clock, |buf| {
++                    assert!(clock.now() < at + FRAME_DEADLINE);
++                    assert_eq!(buf.len(), BATCH_DATAGRAMS * 1472);
++                    calls += 1;
++                    if calls == 1 {
++                        Ok(buf.len())
++                    } else {
++                        Err(kind.into())
++                    }
++                })
++                .is_none());
++            let deadline = kind == ErrorKind::WouldBlock;
++            assert_eq!(sender.counters.deadline_drop, u64::from(deadline));
++            assert_eq!(sender.counters.send_errors, u64::from(!deadline));
++            assert_eq!(sender.counters.would_block_retries > 0, deadline && !late);
++            assert_eq!(calls == 1, late);
++            assert_eq!(sender.counters.wire_bytes, first as u64);
++            assert_eq!(sender.counters.sent + sender.counters.codec_bytes, 0);
++            assert_eq!(sender.next_batch, Some(at + service(first, CAP_RATE)));
++            assert!(sender.batch.batch_buf.is_empty());
++            let sent = sender
++                .send_frame(&frame, clock.now(), &clock, |buf| Ok(buf.len()))
++                .unwrap();
++            assert_eq!(sender.counters.wire_bytes, (first + sent.wire_bytes) as u64);
++        }
++    }
++
++    #[cfg(windows)]
++    #[test]
++    fn windows_gso_loopback_splits_1856_pdf2_datagrams_with_exact_crc() {
++        use alvr_packets::{
++            inset::{InsetGeometry, ATLAS},
++            pws2::{FrameRegion, ProjectionGeometry, FRAME_META_BYTES},
++        };
++        use std::net::UdpSocket;
++
++        // Select 1,856 data shards with the existing synthetic CDF 5/3 block fixture.
++        // Its helper writes a PDF1 grid. Substitute PDF2 metadata and atlas dimensions.
++        let base = start().2;
++        let mut frame = vectors::framed_near_cap(
++            &StreamV2 {
++                cap_mbps: 2025,
++                ..base
++            },
++            1,
++        );
++        let stream = StreamV2 {
++            cap_mbps: 2200,
++            geometry: ProjectionGeometry::Inset(InsetGeometry::new(1, [5600, 5176]).unwrap()),
++            ..base
++        };
++        let mut meta = FrameMeta::parse(&frame).unwrap();
++        meta.region = FrameRegion::Crop(Default::default());
++        frame[..FRAME_META_BYTES].copy_from_slice(&meta.bytes());
++        let sequence = (1u32 << 31) | ((ATLAS[1] - 1) << 14) | (ATLAS[0] - 1);
++        frame[FRAME_META_BYTES..FRAME_META_BYTES + 4].copy_from_slice(&sequence.to_le_bytes());
++        let expected = vectors::packets(&stream, &frame);
++        assert_eq!(expected.len(), 1856);
++        let size = stream.budget().unwrap().stride + HEADER;
++        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
++        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
++        let target = rx.local_addr().unwrap();
++        socket2::SockRef::from(&rx)
++            .set_recv_buffer_size(1 << 20)
++            .unwrap();
++        rx.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
++        tx.set_nonblocking(true).unwrap();
++        crate::connection::set_udp_send_msg_size(&tx, size as u32).unwrap();
++        let mut sender = configured_sender(stream).with_gso_segment_size(Some(size));
++        // Use a deterministic admission clock so debug builds can also verify every receive.
++        let clock = TestClock::new();
++        let mut calls = 0;
++        let mut received = Vec::new();
++        let mut packet = [0; 1500];
++        sender
++            .send_frame(&frame, clock.now(), &clock, |buf| {
++                let n = tx.send_to(buf, target)?;
++                calls += 1;
++                for part in buf.chunks(size) {
++                    let len = rx.recv(&mut packet).unwrap();
++                    assert_eq!(len, part.len());
++                    assert!(&packet[..len] == part);
++                    received.push(packet[..len].to_vec());
++                }
++                Ok(n)
++            })
++            .unwrap();
++        assert_eq!(calls, 58);
++        assert_eq!(received.len(), expected.len());
++        assert!(received == expected);
++        check_reassembly(&stream, &frame, &received);
++        rx.set_nonblocking(true).unwrap();
++        assert_eq!(
++            rx.recv(&mut packet).unwrap_err().kind(),
++            ErrorKind::WouldBlock
++        );
++    }
++
++    #[cfg(windows)]
++    #[test]
++    fn windows_gso_rejection_resets_the_socket_and_next_frame_uses_single_sends() {
++        use crate::connection::{handle_gso_error, set_udp_send_msg_size};
++        use std::{net::UdpSocket, os::windows::io::AsRawSocket};
++        use windows_sys::Win32::Networking::WinSock::{getsockopt, IPPROTO_UDP, UDP_SEND_MSG_SIZE};
++
++        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
++        let (_, stream, frame) = ready();
++        let expected = vectors::packets(&stream, &frame);
++        for code in [10040, 10022, 10042, 10045] {
++            set_udp_send_msg_size(&socket, 1472).unwrap();
++            let mut sender = configured_sender(stream).with_gso_segment_size(Some(1472));
++            handle_gso_error(&socket, &mut sender, 10035); // WSAEWOULDBLOCK
++            assert!(sender.gso_enabled());
++            let clock = TestClock::new();
++            assert!(sender
++                .send_frame(&frame, clock.now(), &clock, |buf| {
++                    assert_eq!(buf.len(), BATCH_DATAGRAMS * 1472);
++                    Err(io::Error::from_raw_os_error(code))
++                })
++                .is_none());
++            assert_eq!(sender.counters.send_errors, 1);
++            assert_eq!(sender.counters.wire_bytes, 0);
++            assert_eq!(sender.next_batch, None);
++            handle_gso_error(&socket, &mut sender, code);
++            assert!(!sender.gso_enabled());
++            let mut size = u32::MAX;
++            let mut len = std::mem::size_of_val(&size) as i32;
++            // SAFETY: the socket and writable DWORD and length live through getsockopt.
++            let rc = unsafe {
++                getsockopt(
++                    socket.as_raw_socket() as _,
++                    IPPROTO_UDP,
++                    UDP_SEND_MSG_SIZE,
++                    std::ptr::from_mut(&mut size).cast(),
++                    &mut len,
++                )
++            };
++            assert_eq!((rc, size), (0, 0));
++            let mut n = 0;
++            let sent = sender
++                .send_frame(&frame, clock.now(), &clock, |buf| {
++                    assert!(buf == expected[n]);
++                    n += 1;
++                    Ok(buf.len())
++                })
++                .unwrap();
++            assert_eq!(n, expected.len());
++            assert_eq!(sender.counters.wire_bytes, sent.wire_bytes as u64);
++        }
++    }
++
+     #[test]
+     fn paced_cap_covers_worst_case_protection_and_batch_rounding_at_90_hz() {
+         use alvr_packets::pws2::{Budget, FRAME_META_BYTES, MAX_CAP_MBPS, MIN_CAP_MBPS};
