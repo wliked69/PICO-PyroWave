@@ -3,6 +3,26 @@
 Prepared October 4, 2026, with dated updates below. Read [AGENTS.md](../AGENTS.md) first.
 Machine-specific state, raw captures, signing material and rollback snapshots stay outside this repo.
 
+## December 24 — PICO PDF2 quality and composition
+
+The two PICO quality tails use a 3552-row panel model, 17.939394 cpd for
+PDF2, 5.5× coarse amplitude and 0.45 background power on fine bands. Packed
+GLES presentation inverts the full-range planar matrix. Windows uses five
+Catmull-Rom samples for upscaling and keeps the native bypass and selected
+downsampler. See [quality results](PICO-DUAL-INSET.md#december-24-pico-image-quality)
+for the charts, original-decoder comparison, shader timings and rejected clamp.
+
+At paced 1350 / 900 Mbps on the RX 9070 XT, inset PSNR-HVS-M rose from
+25.854 / 21.190 to 30.249 / 26.273 dB versus `fc050056ace1`. Background Y
+lost 0.901 / 1.712 dB and inset ramp Y lost 0.990 / 0.668 dB. Encoder p50
+remained near 1.09 ms. Five-tap stereo overhead was 0.113–0.131 ms for
+4036×3732 to 5600×5176, sRGB and gamma 1. All seven host probe cases passed
+with zero guard differences. All 683 Quest source files matched byte for byte.
+
+Next, check the matched client and server for text, dark ramps, feather
+visibility, peripheral motion and fresh 90 Hz under game load. No deployment,
+headset comparison, optical latency or live pacing measurement was performed.
+
 ## December 24 — PICO Windows PWS2 segmentation and PDF2 quality floor
 
 The owner's 2200 Mbps Inset stream dropped every frame. Windows now requests

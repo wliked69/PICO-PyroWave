@@ -1,0 +1,332 @@
+diff --git a/alvr/graphics/resources/pico_inset.glsl b/alvr/graphics/resources/pico_inset.glsl
+index a86f82f21e6729d746c7020608e29544d8bb6303..a830844a670ee9cf71b5c81b79e1e53630117d0d 100644
+--- a/alvr/graphics/resources/pico_inset.glsl
++++ b/alvr/graphics/resources/pico_inset.glsl
+@@ -14,10 +14,14 @@ vec3 p4pw_atlas_sample(highp ivec2 p) {
+     vec4 cb = texelFetch(tex, q + ivec2(plane, 0), 0);
+     vec4 cr = texelFetch(tex, q + ivec2(2 * plane, 0), 0);
+     int i = (p.x & 1) | ((p.y & 1) << 1);
+-    // Match the SDR full-range packed Phase B conversion for both layers.
+-    vec3 yuv = vec3(yy[i], cb[i] - 0.5, cr[i] - 0.5);
++    // PicoInsetAtlas.h stores neutral at code 128 and +/- 127 codes of chroma.
++    const float kChromaZero = 128.0 / 255.0;
++    const float kChromaScale = 255.0 / 254.0;
++    vec3 yuv = vec3(yy[i],
++                    (cb[i] - kChromaZero) * kChromaScale,
++                    (cr[i] - kChromaZero) * kChromaScale);
+     return clamp(vec3(yuv.x + 1.5748 * yuv.z,
+-                      yuv.x - 0.1873 * yuv.y - 0.4681 * yuv.z,
++                      yuv.x - 0.187324 * yuv.y - 0.468124 * yuv.z,
+                       yuv.x + 1.8556 * yuv.y), 0.0, 1.0);
+ }
+ #else
+diff --git a/alvr/graphics/resources/present_ycbcr.glsl b/alvr/graphics/resources/present_ycbcr.glsl
+index ba8339e68637e9dbb9eb0991c22b8f1880c6347e..2d441bd7c5ec232347149513c0c41f2297e619f9 100644
+--- a/alvr/graphics/resources/present_ycbcr.glsl
++++ b/alvr/graphics/resources/present_ycbcr.glsl
+@@ -7,8 +7,7 @@
+ // read at the nearest decoded pixel. Haar mode 8 (q3pw_444_pairs) is the same size with mode 6's
+ // chroma texels at full resolution: pixel row y in texel row y/2, the even rows from frame_size.x/2
+ // and the odd ones from frame_size.x, one fetch for both components. Full-range BT.709 with
+-// bilinear chroma, the conversion pyroclient's convert.frag does in the other modes. The external
+-// sampler must filter linearly.
++// bilinear chroma. The external sampler must filter linearly.
+ precision highp float;
+ uniform highp vec2 q3pw_frame_size;
+ uniform bool q3pw_444_pairs;
+@@ -145,11 +144,14 @@ vec3 q3pw_present_sample(highp vec2 uv) {
+ #else
+     highp ivec2 chroma_pixel = clamp(ivec2(pos), ivec2(0), last);
+ #endif
++    // FrameRender's SDR planar matrix uses code 128 and a 254-code span.
++    const float kChromaZero = 128.0 / 255.0;
++    const float kChromaScale = 255.0 / 254.0;
+     vec2 chroma;
+ #if defined(Q3PW_EYE_PROBE) && Q3PW_EYE_PROBE == 3
+     // Diagnostic: luma reads only.
+     if (true) {
+-        chroma = vec2(0.0);
++        chroma = vec2(kChromaZero);
+     } else
+ #endif
+     if (q3pw_tex_size.x > q3pw_frame_size.x && q3pw_444_pairs) {
+@@ -157,7 +159,7 @@ vec3 q3pw_present_sample(highp vec2 uv) {
+         highp ivec2 p = chroma_pixel;
+         highp vec2 t = vec2(float(p.x >> 1) + (1.0 + float(p.y & 1)) * half_size.x, float(p.y >> 1)) + 0.5;
+         vec4 pair = texture(tex, t / q3pw_tex_size);
+-        chroma = ((p.x & 1) == 1 ? pair.ba : pair.rg) - 0.5;
++        chroma = ((p.x & 1) == 1 ? pair.ba : pair.rg);
+     } else if (q3pw_tex_size.x > q3pw_frame_size.x) {
+         // Mode 7: full-resolution Cb and Cr, the same quad texel and channel as the luma pixel.
+         highp ivec2 p = chroma_pixel;
+@@ -166,7 +168,7 @@ vec3 q3pw_present_sample(highp vec2 uv) {
+         vec4 cr = q3pw_quad(q + ivec2(int(q3pw_frame_size.x), 0));
+         bool ox = (p.x & 1) == 1;
+         bool oy = (p.y & 1) == 1;
+-        chroma = (ox ? (oy ? vec2(cb.a, cr.a) : vec2(cb.g, cr.g)) : (oy ? vec2(cb.b, cr.b) : vec2(cb.r, cr.r))) - 0.5;
++        chroma = (ox ? (oy ? vec2(cb.a, cr.a) : vec2(cb.g, cr.g)) : (oy ? vec2(cb.b, cr.b) : vec2(cb.r, cr.r)));
+     } else if (q3pw_tex_size.x < q3pw_frame_size.x) {
+         // Mode 6: the hardware filters vertically; mix the two nearest pixels horizontally.
+         highp float k = floor(c.x - 0.5);
+@@ -180,14 +182,15 @@ vec3 q3pw_present_sample(highp vec2 uv) {
+         vec4 b = texture(tex, vec2((half_size.x + t + 1.5) / q3pw_tex_size.x, v));
+ #endif
+         bool odd = k - 2.0 * t > 0.5;
+-        chroma = mix(odd ? a.ba : a.rg, odd ? b.rg : a.ba, f) - 0.5;
++        chroma = mix(odd ? a.ba : a.rg, odd ? b.rg : a.ba, f);
+     } else {
+-        chroma = texture(tex, vec2((half_size.x + c.x) / q3pw_tex_size.x, v)).rg - 0.5;
++        chroma = texture(tex, vec2((half_size.x + c.x) / q3pw_tex_size.x, v)).rg;
+     }
++    chroma = (chroma - kChromaZero) * kChromaScale;
+ #if defined(Q3PW_EYE_PROBE) && Q3PW_EYE_PROBE == 4
+     // Diagnostic: read chroma as usual but write an almost grey picture (write compression of probe 3).
+     chroma *= 1.0 / 1024.0;
+ #endif
+-    return clamp(vec3(Y + 1.5748 * chroma.y, Y - 0.1873 * chroma.x - 0.4681 * chroma.y, Y + 1.8556 * chroma.x),
++    return clamp(vec3(Y + 1.5748 * chroma.y, Y - 0.187324 * chroma.x - 0.468124 * chroma.y, Y + 1.8556 * chroma.x),
+                  0.0, 1.0);
+ }
+diff --git a/alvr/server_openvr/cpp/platform/win32/FrameDownsample.hlsl.inc b/alvr/server_openvr/cpp/platform/win32/FrameDownsample.hlsl.inc
+index 33444c8537afcbdcfb9004c3c975921af401983d..add6fc6e19a30547af6ea82c36a8d9e81f89854d 100644
+--- a/alvr/server_openvr/cpp/platform/win32/FrameDownsample.hlsl.inc
++++ b/alvr/server_openvr/cpp/platform/win32/FrameDownsample.hlsl.inc
+@@ -40,6 +40,36 @@ struct PS_INPUT {
+     uint View : VIEW;
+ };
+ 
++#ifdef PICO_UPSAMPLE
++// Catmull-Rom with a bilinear pair for the two positive weights per axis.
++// Drop the four outer corners and renormalize the remaining cross for DC.
++float4 UpsampleEye(Texture2D tex, float4 bounds, float2 uv) {
++    float width, height;
++    tex.GetDimensions(width, height);
++    float2 size = float2(width, height);
++    float2 inv = 1.0 / size;
++    float2 lo = min(bounds.xy, bounds.zw) + 0.5 * inv;
++    float2 hi = max(lo, max(bounds.xy, bounds.zw) - 0.5 * inv);
++    float2 p = uv * size - 0.5;
++    float2 f = frac(p);
++    float2 base = floor(p) + 0.5;
++    float2 k = 0.5 * f * (1.0 - f);
++    float2 w0 = -k * (1.0 - f);
++    float2 w3 = -k * f;
++    float2 w12 = 1.0 + k;
++    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
++
++    float2 a = clamp((base - 1.0) * inv, lo, hi);
++    float2 b = clamp((base + w2 / w12) * inv, lo, hi);
++    float2 c = clamp((base + 2.0) * inv, lo, hi);
++    float4 sum = tex.SampleLevel(samClampLinear, b, 0) * (w12.x * w12.y);
++    sum += tex.SampleLevel(samClampLinear, float2(a.x, b.y), 0) * (w0.x * w12.y);
++    sum += tex.SampleLevel(samClampLinear, float2(c.x, b.y), 0) * (w3.x * w12.y);
++    sum += tex.SampleLevel(samClampLinear, float2(b.x, a.y), 0) * (w12.x * w0.y);
++    sum += tex.SampleLevel(samClampLinear, float2(b.x, c.y), 0) * (w12.x * w3.y);
++    return sum / (1.0 - k.x * k.y);
++}
++#else
+ // Footprints above this are filtered as if they were this wide (under-filtered, never skipped).
+ // 3.0 covers render scales up to 3x per axis: <= 7x7 bilinear pairs for Catmull-Rom (radius 2),
+ // <= 10x10 for Lanczos-3 (radius 3).
+@@ -147,6 +177,8 @@ float4 FilterEye(Texture2D tex, float4 bounds, float2 uv, float2 scale) {
+     return weight != 0.0 ? sum / weight : tex.SampleLevel(samClampLinear, uv, 0.0);
+ }
+ 
++#endif
++
+ #define SRGB_GAMMA_TO_NONLINEAR (1.0 / 2.4)
+ #define SRGB_GAMMA_TO_LINEAR (2.4)
+ 
+@@ -181,6 +213,14 @@ float4 main(PS_INPUT input) : SV_Target {
+     uint correctionType = (input.View >> 1) & 0xF;
+     uint shouldClamp = (input.View >> 5);
+ 
++#ifdef PICO_UPSAMPLE
++    float4 color;
++    [branch] if ((input.View & 1) == 1) {
++        color = UpsampleEye(txRight, boundsRight, input.Tex);
++    } else {
++        color = UpsampleEye(txLeft, boundsLeft, input.Tex);
++    }
++#else
+     // Footprint of one output pixel along each source axis, in source texels. Derivatives are
+     // taken before the per-eye branch; View is constant across each triangle.
+     bool right = (input.View & 1) == 1;
+@@ -203,8 +243,14 @@ float4 main(PS_INPUT input) : SV_Target {
+     } else {
+         color = FilterEye(txLeft, boundsLeft, input.Tex, scale);
+     }
++#endif
+     // Catmull-Rom and Lanczos lobes can undershoot; negative light is never valid input below.
+     color = max(color, 0.0);
++#ifdef PICO_UPSAMPLE
++    // A linear sRGB view with identity encoding needs no transfer function.
++    [branch] if (encodingGamma == 1.0 && (input.View >> 1) == 0)
++        return color;
++#endif
+ 
+     if (shouldClamp == (uint)1) {
+         color = clamp(color, 0.0, 1.0);
+diff --git a/alvr/server_openvr/cpp/platform/win32/FrameRender.cpp b/alvr/server_openvr/cpp/platform/win32/FrameRender.cpp
+index 26d358e5c6012645340319c2654a0ca11e25e55c..8fe3c4dddd87267b9e96adce1ddeed6a8a215c86 100644
+--- a/alvr/server_openvr/cpp/platform/win32/FrameRender.cpp
++++ b/alvr/server_openvr/cpp/platform/win32/FrameRender.cpp
+@@ -366,7 +366,7 @@ bool FrameRender::Startup() {
+     // can be larger than the stream; one bilinear tap per stream pixel would skip most of those
+     // pixels and alias. Compile the selected filter once. Each draw checks the actual
+     // submitted span per eye because it can differ from the recommended size.
+-    // Equal-size, upscaled and fallback draws use the single-tap shader.
++    // Native draws bypass both filters. Smaller submissions use a five-tap cubic.
+     Info("[FrameRender] game render %dx%d per eye -> stream %dx%d per eye (%.2fx per axis), %s downsample\n",
+         Settings::Instance().m_recommendedTargetWidth / 2, Settings::Instance().m_recommendedTargetHeight,
+         Settings::Instance().m_renderWidth / 2, Settings::Instance().m_renderHeight,
+@@ -375,32 +375,40 @@ bool FrameRender::Startup() {
+             : Settings::Instance().m_renderDownsampleFilter == 1 ? "adaptive bicubic"
+                                                                   : "single-tap");
+     const int downsampleFilter = Settings::Instance().m_renderDownsampleFilter;
+-    if (downsampleFilter == 1 || downsampleFilter == 2) {
+-        static const char downsampleSource[] =
++    static const char filterSource[] =
+ #include "FrameDownsample.hlsl.inc"
+-            ;
+-        // Lanczos (2) is the same shader with a 3-lobe kernel instead of Catmull-Rom.
+-        const D3D_SHADER_MACRO lanczos[] = {{"KERNEL_LANCZOS3", "1"}, {nullptr, nullptr}};
++        ;
++    auto createFilter = [&](const char* name, const D3D_SHADER_MACRO* defines,
++                            ComPtr<ID3D11PixelShader>& shader) {
+         ComPtr<ID3DBlob> code, errors;
+-        hr = D3DCompile(downsampleSource, sizeof(downsampleSource) - 1, "FrameDownsample",
+-            downsampleFilter == 2 ? lanczos : nullptr, nullptr, "main", "ps_5_0",
+-            D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
+-            code.GetAddressOf(), errors.GetAddressOf());
+-        if (SUCCEEDED(hr)) {
+-            hr = m_pD3DRender->GetDevice()->CreatePixelShader(code->GetBufferPointer(),
+-                code->GetBufferSize(), nullptr, m_pDownsamplePixelShader.GetAddressOf());
++        HRESULT result = D3DCompile(filterSource, sizeof(filterSource) - 1, name, defines, nullptr,
++            "main", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, code.GetAddressOf(), errors.GetAddressOf());
++        if (SUCCEEDED(result)) {
++            result = m_pD3DRender->GetDevice()->CreatePixelShader(code->GetBufferPointer(),
++                code->GetBufferSize(), nullptr, shader.GetAddressOf());
+         }
+-        if (SUCCEEDED(hr)) {
+-            D3D11_SAMPLER_DESC clampDesc = {};
+-            clampDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+-            clampDesc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+-            clampDesc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+-            clampDesc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+-            clampDesc.ComparisonFunc = D3D11_COMPARISON_NEVER;
+-            clampDesc.MaxLOD = D3D11_FLOAT32_MAX;
+-            hr = m_pD3DRender->GetDevice()->CreateSamplerState(&clampDesc,
+-                m_pSamplerClamp.GetAddressOf());
++        if (FAILED(result)) {
++            Error("[FrameRender] %hs unavailable (%p %hs), using single-tap\n", name, result,
++                errors ? (const char*)errors->GetBufferPointer() : "");
++            shader.Reset();
+         }
++    };
++    const D3D_SHADER_MACRO upsample[] = {{"PICO_UPSAMPLE", "1"}, {nullptr, nullptr}};
++    createFilter("FrameUpsample", upsample, m_pUpsamplePixelShader);
++    if (downsampleFilter == 1 || downsampleFilter == 2) {
++        const D3D_SHADER_MACRO lanczos[] = {{"KERNEL_LANCZOS3", "1"}, {nullptr, nullptr}};
++        createFilter("FrameDownsample", downsampleFilter == 2 ? lanczos : nullptr, m_pDownsamplePixelShader);
++    }
++    if (m_pDownsamplePixelShader || m_pUpsamplePixelShader) {
++        D3D11_SAMPLER_DESC clampDesc = {};
++        clampDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
++        clampDesc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
++        clampDesc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
++        clampDesc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
++        clampDesc.ComparisonFunc = D3D11_COMPARISON_NEVER;
++        clampDesc.MaxLOD = D3D11_FLOAT32_MAX;
++        hr = m_pD3DRender->GetDevice()->CreateSamplerState(&clampDesc,
++            m_pSamplerClamp.GetAddressOf());
+         if (SUCCEEDED(hr)) {
+             D3D11_BUFFER_DESC boundsDesc = {};
+             boundsDesc.ByteWidth = 8 * sizeof(float);
+@@ -411,9 +419,9 @@ bool FrameRender::Startup() {
+                 m_pDownsampleBoundsCBuffer.GetAddressOf());
+         }
+         if (FAILED(hr)) {
+-            Error("[FrameRender] adaptive downsample unavailable (%p %hs); using single-tap\n", hr,
+-                errors ? (const char*)errors->GetBufferPointer() : "");
++            Error("[FrameRender] filter resources unavailable (%p), using single-tap\n", hr);
+             m_pDownsamplePixelShader.Reset();
++            m_pUpsamplePixelShader.Reset();
+         }
+     }
+ 
+@@ -1182,17 +1190,20 @@ bool FrameRender::RenderFrame(
+               1 + (inputColorAdjust * 2) },
+         };
+ 
+-        bool filterLeft = false, filterRight = false;
+-        if (m_pDownsamplePixelShader) {
+-            D3D11_TEXTURE2D_DESC rightDesc = srcDesc;
+-            if (textures[1] != textures[0]) {
+-                textures[1]->GetDesc(&rightDesc);
+-            }
+-            filterLeft = PicoNeedsDownsample(bound[0], srcDesc, m_viewportL);
+-            filterRight = PicoNeedsDownsample(bound[1], rightDesc, m_viewportR);
++        D3D11_TEXTURE2D_DESC rightDesc = srcDesc;
++        if (textures[1] != textures[0]) {
++            textures[1]->GetDesc(&rightDesc);
+         }
++        auto eyeFilter = [&](int eye, const D3D11_TEXTURE2D_DESC& desc, const D3D11_VIEWPORT& viewport) {
++            if (PicoNeedsDownsample(bound[eye], desc, viewport)) {
++                return m_pDownsamplePixelShader.Get();
++            }
++            return PicoNeedsUpsample(bound[eye], desc, viewport) ? m_pUpsamplePixelShader.Get() : nullptr;
++        };
++        auto* filterLeft = eyeFilter(0, srcDesc, m_viewportL);
++        auto* filterRight = eyeFilter(1, rightDesc, m_viewportR);
+         if (filterLeft || filterRight) {
+-            // Clamp the downsample kernel to each eye's submitted region, so a side-by-side
++            // Clamp each filter to each eye's submitted region, so a side-by-side
+             // texture never bleeds the other eye into the edge.
+             const float eyeBounds[8] = { bound[0].uMin, bound[0].vMin, bound[0].uMax, bound[0].vMax,
+                                          bound[1].uMin, bound[1].vMin, bound[1].uMax, bound[1].vMax };
+@@ -1250,9 +1261,9 @@ bool FrameRender::RenderFrame(
+             );
+             m_pD3DRender->GetContext()->PSSetSamplers(1, 1, m_pSamplerClamp.GetAddressOf());
+         }
+-        auto bindEyeShader = [&](bool filter) {
++        auto bindEyeShader = [&](ID3D11PixelShader* filter) {
+             m_pD3DRender->GetContext()->PSSetShader(
+-                filter ? m_pDownsamplePixelShader.Get() : m_pPixelShader.Get(), nullptr, 0
++                filter ? filter : m_pPixelShader.Get(), nullptr, 0
+             );
+         };
+         bindEyeShader(filterLeft);
+diff --git a/alvr/server_openvr/cpp/platform/win32/FrameRender.h b/alvr/server_openvr/cpp/platform/win32/FrameRender.h
+index 250c8c63928b635d7e3c8ed319fa0be1626980bd..38033de6103243e362453b552e1342f9dc25437f 100644
+--- a/alvr/server_openvr/cpp/platform/win32/FrameRender.h
++++ b/alvr/server_openvr/cpp/platform/win32/FrameRender.h
+@@ -121,9 +121,9 @@ private:
+     D3D11_VIEWPORT m_viewportL, m_viewportR, m_viewport;
+     D3D11_RECT m_scissorL, m_scissorR, m_scissor;
+ 
+-    // Adaptive game-render -> stream downsample (tools/downsample/frame_downsample.hlsl in
+-    // Quest3-Pyrowave). Null when the legacy single-tap shader is selected or failed to build.
++    // Per-eye filters share the linear clamp sampler and submitted bounds.
+     ComPtr<ID3D11PixelShader> m_pDownsamplePixelShader;
++    ComPtr<ID3D11PixelShader> m_pUpsamplePixelShader;
+     ComPtr<ID3D11SamplerState> m_pSamplerClamp;
+     ComPtr<ID3D11Buffer> m_pDownsampleBoundsCBuffer;
+ 
+diff --git a/alvr/server_openvr/cpp/platform/win32/PicoDownsample.h b/alvr/server_openvr/cpp/platform/win32/PicoDownsample.h
+index a959af8e97d71a532038660b91833d1ac2f6f7e2..73a4a38cfaeb1e958221cbafc53fcb24521aeecd 100644
+--- a/alvr/server_openvr/cpp/platform/win32/PicoDownsample.h
++++ b/alvr/server_openvr/cpp/platform/win32/PicoDownsample.h
+@@ -10,3 +10,12 @@ inline bool PicoNeedsDownsample(const Bounds& bounds, const Texture& texture, co
+     const float srcH = std::abs(bounds.vMax - bounds.vMin) * static_cast<float>(texture.Height);
+     return srcW > dst.Width + 0.5f || srcH > dst.Height + 0.5f;
+ }
++
++// A mixed resize still needs the low-pass filter on the shrinking axis.
++template <typename Bounds, typename Texture, typename Viewport>
++inline bool PicoNeedsUpsample(const Bounds& bounds, const Texture& texture, const Viewport& dst) {
++    const float srcW = std::abs(bounds.uMax - bounds.uMin) * static_cast<float>(texture.Width);
++    const float srcH = std::abs(bounds.vMax - bounds.vMin) * static_cast<float>(texture.Height);
++    return srcW <= dst.Width + 0.5f && srcH <= dst.Height + 0.5f
++        && (srcW < dst.Width - 0.5f || srcH < dst.Height - 0.5f);
++}

@@ -164,6 +164,145 @@ or wavelet bleed across tiles.
   frame. If the settings overlay needs a layer on a constrained runtime, it takes
   precedence over Inset. Diagnostics do not include eye rays or crop coordinates.
 
+## December 24 PICO image quality
+
+The PICO tails change encoder priorities, Windows composition and packed GLES
+presentation. The wire format and wavelet decoder stay the same. The comparison below
+uses the original `fc050056ace1` decoder on **both** streams.
+
+### Encoder choices
+
+- The single-layer model uses `0.5 * rows / 99 * max(1, rows / 3552)` cpd.
+  PDF2's 2304-row crop samples a 5120- or 5176-row virtual eye. Both exceed
+  the panel row count. Use the panel-limited target `3552 / (2 * 99) = 17.939394`
+  cycles/degree for this crop. The 99-degree vertical span is the existing
+  nominal model. Actual local optical density varies with projection and lens
+  position. The old stacked-height calculation gave 39.584248 cpd.
+- Only 4928×4160 4:4:4 selects PDF2. The level 3–4 amplitude multiplier
+  changes from 3.184615 to 5.5. The background multiplier is 1 on those
+  levels. On levels 0–2 the encoder multiplies both plane and discard
+  distortion by 0.45 in **power**, through their common inverse quantizer
+  squared. Coefficients, quantizer and decoder inputs retain their formats.
+- A rate decision covers 32×32 coefficients. With `s = level + 1`, the
+  first eligible group starts at or beyond `(2624 >> s) + 2` in the top-down
+  band. Its horizontal footprint must also fit the left or right background.
+  Two coefficient rows/columns cover the CDF 5/3 radius of `2 * (2^s - 1)`
+  source pixels. The first weighted groups start at source rows 2688,
+  2688 and 2816.
+  Groups overlapping guards retain full weight. The common frame cap can
+  still move bits among otherwise independent tiles.
+- `PYROWAVE_ATLAS_BG_RDO_WEIGHT` accepts a finite power factor in (0, 1].
+  Set 1 to disable spatial weighting. Existing `PYROWAVE_CPD_NYQUIST`,
+  `PYROWAVE_LF_BOOST` and 4:2:0 `PYROWAVE_CHROMA_CSF` semantics are preserved.
+  Start a fresh process per setting. Setting the first two to `39.58424828`
+  and `3,3.1846154` with background 1 reproduced the old decoded hashes on
+  the seed 5 chart at both paced caps.
+- A separate 1,250,000-byte 4:4:4 check used 3840×1920, 4864×4160,
+  4928×4096, 7680×3552 and 7680×3840 coded frames. For each size the
+  default, 0.20 and 1.00 background factors gave identical payload lengths
+  and decoded plane hashes. The old encoder with the corrected single-layer
+  frequency and 6× coarse boost matched these outputs too. This compares
+  decoded samples because repeated encodes can differ in packed bytes.
+
+### RX 9070 XT measurements
+
+`tests/pico_quality_bench.py` constructs two 5600×5176 stereo charts (seeds
+5 and 11) with fine text, single-pixel grids, colored lines, dark ramps and
+multiscale texture. It models the crop, 0.09 luma sharpen, linear-light area
+box and BT.709 conversion on the CPU, then feeds real D3D11 R8 textures to the
+Vulkan CDF 5/3 encoder. Each arm uses the original packed layout 7 GPU decoder.
+Scoring compares decoded samples to the uncompressed chart. Both eyes contribute
+at native tile dimensions. The scores exclude gutters, upscaling and RGB display
+conversion.
+
+Each chart and budget ran in ABBA order with 12 frames per arm. GPU p50 pools
+40 timestamps per version and budget after dropping the first two per arm.
+Quality is the mean of final-frame scores across arms and charts. HVS is
+luma PSNR-HVS-M at 3552/99 pixels per degree. Detail is the decoded luma
+Laplacian projected onto the reference Laplacian over the text, grid and
+texture region, as a percentage of reference energy. Ramp scores cover the
+interior rows of the dark gradient. All PSNR values are in dB.
+
+| 90 Hz budget (Mbps) | Version | Inset HVS | Inset Y / Cb / Cr | Detail | Inset ramp Y / CbCr | Background Y / Cb / Cr | Background ramp Y | Encode GPU p50 ms |
+|---|---|---:|---|---:|---|---|---:|---:|
+| Codec 1350 | before | 26.687 | 25.545 / 29.919 / 30.949 | 71.915% | 56.816 / 48.663 | 30.332 / 39.597 / 38.879 | 59.043 | 1.08295 |
+| Codec 1350 | after | 32.303 | 31.974 / 33.790 / 32.418 | 94.909% | 56.141 / 51.537 | 29.316 / 39.335 / 37.933 | 58.830 | 1.09750 |
+| Codec 900 | before | 23.860 | 23.611 / 29.357 / 29.963 | 58.823% | 56.030 / 47.907 | 28.809 / 38.601 / 37.879 | 57.593 | 1.08650 |
+| Codec 900 | after | 27.565 | 28.515 / 30.805 / 30.241 | 90.978% | 54.489 / 47.248 | 27.653 / 37.894 / 37.092 | 57.586 | 1.08050 |
+| Paced 1350 | before | 25.854 | 25.079 / 29.674 / 30.609 | 69.595% | 56.578 / 48.467 | 29.760 / 39.262 / 38.297 | 58.170 | 1.08890 |
+| Paced 1350 | after | 30.249 | 30.660 / 32.323 / 31.457 | 93.645% | 55.588 / 49.398 | 28.859 / 39.177 / 37.295 | 58.286 | 1.08490 |
+| Paced 900 | before | 21.190 | 21.268 / 29.206 / 29.642 | 33.368% | 54.125 / 47.427 | 28.471 / 38.306 / 37.603 | 57.527 | 1.08245 |
+| Paced 900 | after | 26.273 | 27.473 / 29.974 / 29.483 | 86.108% | 53.457 / 47.146 | 26.759 / 37.810 / 36.369 | 57.527 | 1.08460 |
+
+Codec caps are 1,875,000 and 1,250,000 bytes/frame. Paced caps use the
+streamer's IPv4, MTU 1500, protection Off budget including the 92% pace
+target, 1,612,664 and 1,066,360 bytes/frame. The lower paced cap falls below
+the 950 Mbps PDF2 quality floor. This change leaves transport policy intact.
+
+The sweep sampled 60 distinct combinations, including controls, across
+14–39.58 cpd, 3–8× coarse gain and 0.20–1.00 background power. The choices
+balance competing scores. On seed 5 at the two paced rates (1350 / 900) the
+following differences mattered.
+
+- With 6× coarse gain and 0.50 background power, 16 cpd retained 93.84% /
+  89.76% detail but gave 55.75 / 52.69 dB inset ramp Y. At 17.94 cpd these
+  were 93.65% / 85.14% and 55.75 / 53.59 dB. At 24 cpd detail fell to
+  91.19% / 80.42%. The panel target kept strong detail at both rates.
+- At 17.94 cpd and 0.50 background power, 4× coarse gain gave 57.46 / 55.91
+  dB background ramp Y. At 5.5× it reached 58.37 / 57.46. Going to 8×
+  improved the ramp to 59.14 / 57.73 at the cost of inset HVS and color.
+- At 17.94 cpd and 5.5×, flat allocation gave inset HVS 29.60 / 25.97.
+  The 0.45 setting raised it to 30.13 / 26.25. At 900 it also retained
+  0.14 dB more inset Cr than 0.50. Reducing to 0.20 gave 30.62 / 26.31
+  but cost another 1.53 / 1.10 dB of background Y relative to 0.45.
+- Overall, the inset gains cost background detail and some dark-ramp Y
+  accuracy. At paced 900 the inset Cr score also fell slightly. The static
+  test cannot establish shimmer, sustained frame pacing or DP parity.
+
+To reproduce, save the baseline build's `libpyrowave-shared-0.dll` outside
+the build tree, rebuild the PICO streamer and run the following with NumPy
+and OpenCV. Repeat with seed 11. The sweep option accepts space-separated
+`cpd,coarse_gain,background_power` triples.
+
+```powershell
+python tests/pico_quality_bench.py --baseline $oldDll --seed 5 --raw
+python tests/pico_quality_bench.py --baseline $oldDll --seed 5
+python tests/pico_quality_bench.py --baseline $oldDll --seed 5 --sweep 17.939394,5.5,1 17.939394,5.5,0.45
+```
+
+### Composition and color checks
+
+- Per eye, a shrinking axis over 0.5 px retains the selected downsampler
+  (Lanczos-3 for the profile), even in a mixed resize. Equal-size draws
+  bypass both filters and skip the bounds upload. A growing axis over 0.5 px
+  with no shrinking axis uses five linear samples. Catmull-Rom combines
+  the inner positive pair on each axis, omits the four corners, and divides
+  by the retained weight. Each coordinate is clamped half a texel inside
+  sorted eye bounds. The sRGB view supplies linear light. Negative values
+  are clamped before transfer. Only identity gamma with no color adjustment
+  skips the power operations.
+- `tests/pico_upsample_gpu.cpp` ran the original FrameRender PS and the new
+  PS on 4036×3732 per eye into 5600×5176 with an sRGB SBS texture, flipped
+  right eye, gamma 1 and no correction. Four ABBA runs of 64 timed stereo
+  draws per shader gave median-of-run p50s of 0.37782 / 0.49907 ms. The
+  paired overhead ranged from 0.11320 to 0.13050 ms. Sentinel failures fell
+  from 10,352 to zero. Mean absolute green step on the stripe row rose from
+  55.356 to 82.403 codes. Float output on black/white bars was finite,
+  0–1.083808 before SDR target clipping. A five-sample min/max clamp removed
+  the overshoot but reduced the step to 56.853 codes and cost up to 0.206 ms
+  over the original. The five-tap path keeps the negative clamp.
+- Packed PDF2 and single-layer presentation now subtract 128/255, multiply
+  by 255/254 and invert BT.709 using 1.5748, −0.187324, −0.468124 and
+  1.8556. All 256 neutral codes round-trip exactly. Primaries and the dark
+  blue check stay within one code after 8-bit quantization. The shared native
+  RGBA fallback is unchanged. Run `python tests/test_pico_quality.py <ALVR>`
+  alongside the standard GLES checker for atlas and DFE variants.
+- The unmodified six-frame inset probe passed 7/7 including the production
+  atlas shader (one code maximum oracle error), PWS2 replay and all four
+  320 px guards. Zero of 46,006,272 compared components changed. The Windows
+  host test also compiles both downsamplers and the upsampler with warnings
+  treated as errors. These are host results only.
+
 ## Offscreen RX 9070 XT results
 
 Six encodes per arm (first excluded for p50); five warm layout 7 decode samples.

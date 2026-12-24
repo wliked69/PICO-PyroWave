@@ -3,7 +3,10 @@
 #include "alvr_server/bindings.h"
 #include "platform/win32/PicoDownsample.h"
 #include <cassert>
+#include <cstdio>
 #include <string>
+#include <d3dcompiler.h>
+#pragma comment(lib, "d3dcompiler.lib")
 
 static unsigned long long intern(const char* path) {
     static std::map<std::string, uint64_t> ids;
@@ -66,6 +69,42 @@ static void testDownsample() {
     assert(PicoNeedsDownsample(flipped, Texture{10242, 4096}, dst));
     assert(PicoNeedsDownsample(left, Texture{8192, 5121}, dst));
     assert(PicoNeedsDownsample(full, Texture{6144, 6144}, dst));
+
+    const Viewport canvas{5600, 5176};
+    assert(PicoNeedsUpsample(full, Texture{4036, 3732}, canvas));
+    assert(PicoNeedsUpsample(left, Texture{8072, 3732}, canvas));
+    assert(PicoNeedsUpsample(flipped, Texture{8072, 3732}, canvas));
+    assert(PicoNeedsUpsample(full, Texture{5600, 5175}, canvas));
+    assert(PicoNeedsUpsample(left, Texture{11198, 5176}, canvas));
+    for (unsigned width : {11199u, 11200u, 11201u}) {
+        assert(!PicoNeedsUpsample(flipped, Texture{width, 5176}, canvas));
+        assert(!PicoNeedsDownsample(flipped, Texture{width, 5176}, canvas));
+    }
+    assert(!PicoNeedsUpsample(full, Texture{5600, 5176}, canvas));
+    assert(!PicoNeedsDownsample(full, Texture{5600, 5176}, canvas));
+    for (Texture larger : {Texture{6100, 5800}, Texture{5601, 3732}, Texture{4036, 5177}}) {
+        assert(!PicoNeedsUpsample(full, larger, canvas));
+        assert(PicoNeedsDownsample(full, larger, canvas));
+    }
+}
+
+static void testFilterShaders() {
+    static constexpr char source[] =
+#include "platform/win32/FrameDownsample.hlsl.inc"
+        ;
+    for (const char* option : {"PICO_UPSAMPLE", "KERNEL_LANCZOS3", ""}) {
+        const D3D_SHADER_MACRO macros[] = {{option, "1"}, {nullptr, nullptr}};
+        ID3DBlob *code = nullptr, *errors = nullptr;
+        HRESULT hr = D3DCompile(source, sizeof(source) - 1, "FrameDownsample",
+            *option ? macros : nullptr, nullptr, "main", "ps_5_0",
+            D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_WARNINGS_ARE_ERRORS, 0, &code, &errors);
+        if (errors) {
+            fprintf(stderr, "%s\n", static_cast<const char*>(errors->GetBufferPointer()));
+            errors->Release();
+        }
+        assert(SUCCEEDED(hr) && code);
+        code->Release();
+    }
 }
 
 int main() {
@@ -73,4 +112,5 @@ int main() {
     testControllerPaths(true);
     testControllerPaths(false);
     testDownsample();
+    testFilterShaders();
 }
