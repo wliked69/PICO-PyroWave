@@ -3,6 +3,35 @@
 Prepared October 4, 2026, with dated updates below. Read [AGENTS.md](../AGENTS.md) first.
 Machine-specific state, raw captures, signing material and rollback snapshots stay outside this repo.
 
+## December 25 — PICO PDF2 packet validation and publication
+
+The near-cap RX 9070 XT chart exercised mixed widths in all 150,569
+subblocks. The previous uniform fixture missed the cost on both ends.
+At 2200 Mbps and 90 Hz on Windows loopback the original adaptive sender
+completed 102 and 103 of 128 frames. The PICO tail completed 128 twice.
+Median first-send preparation fell from 4.22–4.34 to 0.74–0.81 ms.
+The Windows receiver's final shard fell from 4.21–4.37 to 0.78–0.79 ms.
+Both ends still validate the entire block list. A single returned allocation
+cut the producer's pack-to-queue median from 0.47–0.53 to 0.11 ms.
+
+Under varying host load the longer joined producer and receiver replay
+validated 693 and 604 of 900 scalar frames versus 890 and 878 of 900 with
+the new defaults. Both fast arms had zero sender deadline drops. Producer
+stalls, queue replacement and receiver expiry still occurred. This was
+Windows loopback with one repeated GPU output, without headset decode.
+
+Keep adaptive overlap, the 2450 Mbps pacing ceiling, two-period deadlines,
+LOW decode request, native fence policy and image settings. Inline send and
+Winsock OVERLAPPED lost more frames. Direct packetization and a native
+contiguous-copy prototype did not improve the measured paths. Inset now uses
+bounded publication notifications. Client phase correction remains opt-in.
+
+See the [full audit, controls and measurement boundaries](PICO-DEEP-LATENCY.md).
+All 683 Quest files matched. All seven inset probe cases passed on the RX 9070 XT
+with zero guard differences (46,006,272 samples). Next measure the receiver,
+decode preamble and actual projection releases on Space Pro before drawing
+conclusions about phase or photon time.
+
 ## December 24 — PICO PDF2 quality and composition
 
 The two PICO quality tails use a 3552-row panel model, 17.939394 cpd for

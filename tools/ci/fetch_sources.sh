@@ -60,6 +60,8 @@ if [ "${P4PW_PICO:-0}" = 1 ]; then
     git -C "$dest/ALVR-20.13.0" apply --binary --whitespace=error "$repo/patches/pico-zh-cn-ui-alvr.patch"
     git -C "$dest/ALVR-20.13.0" apply --check --binary --whitespace=error "$repo/patches/pico-low-latency-alvr.patch"
     git -C "$dest/ALVR-20.13.0" apply --binary --whitespace=error "$repo/patches/pico-low-latency-alvr.patch"
+    git -C "$dest/ALVR-20.13.0" apply --check --binary --whitespace=error "$repo/patches/pico-deep-latency-alvr.patch"
+    git -C "$dest/ALVR-20.13.0" apply --binary --whitespace=error "$repo/patches/pico-deep-latency-alvr.patch"
     cp "$repo/tools/pico/phase_b_vectors.json" "$dest/ALVR-20.13.0/alvr/packets/src/phase_b_vectors.json"
 fi
 cp "$repo/tools/foveation/light.glsl" "$dest/ALVR-20.13.0/alvr/graphics/resources/light_foveation.glsl"
