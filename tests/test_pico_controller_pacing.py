@@ -13,13 +13,13 @@ def postimage(path):
                      if line.startswith((" ", "+")))
 
 
-def test_checked_controller_gso_and_quality_patches_finish_the_pico_alvr_chain():
+def test_checked_controller_gso_quality_and_ui_patches_finish_the_pico_alvr_chain():
     recipe = (ROOT / "tools/ci/fetch_sources.sh").read_text(encoding="utf-8")
     arm = recipe.split('if [ "${P4PW_PICO:-0}" = 1 ]; then', 1)[1].split("\nfi", 1)[0]
     applies = [line.strip() for line in arm.splitlines() if " apply " in line]
-    tails = (PATCH.name, "pico-udp-gso-alvr.patch", "pico-quality-alvr.patch")
-    assert applies[-7].endswith('/pico-gaze-auto-diag-alvr.patch"')
-    assert applies[-6:] == [
+    tails = (PATCH.name, "pico-udp-gso-alvr.patch", "pico-quality-alvr.patch", "pico-zh-cn-ui-alvr.patch")
+    assert applies[-9].endswith('/pico-gaze-auto-diag-alvr.patch"')
+    assert applies[-8:] == [
         f'git -C "$dest/ALVR-20.13.0" apply {flag}--binary --whitespace=error "$repo/patches/{name}"'
         for name in tails
         for flag in ("--check ", "")
