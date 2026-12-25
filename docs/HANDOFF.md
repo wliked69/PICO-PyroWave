@@ -3,6 +3,31 @@
 Prepared October 4, 2026, with dated updates below. Read [AGENTS.md](../AGENTS.md) first.
 Machine-specific state, raw captures, signing material and rollback snapshots stay outside this repo.
 
+## December 25 — PICO streaming PWS2 prefix validation and ARM64 popcnt/bitset optimization
+
+Live Space Pro `[Q3PW_TRACE]` (386 frames at 90 Hz, 2200 Mbps PDF2 4:4:4 over
+5187 Mbps Wi-Fi 7) showed first-to-last shard arrival `F->V` at 7.13 ms p50,
+followed by a 3.90 ms p50 (4.28 ms p95) end-of-frame CPU stall (`V.a`) while
+`FrameAssemblerV2` recomputed full-frame CRC32C and scanned all 10,391 blocks
+cold from RAM after the final shard. Meanwhile, enabling `decode_priority=default`
+with `perf_level=boost` increased OpenXR `vsync_queue` from 23.35 to 27.16 ms
+and raised `gpu_decode_ms` under `thermal=2`, confirming LOW decode priority
+and `SUSTAINED_HIGH` must remain default.
+
+`patches/pico-streaming-verify-alvr.patch` adds:
+- Incremental `crc32c_extend` and `BlockValidator` in `alvr/packets/src/pws2.rs`,
+  replacing the 60 KB `Vec<bool>` seen array with a 7.5 KB `Vec<u64>` L1-resident
+  bitset on both sender and receiver, and packing 8 group occupancy masks per
+  subblock into one `u64::count_ones()` (cutting ARM64 INT<->NEON popcnt domain
+  crossings 8x on `base=2..=5` and uniform/scalar paths).
+- Streaming prefix validation in `FrameAssemblerV2` (`ALVR_PWS2_STREAM_VERIFY=0`
+  restores batch validation for A/B checks), advancing CRC32C and block checks
+  in L1 cache as contiguous shards arrive so only the final ~1.4 KB shard
+  remains at frame completion while preserving identical zero-trust checks.
+
+Software gates passed (Python 306 + 123 subtests, `build_pico.py verify`,
+Rust 365 passed, Android ARM64 `cargo check` clean, Quest 3 683/683 byte-identical).
+
 ## December 25 — PICO PDF2 packet validation and publication
 
 The near-cap RX 9070 XT chart exercised mixed widths in all 150,569

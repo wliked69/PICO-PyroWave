@@ -1,0 +1,524 @@
+diff --git a/alvr/client_core/src/wired_video/assembler_v2.rs b/alvr/client_core/src/wired_video/assembler_v2.rs
+index 7b057bc..291d242 100644
+--- a/alvr/client_core/src/wired_video/assembler_v2.rs
++++ b/alvr/client_core/src/wired_video/assembler_v2.rs
+@@ -1,5 +1,5 @@
+ use alvr_packets::{
+-    pws2::{crc32c, critical, FrameMeta, Slice, StreamV2, FRAME_META_BYTES, HEADER},
++    pws2::{crc32c_extend, BlockValidator, FrameMeta, Slice, StreamV2, FRAME_META_BYTES, HEADER},
+ };
+ use std::{
+     collections::BTreeMap,
+@@ -55,8 +55,26 @@ struct Pending {
+     left: usize,
+     parity: BTreeMap<u32, Vec<u8>>,
+     recovered: usize,
++    contig_shards: usize,
++    crc_state: u32,
++    crc_pos: usize,
++    validator: Option<BlockValidator>,
+ }
+ impl Pending {
++    fn advance_prefix(&mut self) {
++        let stride = self.h.stride as usize;
++        while self.contig_shards < self.have.len() && self.have[self.contig_shards] {
++            self.contig_shards += 1;
++        }
++        let valid_len = (self.contig_shards * stride).min(self.bytes.len());
++        if valid_len > self.crc_pos {
++            self.crc_state = crc32c_extend(self.crc_state, &self.bytes[self.crc_pos..valid_len]);
++            self.crc_pos = valid_len;
++            if let Some(validator) = &mut self.validator {
++                validator.advance(&self.bytes, valid_len);
++            }
++        }
++    }
+     fn charge(&self) -> usize {
+         self.bytes.len()
+             + self.have.len()
+@@ -100,11 +118,16 @@ impl Pending {
+         }
+     }
+ }
++fn streaming_verify_default() -> bool {
++    std::env::var("ALVR_PWS2_STREAM_VERIFY").as_deref() != Ok("0")
++}
++
+ pub struct FrameAssemblerV2 {
+     stream: StreamV2,
+     byte_limit: usize,
+     frames: BTreeMap<u64, Pending>,
+     retired: u64,
++    stream_verify: bool,
+     pub counts: Counts,
+ }
+ impl FrameAssemblerV2 {
+@@ -114,6 +137,7 @@ impl FrameAssemblerV2 {
+             byte_limit: pending_byte_limit(stream),
+             frames: BTreeMap::new(),
+             retired: 0,
++            stream_verify: streaming_verify_default(),
+             counts: Counts::default(),
+         }
+     }
+@@ -185,6 +209,10 @@ impl FrameAssemblerV2 {
+                     left: n,
+                     parity: BTreeMap::new(),
+                     recovered: 0,
++                    contig_shards: 0,
++                    crc_state: !0u32,
++                    crc_pos: 0,
++                    validator: BlockValidator::new(self.stream.geometry, h.total as usize),
+                 },
+             );
+         }
+@@ -238,19 +266,26 @@ impl FrameAssemblerV2 {
+             return self.conflict(h.seq);
+         }
+         if p.left != 0 {
++            if self.stream_verify {
++                p.advance_prefix();
++            }
+             return None;
+         }
+         let verify_start = clock();
+-        let p = self.frames.remove(&h.seq)?;
++        let mut p = self.frames.remove(&h.seq)?;
+         self.retire(h.seq);
++        p.advance_prefix();
++        debug_assert_eq!(p.crc_pos, p.bytes.len());
+         let Some(m) = self.stream.frame_meta(&p.bytes, geometry_id) else {
+             self.counts.bad += 1;
+             return None;
+         };
++        let crc_ok = !p.crc_state == h.crc;
++        let blocks_ok = p.validator.as_mut().is_some_and(|v| v.finish(&p.bytes));
+         if m.stream_epoch != h.epoch
+             || m.frame_seq != h.seq
+-            || crc32c(&p.bytes) != h.crc
+-            || critical(&p.bytes, self.stream.geometry, h.stride as usize).is_none()
++            || !crc_ok
++            || !blocks_ok
+         {
+             self.counts.bad += 1;
+             return None;
+@@ -288,7 +323,10 @@ impl FrameAssemblerV2 {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+-    use alvr_packets::{dfe::{DfeFrameMetaV1, DfeGeometryV1}, pws2::{packet_plan, Protection}};
++    use alvr_packets::{
++        dfe::{DfeFrameMetaV1, DfeGeometryV1},
++        pws2::{crc32c, packet_plan, Protection},
++    };
+     mod vectors {
+         include!(concat!(
+             env!("CARGO_MANIFEST_DIR"),
+@@ -852,4 +890,49 @@ mod tests {
+         repeat[56 + 1208 + 4..56 + 1208 + 8].copy_from_slice(&f[60..64]);
+         assert!(packet_plan(&repeat, &s).is_none());
+     }
++
++    #[test]
++    fn streaming_verify_completes_prefix_before_final_shard_and_matches_batch() {
++        let s = stream(Protection::XorK4);
++        let f = framed_near_cap(&s, 42);
++        let ds = packets(&s, &f);
++        let n = f.len().div_ceil(s.budget().unwrap().stride);
++        let t = Instant::now();
++
++        // 1. In-order arrival validates almost the entire frame before the final shard.
++        let mut rx = FrameAssemblerV2::new(s);
++        rx.stream_verify = true;
++        for d in &ds[..n - 1] {
++            assert!(rx.push_with_clock(d, t, 4, || t).is_none());
++        }
++        {
++            let p = rx.frames.get(&42).unwrap();
++            assert_eq!(p.contig_shards, n - 1);
++            assert_eq!(p.crc_pos, (n - 1) * s.budget().unwrap().stride);
++            assert!(p.validator.as_ref().unwrap().bytes_validated() > p.crc_pos - 4096);
++        }
++        let out = rx.push_with_clock(&ds[n - 1], t, 4, || t).unwrap();
++        assert_eq!(out.bytes, f[FRAME_META_BYTES..]);
++
++        // 2. Out-of-order + single erasure XOR recovery: streaming == non-streaming.
++        let mut order: Vec<usize> = (0..ds.len()).filter(|&i| i != 3).collect();
++        order.reverse();
++        let mut rx_stream = FrameAssemblerV2::new(s);
++        rx_stream.stream_verify = true;
++        let mut rx_batch = FrameAssemblerV2::new(s);
++        rx_batch.stream_verify = false;
++        let (mut got_s, mut got_b) = (None, None);
++        for idx in order {
++            if let Some(frame) = rx_stream.push_with_clock(&ds[idx], t, 4, || t) {
++                got_s = Some(frame);
++            }
++            if let Some(frame) = rx_batch.push_with_clock(&ds[idx], t, 4, || t) {
++                got_b = Some(frame);
++            }
++        }
++        let (fs, fb) = (got_s.unwrap(), got_b.unwrap());
++        assert_eq!(fs.meta, fb.meta);
++        assert_eq!(fs.bytes, fb.bytes);
++        assert_eq!(fs.bytes, f[FRAME_META_BYTES..]);
++    }
+ }
+diff --git a/alvr/packets/src/pws2.rs b/alvr/packets/src/pws2.rs
+index 37ac777..0477297 100644
+--- a/alvr/packets/src/pws2.rs
++++ b/alvr/packets/src/pws2.rs
+@@ -290,6 +290,9 @@ unsafe fn crc_arm(mut c: u32, b: &[u8]) -> u32 {
+     }
+     c
+ }
++pub fn crc32c_extend(state: u32, b: &[u8]) -> u32 {
++    extend(state, b)
++}
+ pub fn crc32c(b: &[u8]) -> u32 {
+     !extend(!0, b)
+ }
+@@ -399,9 +402,11 @@ impl Slice {
+ // LLVM unroll them after a single checked slice, including width zero.
+ fn uniform_signs(bits: &[u8], width: u8) -> usize {
+     fn count<const N: usize>(bits: &[u8]) -> usize {
+-        bits.chunks_exact(N)
+-            .map(|group| group.iter().fold(0u8, |a, b| a | b).count_ones() as usize)
+-            .sum()
++        let mut occ = 0u64;
++        for (g, group) in bits.chunks_exact(N).take(8).enumerate() {
++            occ |= u64::from(group.iter().fold(0u8, |a, b| a | b)) << (g * 8);
++        }
++        occ.count_ones() as usize
+     }
+     match width {
+         0 => 0,
+@@ -540,6 +545,7 @@ unsafe fn parse_planes<const FAST: bool>(data: &[u8], ballot: u16) -> bool {
+         // For wider groups, mask a checked word instead of branching
+         // for each byte. Leave the last short region to the scalar path.
+         if FAST && code != 0 && base <= 5 && pos + 7 * (base as usize + 3) + 8 <= data.len() {
++            let mut occ = 0u64;
+             for group in 0..8 {
+                 let width = base as usize + ((code >> (2 * group)) & 3) as usize;
+                 let word = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+@@ -558,9 +564,10 @@ unsafe fn parse_planes<const FAST: bool>(data: &[u8], ballot: u16) -> bool {
+                 let v = word & MASK[width];
+                 let v = v | (v >> 32);
+                 let v = v | (v >> 16);
+-                signs += ((v | (v >> 8)) as u8).count_ones() as usize;
++                occ |= u64::from((v | (v >> 8)) as u8) << (group * 8);
+                 pos += width;
+             }
++            signs += occ.count_ones() as usize;
+             continue;
+         }
+         if code == 0 {
+@@ -572,25 +579,22 @@ unsafe fn parse_planes<const FAST: bool>(data: &[u8], ballot: u16) -> bool {
+             pos = end;
+             continue;
+         }
++        let mut occ = 0u64;
+         for group in 0..8 {
+             let planes = base as usize + ((code >> (2 * group)) & 3) as usize;
+             let Some(bits) = data.get(pos..pos + planes) else {
+                 return false;
+             };
+-            signs += bits.iter().fold(0u8, |a, b| a | b).count_ones() as usize;
++            occ |= u64::from(bits.iter().fold(0u8, |a, b| a | b)) << (group * 8);
+             pos += planes;
+         }
++        signs += occ.count_ones() as usize;
+     }
+     (pos + signs.div_ceil(8)).next_multiple_of(4) == data.len()
+ }
+ 
+-/// Validate the generated codec packet list, not a presumed prefix of its first bytes.
+-/// Index ranges match WaveletBuffers::init_block_meta (level, component, band).
+-pub fn critical(frame: &[u8], geometry: impl Into<ProjectionGeometry>, stride: usize) -> Option<Vec<bool>> {
+-    if !(MIN_FRAME..=MAX_FRAME).contains(&frame.len()) || !(1..=MAX_STRIDE).contains(&stride) {
+-        return None;
+-    }
+-    let [w, h] = geometry.into().coded_frame()?;
++fn coded_frame_block_limits(geometry: ProjectionGeometry) -> Option<(u32, u32, usize, usize)> {
++    let [w, h] = geometry.coded_frame()?;
+     if w == 0 || h == 0 || w > 16384 || h > 8192 {
+         return None;
+     }
+@@ -602,7 +606,130 @@ pub fn critical(frame: &[u8], geometry: impl Into<ProjectionGeometry>, stride: u
+     };
+     let ll = nblocks(4u32);
+     let max = ll * 12 + (0..4u32).map(|l| nblocks(l) * 9).sum::<usize>();
+-    let mut seen = vec![false; max];
++    Some((w, h, ll, max))
++}
++
++/// Incremental PWS2 codec frame validator. Validates complete headers and blocks
++/// as contiguous received prefix bytes advance, producing the exact same
++/// accept/reject result as `critical()` without stalling on the final shard.
++pub struct BlockValidator {
++    w: u32,
++    h: u32,
++    max_blocks: usize,
++    total_len: usize,
++    seen: Vec<u64>,
++    at: usize,
++    advertised: Option<usize>,
++    blocks: usize,
++    seq: Option<u32>,
++    failed: bool,
++}
++
++impl BlockValidator {
++    pub fn new(geometry: impl Into<ProjectionGeometry>, total_len: usize) -> Option<Self> {
++        if !(MIN_FRAME..=MAX_FRAME).contains(&total_len) {
++            return None;
++        }
++        let (w, h, _, max_blocks) = coded_frame_block_limits(geometry.into())?;
++        Some(Self {
++            w,
++            h,
++            max_blocks,
++            total_len,
++            seen: vec![0u64; max_blocks.div_ceil(64)],
++            at: FRAME_META_BYTES,
++            advertised: None,
++            blocks: 0,
++            seq: None,
++            failed: false,
++        })
++    }
++
++    /// Validate all complete sequence headers and compressed blocks inside
++    /// `frame[..valid_len]`. Bytes in `0..valid_len` must be immutable.
++    pub fn advance(&mut self, frame: &[u8], valid_len: usize) {
++        if self.failed {
++            return;
++        }
++        let limit = valid_len.min(self.total_len).min(frame.len());
++        while self.at + 8 <= limit {
++            let a = u32at(frame, self.at);
++            let b = u32at(frame, self.at + 4);
++            let seq_here = (a >> 28) & 7;
++            if let Some(old) = self.seq {
++                if old != seq_here {
++                    self.failed = true;
++                    return;
++                }
++            }
++            if a >> 31 != 0 {
++                if self.advertised.is_some()
++                    || (a & 0x3fff) + 1 != self.w
++                    || ((a >> 14) & 0x3fff) + 1 != self.h
++                    || (b >> 24) & 3 != 1 // BITSTREAM_CODE_CDF53; CDF97 is zero
++                    || (b >> 26) & 1 != 1
++                {
++                    self.failed = true;
++                    return;
++                }
++                self.seq = Some(seq_here);
++                self.advertised = Some((b & 0xff_ffff) as usize);
++                self.at += 8;
++            } else {
++                let words = ((a >> 16) & 0xfff) as usize;
++                let end = self.at + words * 4;
++                let i = (b >> 8) as usize;
++                if a & 0xffff == 0
++                    || words < 2
++                    || end > self.total_len
++                    || i >= self.max_blocks
++                {
++                    self.failed = true;
++                    return;
++                }
++                if end > limit {
++                    break;
++                }
++                let word = &mut self.seen[i >> 6];
++                let bit = 1u64 << (i & 63);
++                if *word & bit != 0 {
++                    self.failed = true;
++                    return;
++                }
++                *word |= bit;
++                if !block_complete(&frame[self.at..end], a as u16) {
++                    self.failed = true;
++                    return;
++                }
++                self.seq = Some(seq_here);
++                self.at = end;
++                self.blocks += 1;
++            }
++        }
++    }
++
++    pub fn finish(&mut self, frame: &[u8]) -> bool {
++        if frame.len() != self.total_len {
++            self.failed = true;
++            return false;
++        }
++        self.advance(frame, self.total_len);
++        !self.failed && self.at == self.total_len && self.advertised == Some(self.blocks)
++    }
++
++    pub fn bytes_validated(&self) -> usize {
++        self.at
++    }
++}
++
++/// Validate the generated codec packet list, not a presumed prefix of its first bytes.
++/// Index ranges match WaveletBuffers::init_block_meta (level, component, band).
++pub fn critical(frame: &[u8], geometry: impl Into<ProjectionGeometry>, stride: usize) -> Option<Vec<bool>> {
++    if !(MIN_FRAME..=MAX_FRAME).contains(&frame.len()) || !(1..=MAX_STRIDE).contains(&stride) {
++        return None;
++    }
++    let (w, h, ll, max) = coded_frame_block_limits(geometry.into())?;
++    let mut seen = vec![0u64; max.div_ceil(64)];
+     let mut spans = vec![false; frame.len().div_ceil(stride)];
+     let mut mark = |a: usize, b: usize| spans[a / stride..=(b - 1) / stride].fill(true);
+     mark(0, FRAME_META_BYTES);
+@@ -635,10 +762,15 @@ pub fn critical(frame: &[u8], geometry: impl Into<ProjectionGeometry>, stride: u
+                 || words < 2
+                 || end > frame.len()
+                 || i >= max
+-                || std::mem::replace(&mut seen[i], true)
+             {
+                 return None;
+             }
++            let word = &mut seen[i >> 6];
++            let bit = 1u64 << (i & 63);
++            if *word & bit != 0 {
++                return None;
++            }
++            *word |= bit;
+             if !block_complete(&frame[at..end], a as u16) {
+                 return None;
+             }
+@@ -890,4 +1022,128 @@ mod mixed_width_tests {
+             }
+         }
+     }
++
++    #[test]
++    fn incremental_crc32c_and_block_validator_match_one_shot_across_splits() {
++        use crate::inset::{InsetGeometry, ATLAS};
++        let geom = ProjectionGeometry::Inset(InsetGeometry::new(4, [5600, 5176]).unwrap());
++        let [w, h] = geom.coded_frame().unwrap();
++        let make_block = |index: u32, seq: u32, code: u16, base: u8, payload: u8| {
++            let mut blk = Vec::new();
++            blk.extend(((seq << 28) | 0xffff).to_le_bytes());
++            blk.extend((index << 8).to_le_bytes());
++            for _ in 0..16 {
++                blk.extend(code.to_le_bytes());
++            }
++            blk.extend([base; 16]);
++            let mut signs = 0usize;
++            for _ in 0..16 {
++                for g in 0..8 {
++                    let width = base as usize + ((code >> (2 * g)) & 3) as usize;
++                    for lane in 0..width {
++                        let byte = payload.wrapping_add((lane as u8) * 17).rotate_left(g as u32);
++                        blk.push(byte);
++                    }
++                    let mut mask = 0u8;
++                    for lane in 0..width {
++                        mask |= payload.wrapping_add((lane as u8) * 17).rotate_left(g as u32);
++                    }
++                    signs += mask.count_ones() as usize;
++                }
++            }
++            let total = (blk.len() + signs.div_ceil(8)).next_multiple_of(4);
++            blk.resize(total, 0xaa);
++            let words = (total / 4) as u32;
++            let a = (seq << 28) | (words << 16) | 0xffff;
++            blk[0..4].copy_from_slice(&a.to_le_bytes());
++            blk
++        };
++
++        let mut body = Vec::new();
++        let seq = 3u32;
++        body.extend(((1 << 31) | (seq << 28) | ((h - 1) << 14) | (w - 1)).to_le_bytes());
++        body.extend(((5u32 << 24) | 6).to_le_bytes());
++        body.extend(make_block(0, seq, 0x0000, 2, 0x35));
++        body.extend(make_block(1, seq, 0xe4e4, 0, 0x5a));
++        body.extend(make_block(2, seq, 0x9ce4, 1, 0x71));
++        body.extend(make_block(3, seq, 0x55aa, 3, 0x93));
++        body.extend(make_block(4, seq, 0xffff, 5, 0x2f));
++        body.extend(make_block(5, seq, 0x1b4e, 6, 0xc4));
++
++        let mut valid = vec![0u8; FRAME_META_BYTES];
++        valid.extend(&body);
++
++        // 1. Incremental CRC32C matches one-shot for arbitrary step sizes.
++        let expected_crc = crc32c(&valid);
++        for step in [1usize, 3, 7, 13, 64, 1424, valid.len()] {
++            let mut st = !0u32;
++            for chunk in valid.chunks(step) {
++                st = crc32c_extend(st, chunk);
++            }
++            assert_eq!(!st, expected_crc, "crc step={step}");
++        }
++
++        // 2. BlockValidator matches critical() for byte-by-byte, shard-sized and full steps.
++        assert!(critical(&valid, geom, 1424).is_some());
++        for step in [1usize, 5, 17, 128, 1424, valid.len()] {
++            let mut v = BlockValidator::new(geom, valid.len()).unwrap();
++            let mut pos = 0;
++            while pos < valid.len() {
++                pos = (pos + step).min(valid.len());
++                v.advance(&valid, pos);
++            }
++            assert!(v.finish(&valid), "valid step={step}");
++            assert_eq!(v.bytes_validated(), valid.len());
++        }
++        // Verify incremental progress happens well before the final shard.
++        let mut v = BlockValidator::new(geom, valid.len()).unwrap();
++        v.advance(&valid, valid.len() - 64);
++        assert!(v.bytes_validated() > valid.len() / 2);
++        assert!(v.finish(&valid));
++
++        // 3. Negative cases: mismatched seq, duplicate block index, wrong count, trailing junk, bad block length.
++        let mut cases: Vec<Vec<u8>> = Vec::new();
++        // Wrong block count in sequence header
++        let mut c1 = valid.clone();
++        c1[FRAME_META_BYTES + 4..FRAME_META_BYTES + 8].copy_from_slice(&((5u32 << 24) | 5).to_le_bytes());
++        cases.push(c1);
++        // Trailing partial bytes
++        let mut c2 = valid.clone();
++        c2.extend([1, 2, 3]);
++        cases.push(c2);
++        // Duplicate block index (overwrite block 1's index with 0)
++        let mut c3 = valid.clone();
++        let b0_words = ((u32at(&c3, FRAME_META_BYTES + 8) >> 16) & 0xfff) as usize;
++        let b1_at = FRAME_META_BYTES + 8 + b0_words * 4;
++        c3[b1_at + 4..b1_at + 8].copy_from_slice(&0u32.to_le_bytes());
++        cases.push(c3);
++        // Seq mismatch on block 1
++        let mut c4 = valid.clone();
++        let a1 = u32at(&c4, b1_at) ^ (1 << 28);
++        c4[b1_at..b1_at + 4].copy_from_slice(&a1.to_le_bytes());
++        cases.push(c4);
++        // Truncated by 4 bytes
++        let c5 = valid[..valid.len() - 4].to_vec();
++        cases.push(c5);
++        // Corrupt subblock width code inside block 1 so sign length disagrees
++        let mut c6 = valid.clone();
++        c6[b1_at + 8] ^= 0xff;
++        cases.push(c6);
++        let _ = ATLAS;
++
++        for (idx, bad) in cases.iter().enumerate() {
++            assert!(critical(bad, geom, 1424).is_none(), "oracle must reject case {idx}");
++            for step in [1usize, 19, 1424, bad.len().max(1)] {
++                let ok = BlockValidator::new(geom, bad.len()).is_some_and(|mut v| {
++                    let mut pos = 0;
++                    while pos < bad.len() {
++                        pos = (pos + step).min(bad.len());
++                        v.advance(bad, pos);
++                    }
++                    v.finish(bad)
++                });
++                assert!(!ok, "incremental validator must reject case {idx} step={step}");
++            }
++        }
++    }
+ }
