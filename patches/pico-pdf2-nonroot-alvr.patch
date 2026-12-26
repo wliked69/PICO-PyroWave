@@ -1,5 +1,5 @@
 diff --git a/alvr/client_core/src/phase_lock.rs b/alvr/client_core/src/phase_lock.rs
-index 31ffdf19c62eeea81e4a02cfe7e8d44be5475b4d..d7d2c9bf1ebc41aa2ca1e955ff774eda40887537 100644
+index 31ffdf19c62eeea81e4a02cfe7e8d44be5475b4d..24e596b119ab4a1a92d56d7858b4644bee0b4918 100644
 --- a/alvr/client_core/src/phase_lock.rs
 +++ b/alvr/client_core/src/phase_lock.rs
 @@ -1,5 +1,5 @@
@@ -30,7 +30,7 @@ index 31ffdf19c62eeea81e4a02cfe7e8d44be5475b4d..d7d2c9bf1ebc41aa2ca1e955ff774eda
 -    let desired = target.trim().parse().unwrap_or(if root { 1500 } else { -1500 });
 -    (on, pdf2_target(desired, wait_us))
 +pub fn pdf2_settings(enable: &str, target: &str, wait_us: u64) -> (bool, i64) {
-+    let desired = target.trim().parse().unwrap_or(1500);
++    let desired = target.trim().parse().unwrap_or(-500);
 +    (enable.trim() != "0", pdf2_target(desired, wait_us))
  }
  
@@ -44,7 +44,7 @@ index 31ffdf19c62eeea81e4a02cfe7e8d44be5475b4d..d7d2c9bf1ebc41aa2ca1e955ff774eda
  // not a window composed of isolated publications during transport losses.
  #[derive(Default)]
  struct InsetWindow {
-@@ -292,14 +290,14 @@ mod tests {
+@@ -292,14 +290,18 @@ mod tests {
      #[test]
      fn pdf2_controls_respect_override_and_the_real_wait_budget() {
          use super::pdf2_settings as settings;
@@ -56,9 +56,13 @@ index 31ffdf19c62eeea81e4a02cfe7e8d44be5475b4d..d7d2c9bf1ebc41aa2ca1e955ff774eda
 -        assert_eq!(settings(false, "1", "9000", 4500), (true, 3000));
 -        assert_eq!(settings(true, "", "-9999", 6000), (true, -2000));
 -        assert_eq!(settings(true, "", "", 0), (true, -1000));
-+        assert_eq!(settings("", "", 4000), (true, 1500));
-+        assert_eq!(settings("1", "bad", 4000), (true, 1500));
-+        assert_eq!(settings(" 0 ", "", 4000), (false, 1500));
++        assert_eq!(settings("", "", 4000), (true, -500));
++        assert_eq!(settings("1", "bad", 4000), (true, -500));
++        assert_eq!(settings("0", "", 4000), (false, -500));
++        assert_eq!(settings(" 0 ", "+1500", 4000), (false, 1500));
++        assert_eq!(settings("", "-2000", 4000), (true, -2000));
++        assert_eq!(settings("", "0", 4000), (true, 0));
++        assert_eq!(settings("", "+1500", 4000), (true, 1500));
 +        assert_eq!(settings("", "+3000", 4000), (true, 3000));
 +        assert_eq!(settings("1", "9000", 4500), (true, 3000));
 +        assert_eq!(settings("", "-9999", 6000), (true, -2000));
@@ -68,7 +72,7 @@ index 31ffdf19c62eeea81e4a02cfe7e8d44be5475b4d..d7d2c9bf1ebc41aa2ca1e955ff774eda
  
      #[test]
 diff --git a/alvr/client_core/src/video_decoder/mod.rs b/alvr/client_core/src/video_decoder/mod.rs
-index e0ba69d0ad2648c5bf19b284cc1ba2000bfcf5b8..6e5f79bfcc6ec8d3588a2275278b1ff6f2c89fd2 100644
+index e0ba69d0ad2648c5bf19b284cc1ba2000bfcf5b8..a37830491e597dc102165c53e442900c5348315a 100644
 --- a/alvr/client_core/src/video_decoder/mod.rs
 +++ b/alvr/client_core/src/video_decoder/mod.rs
 @@ -513,6 +513,12 @@ pub fn direct_eye_copy_enabled(property: &str) -> bool {
@@ -78,26 +82,27 @@ index e0ba69d0ad2648c5bf19b284cc1ba2000bfcf5b8..6e5f79bfcc6ec8d3588a2275278b1ff6
 +// Only the validated PDF2 frame path has a single worker and a renderer
 +// that checks the prior copy fence before exchanging leases.
 +pub fn pdf2_ready_enabled(swan: bool, atlas: bool, property: &str) -> bool {
-+    swan && atlas && property.trim() != "0"
++    swan && atlas && property.trim() == "1"
 +}
 +
  pub fn async_eye_copy_enabled(property: &str, pico_space_pro: bool) -> bool {
      match property.trim() {
          "0" => false,
-@@ -870,6 +876,11 @@ mod tests {
+@@ -870,6 +876,12 @@ mod tests {
  
      #[test]
      fn pico_eye_copy_and_decode_priority_have_independent_kill_switches() {
-+        assert!(pdf2_ready_enabled(true, true, ""));
++        assert!(!pdf2_ready_enabled(true, true, ""));
 +        assert!(pdf2_ready_enabled(true, true, "1"));
 +        assert!(!pdf2_ready_enabled(true, true, "0"));
++        assert!(!pdf2_ready_enabled(true, true, "2"));
 +        assert!(!pdf2_ready_enabled(true, false, "1"));
 +        assert!(!pdf2_ready_enabled(false, true, "1"));
          assert!(async_eye_copy_enabled("", true));
          assert!(!async_eye_copy_enabled("0", true));
          assert!(!async_eye_copy_enabled("", false));
 diff --git a/alvr/client_core/src/video_decoder/pyrowave.rs b/alvr/client_core/src/video_decoder/pyrowave.rs
-index be4cfff99f83f726166a43ee9a909a30381cb767..8c829cf7498b5be9b54f84e78a2b07e470077f4a 100644
+index be4cfff99f83f726166a43ee9a909a30381cb767..6336ff8151bfdad2a016aff632c7281477360898 100644
 --- a/alvr/client_core/src/video_decoder/pyrowave.rs
 +++ b/alvr/client_core/src/video_decoder/pyrowave.rs
 @@ -67,6 +67,7 @@ extern "C" {
@@ -138,7 +143,7 @@ index be4cfff99f83f726166a43ee9a909a30381cb767..8c829cf7498b5be9b54f84e78a2b07e4
 -                "[P4PW_FRAME] decoder=PyroWave geometry={}x{} chroma444={} full_range={} wavelet={} layout={} ring=3 producer_fence=cpu",
 -                cfg.width, cfg.height, cfg.chroma444, cfg.full_range, cfg.wavelet, layout)); }
 +                "[P4PW_FRAME] decoder=PyroWave geometry={}x{} chroma444={} full_range={} wavelet={} layout={} ring=3 producer_fence={}",
-+                cfg.width, cfg.height, cfg.chroma444, cfg.full_range, cfg.wavelet, layout, if swan_ready && layout == 7 { "pdf2_auto" } else { "cpu" })); }
++                cfg.width, cfg.height, cfg.chroma444, cfg.full_range, cfg.wavelet, layout, if swan_ready && layout == 7 { "pdf2_ready_fd" } else { "cpu" })); }
              let _native_owner = super::producer_prerecord::NativeOwner::new(|| {
                  decoded.clear_in_flight();
                  unsafe { pyroclient_destroy(client) };

@@ -373,8 +373,7 @@ bool pyroclient::create_device() {
     // requests that API exclusively for validated PDF2 crop metadata.
     const bool pdf2_ready = swan_fast_path && low_queue_priority && legall53 && chroma444 &&
                             full_range && width == 4928 && height == 4160;
-    const bool ready_requested = pico_baseline ? pdf2_ready && strcmp(ready_prop, "0") != 0
-                                               : !strcmp(ready_prop, "1");
+    const bool ready_requested = (pico_baseline ? pdf2_ready : true) && !strcmp(ready_prop, "1");
     if (release_requested || ready_requested) {
         uint32_t count = 0;
         vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, nullptr);

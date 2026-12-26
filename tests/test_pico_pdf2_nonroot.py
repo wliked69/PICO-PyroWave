@@ -94,6 +94,22 @@ def test_fast_push_and_queued_handoff_are_bound_to_pdf2():
     assert "if (!pdf2 && !upload_payload(cmd))" in decoder
 
 
+def test_pdf2_ready_fd_is_opt_in_for_rust_and_vulkan():
+    decoder = patched(ALVR, "alvr/client_core/src/video_decoder/mod.rs")
+    client = patched(ALVR, "alvr/client_core/src/video_decoder/pyrowave.rs")
+    native = (ROOT / "tools/pyroclient/pyroclient.cpp").read_text(encoding="utf-8")
+    assert 'swan && atlas && property.trim() == "1"' in decoder
+    assert "let swan_ready = super::pdf2_ready_enabled(swan, atlas, ready_property)" in client
+    assert 'if swan_ready && layout == 7 { "pdf2_ready_fd" } else { "cpu" }' in client
+    assert 'ready_requested = (pico_baseline ? pdf2_ready : true) && !strcmp(ready_prop, "1")' in native
+
+
+def test_pdf2_phase_lock_defaults_to_500_us_before_wake():
+    phase = patched(ALVR, "alvr/client_core/src/phase_lock.rs")
+    assert "let desired = target.trim().parse().unwrap_or(-500)" in phase
+    assert '(enable.trim() != "0", pdf2_target(desired, wait_us))' in phase
+
+
 def test_rx_timeline_wait_is_acquire_only_and_keeps_event_health_check():
     server = patched(ALVR, "alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.cpp")
     assert 'std::getenv("ALVR_P4PW_GPU_SYNC")' in server

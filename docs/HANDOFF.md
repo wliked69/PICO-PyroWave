@@ -148,16 +148,28 @@ readback outside this interval. The earlier return allows the consumer to
 queue work. The producer still drains before touching the next packet,
 command or mapped buffer. Do not subtract these times from live latency.
 
-* Single-worker swan PDF2 defaults to guarded early publication with LOW,
-  export support and layout 7. `debug.q3pw.ready_fd=0` disables it at creation,
-  `debug.q3pw.ready_fd_active=0` disables it live. Export failure drains
-  synchronously. The renderer checks the owned FD before `render_inset` and
+#### Space Pro PDF2 live follow-up and revised defaults
+
+In the owner's 133 s session on `aeeb292f3241` with `ready_fd` active, the
+client held 90.0 FPS at a server shift of −0.25 ms. As phase lock moved
+toward +1500 µs, `dir_eye` fell to 77–82 FPS and `superseded` rose to 8–15/s
+while decode completions stayed near 90/s. The drop began at `th=0`. By
+steady `th=2`, the gap between median `fence` and `gpu_dec` had grown from
+0.71 to 2.88 ms (+2.17 ms). Early publication cleared `in_flight` while
+the worker still waited on the fence, so a wake could find no pending
+frame and return immediately. The new defaults need a live 90 Hz retest.
+
+* Single-worker swan PDF2 now waits for Vulkan completion before publication.
+  Set `debug.q3pw.ready_fd=1` at decoder creation to opt into early publication
+  with LOW, export support and layout 7. `debug.q3pw.ready_fd_active=0`
+  disables it live. Export failure drains synchronously.
+  The renderer checks the owned FD before `render_inset` and
   rejects the read on wait failure. Asynchronous eye copy remains enabled.
   Poll the previous GLES copy fence before taking another lease. The producer
   snapshots pending and leased AHBs under one lock and writes neither.
   Hold, release-FD and speculative prerecord paths stay out of this mode.
-* Phase feedback defaults to **+1500 µs** after wake on swan PDF2, independent
-  of the legacy toggle. `debug.q3pw.phase_lock=0` disables it.
+* Phase feedback stays enabled by default on swan PDF2 and targets **−500 µs**
+  (0.5 ms before `xrWaitFrame` returns). `debug.q3pw.phase_lock=0` disables it.
   `debug.q3pw.phase_target_us` accepts −2000…+3000 with the standard 4000 µs
   wait. This leaves ≥1000 µs. Shorter waits keep the earlier 1500 µs reserve
   and clamp the target. The 30 contiguous publications, 90 Hz period check,
