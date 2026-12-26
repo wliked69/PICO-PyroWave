@@ -3,6 +3,49 @@
 Prepared October 4, 2026, with dated updates below. Read [AGENTS.md](../AGENTS.md) first.
 Machine-specific state, raw captures, signing material and rollback snapshots stay outside this repo.
 
+## December 26, 2026 — PICO Space Pro live Root mode and PWS2 latency
+
+`pico-root-low-latency-alvr.patch` follows streaming verification in the PICO recipe.
+The Dashboard and swan menu share `video.pyrowave.pico_root_low_latency` (off by default).
+Stream settings and the live control packet carry it without reconnecting or restarting.
+The 2200 Mbps, 90 Hz, 5600×5176 per-eye PDF2 profile, 4928×4160 4:4:4 atlas,
+controller alignment, LOW decode and SUSTAINED_HIGH settings are unchanged.
+
+* `debug.p4pw.root_low_latency` accepts 1/0 to force on/off. Empty follows the setting.
+  The worker probes KernelSU/su for up to 1500 ms. Without root it stays stock.
+* Under `debug.p4pw.`, `root_gpu_pwrlevel` selects 3/4/5/6 for 1000/902/826/726 MHz
+  (default 3) or `off`. `root_gpu_min_hz` and `root_bus_min_hz` default to 726000000,
+  capped by the selected maximum. `root_cpu_boost`, `root_rt_threads` and
+  `root_net_boost` default to 1, independently disabled with 0. The two-second
+  guardian backs off one GPU level at GPU ≥76 °C or battery ≥46 °C, recovering
+  only at ≤68 °C and ≤42 °C respectively. Invalid readings release frequency overrides.
+* The helper journals originals before writing, reuses crash originals, and restores
+  on disable, stream end or pipe EOF. Failed hardware readback retains the journal.
+  FIFO 16–20 uses cores 6–7, named WLAN IRQs use 0–1. System high-temperature
+  warnings, shutdown protection, governor, power gates and compositor are untouched.
+* Confirmed Root enables PDF2 feedback at +1500 µs after wake. Otherwise
+  `debug.q3pw.phase_lock=1` opts in at −1500 µs. Explicit 0 disables feedback.
+  `debug.q3pw.phase_target_us` accepts −2000…+3000 µs, reserving 1500 µs inside
+  `debug.q3pw.frame_wait_us` (+2500 µs limit with the default 4000 µs wait).
+
+Without root, local protection-Off admission checks metadata, sequence and exact IP
+charges in constant time. The receiver still checks shard and frame CRC32C and every
+block. Up to four idle buffers return after the final decoder reference. Keep the
+D3D11 ordering fence, protected planner, adaptive GSO and 8 MiB Windows send buffer.
+
+Windows release ABBA versus `ee3da67ce43b`, 16 warmups then 128 frames per arm,
+same 2,643,620-byte mixed PDF2 payload, IPv4 MTU 1500, 2,784,800 IP bytes.
+Median plan time fell from 463/511 µs to ~0.1 µs and receiver assembly from
+1.202/1.322 ms to 0.950/0.995 ms. Both new arms reused storage on 128/128
+measured frames. This in-memory replay excludes transport, decode and display.
+
+Checked patch replay and metadata passed. Python passed 312 tests and 124 subtests.
+The native controller/downsample gate passed. Rust passed 380 across 14 packages
+with 0 failures and 2 existing ignores. Android ARM64 checked both client crates
+with NDK 28.2.13676358, 0 errors and 0 warnings. The offscreen RX inset probe is
+pending a break in foreground gameplay. No deployment or live Root testing.
+Next verify permissions, rollback, clocks, thermal response and frame timing on swan.
+
 ## December 25 — PICO streaming PWS2 prefix validation and ARM64 popcnt/bitset optimization
 
 Live Space Pro `[Q3PW_TRACE]` (386 frames at 90 Hz, 2200 Mbps PDF2 4:4:4 over

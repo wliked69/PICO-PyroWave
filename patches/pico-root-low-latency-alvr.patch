@@ -1,0 +1,2085 @@
+diff --git a/alvr/client_core/src/lib.rs b/alvr/client_core/src/lib.rs
+index e8cdab6..23f9ed6 100644
+--- a/alvr/client_core/src/lib.rs
++++ b/alvr/client_core/src/lib.rs
+@@ -9,6 +9,7 @@ mod c_api;
+ mod connection;
+ pub mod frame_trace;
+ pub mod phase_lock;
++pub mod pico_root_boost;
+ mod logging_backend;
+ mod sockets;
+ mod statistics;
+diff --git a/alvr/client_core/src/performance.rs b/alvr/client_core/src/performance.rs
+index a672296..6b49d47 100644
+--- a/alvr/client_core/src/performance.rs
++++ b/alvr/client_core/src/performance.rs
+@@ -220,6 +220,7 @@ pub struct MenuInput {
+ pub enum MenuRow {
+     Profile,
+     PicoInset,
++    PicoRootLowLatency,
+     Refresh,
+     Bitrate,
+     StreamSize,
+@@ -276,6 +277,8 @@ pub struct SettingsMenu {
+     pyrowave: bool,
+     pws2: bool,
+     running_inset: bool,
++    root_setting: bool,
++    root_edit: Option<bool>,
+     // Explicit direction: Off also switches an active PDF1 profile to Static.
+     inset_edit: Option<bool>,
+     next_request_id: u32,
+@@ -442,6 +445,8 @@ impl SettingsMenu {
+             pyrowave,
+             pws2: false,
+             running_inset: false,
++            root_setting: false,
++            root_edit: None,
+             inset_edit: None,
+             next_request_id: 1,
+             pending: None,
+@@ -455,6 +460,19 @@ impl SettingsMenu {
+         self
+     }
+ 
++    pub fn with_root_mode(mut self, enabled: bool) -> Self {
++        self.rows.insert(1, MenuRow::PicoRootLowLatency);
++        self.root_setting = enabled;
++        self
++    }
++
++    pub fn sync_root_mode(&mut self, enabled: bool) {
++        self.root_setting = enabled;
++        if self.root_edit == Some(enabled) {
++            self.root_edit = None;
++        }
++    }
++
+     pub fn with_pws2_cap(mut self, cap_mbps: u32) -> Self {
+         self.pws2 = true;
+         // A Dashboard value need not be on the headset menu's 50 Mbps step.
+@@ -487,7 +505,7 @@ impl SettingsMenu {
+     }
+ 
+     pub fn has_changes(&self) -> bool {
+-        self.needs_reconnect() || self.values.bitrate_mbps != self.initial.bitrate_mbps
++        self.root_edit.is_some() || self.needs_reconnect() || self.values.bitrate_mbps != self.initial.bitrate_mbps
+     }
+ 
+     /// Only the fields the user moved, so values the menu could not read are never rewritten. A
+@@ -508,6 +526,7 @@ impl SettingsMenu {
+         } else {
+             HeadsetSettingsRequest {
+                 request_id: self.next_request_id,
++                pico_root_low_latency: self.root_edit,
+                 refresh_hz: ((a.refresh_hz - b.refresh_hz).abs() >= 0.01).then_some(a.refresh_hz),
+                 bitrate_mbps: (a.bitrate_mbps != b.bitrate_mbps).then_some(a.bitrate_mbps),
+                 chroma_444: (a.chroma_444 != b.chroma_444).then_some(a.chroma_444),
+@@ -520,11 +539,14 @@ impl SettingsMenu {
+         request
+     }
+ 
+-    /// A live change (bitrate) becomes the new baseline once the server confirms it.
++    /// A live change (bitrate or Root mode) becomes the new baseline once the server confirms it.
+     pub fn confirm_applied(&mut self) {
+         // An older streamer can ignore the new field and acknowledge no changes.
+         // Only a new negotiated stream can change the running projection.
+         self.inset_edit = None;
++        if let Some(enabled) = self.root_edit.take() {
++            self.root_setting = enabled;
++        }
+         self.initial = self.values.clone();
+         self.initial_profile = self.profile;
+     }
+@@ -537,7 +559,7 @@ impl SettingsMenu {
+             let len = self.rows.len() as i32;
+             self.selected = (self.selected as i32 + input.vertical).rem_euclid(len) as usize;
+         }
+-        if input.horizontal != 0 {
++        if input.horizontal != 0 && self.pending.is_none() {
+             let d = input.horizontal;
+             let row = self.selected_row();
+             // Profile, projection and individual edits are mutually exclusive.
+@@ -546,7 +568,8 @@ impl SettingsMenu {
+                 if row != MenuRow::Profile {
+                     self.profile = self.initial_profile;
+                 }
+-                if matches!(row, MenuRow::Profile | MenuRow::PicoInset) {
++                if matches!(row, MenuRow::Profile | MenuRow::PicoInset | MenuRow::PicoRootLowLatency) {
++                    self.root_edit = None;
+                     self.values = self.initial.clone();
+                 }
+             }
+@@ -564,6 +587,9 @@ impl SettingsMenu {
+                     }
+                 }
+                 MenuRow::PicoInset => self.inset_edit = Some(d > 0),
++                MenuRow::PicoRootLowLatency => {
++                    self.root_edit = ((d > 0) != self.root_setting).then_some(d > 0);
++                }
+                 MenuRow::Refresh => {
+                     let index = self
+                         .refresh_rates
+@@ -659,6 +685,10 @@ impl SettingsMenu {
+             MenuRow::PicoInset => ui("Right: auto gaze on private LAN with Android eye permission.\n\
+                                    Left: pure single layer. Apply Off to stop sharing now.", "向右开启。获 Android 眼动权限后，在私有局域网内自动共享视线。\n向左切回纯单层。应用关闭设置后立即停止共享。")
+                 .into(),
++            MenuRow::PicoRootLowLatency => ui(
++                "Rooted PICO Space Pro only (KernelSU/su). CPU/GPU, RT, Wi-Fi 7, post-wake lock.\nSkipped without root. Heat protection stays on. Off or stream end restores settings.",
++                "PICO Space Pro 需 KernelSU/su 授权，未 Root 安全跳过。提升 GPU/CPU 上限，启用实时调度、\nWi-Fi 7 低延迟和唤醒后锁相。保留系统高温预警和自动关机保护，关闭或停流自动恢复原值。",
++            ).into(),
+             MenuRow::Refresh => ui("Higher is smoother with lower latency, but each frame gets fewer\n\
+                                  bits and less decode time. 120 Hz is the best balance.", "提高刷新率可让画面更流畅、延迟更低，但每帧可用的数据和解码时间更少。\n请选择头显支持的刷新率。")
+                 .into(),
+@@ -690,6 +720,9 @@ impl SettingsMenu {
+                 ui("Stop sharing gaze now. Pure single layer, no DFE or FFR.\n\
+                  Unsafe sizes return to 3840 x 3840. SteamVR may restart.", "立即停止共享视线，使用纯单层，关闭 DFE 和 FFR。\n超出安全范围时恢复为 3840×3840。可能重启 SteamVR。").into()
+             }
++            MenuRow::Apply if self.root_edit.is_some() && !self.needs_reconnect() => {
++                ui("Save on PC and apply live. No restart required.", "保存到电脑并实时应用，无需重启或重连。").into()
++            }
+             MenuRow::Apply if self.pws2 => {
+                 ui("Saves on the PC and reconnects the stream. A profile can\n\
+                  restart SteamVR: save your game first.", "保存到电脑并重新连接。切换预设可能重启 SteamVR，请先保存游戏进度。")
+@@ -738,6 +771,16 @@ impl SettingsMenu {
+                             true,
+                         )
+                     }
++                    MenuRow::PicoRootLowLatency => (
++                        ui("PICO Root Low-Latency Mode (requires root)", "PICO Root 极限低延迟模式（需 Root）"),
++                        if self.root_edit.unwrap_or(self.root_setting) {
++                            ui("On", "开启")
++                        } else {
++                            ui("Off", "关闭")
++                        }.into(),
++                        self.root_edit.is_some(),
++                        true,
++                    ),
+                     MenuRow::Refresh => (
+                         ui("Refresh rate", "刷新率"),
+                         format!("{:.0} Hz", v.refresh_hz),
+@@ -957,6 +1000,27 @@ mod tests {
+     const A: MenuInput = MenuInput { vertical: 0, horizontal: 0, confirm: true, back: false };
+     const B: MenuInput = MenuInput { vertical: 0, horizontal: 0, confirm: false, back: true };
+ 
++    #[test]
++    fn root_mode_is_live_and_preserves_pending_edits_and_the_full_wire_cap() {
++        let mut m = SettingsMenu::new(values(), &[90.], OverlayMode::Compact, true)
++            .with_pico_inset(true).with_root_mode(false).with_pws2_cap(2200);
++        press(&mut m, DOWN);
++        assert_eq!(m.selected_row(), MenuRow::PicoRootLowLatency);
++        press(&mut m, RIGHT);
++        m.sync_root_mode(false);
++        assert!(m.lines()[1].changed && m.has_changes() && !m.needs_reconnect());
++        press(&mut m, A);
++        assert_eq!(press(&mut m, A), MenuAction::Apply(HeadsetSettingsRequest {
++            request_id: 1, pico_root_low_latency: Some(true), ..Default::default()
++        }));
++        m.sync_root_mode(true);
++        m.confirm_applied();
++        assert!(!m.has_changes());
++        m.sync_root_mode(false);
++        assert!(!m.has_changes() && !m.lines()[1].changed);
++        assert_eq!(m.values().bitrate_mbps, 2200);
++    }
++
+     #[test]
+     fn only_swan_adds_an_explicit_inset_choice_in_both_directions() {
+         let new = || SettingsMenu::new(values(), &[90., 120.], OverlayMode::Compact, true);
+diff --git a/alvr/client_core/src/phase_lock.rs b/alvr/client_core/src/phase_lock.rs
+index 6f56883..31ffdf1 100644
+--- a/alvr/client_core/src/phase_lock.rs
++++ b/alvr/client_core/src/phase_lock.rs
+@@ -1,11 +1,6 @@
+-//! Client half of the PyroWave phase lock (`debug.q3pw.phase_lock=1`, read when a stream starts).
+-//!
+-//! The server's virtual vsync free-runs at the nominal rate while the Quest panel runs a little
+-//! slower (8.3350 ms against 8.3333 ms at 120 Hz in the October 8 traces), so decoded frames walk
+-//! through the render loop's selection point about every 40 s. Frames published 1.5-2 ms before
+-//! `xrWaitFrame` returns held 117-120 fresh FPS; frames published just after it held 107-113,
+-//! and the frame's latency swings by most of a period over the same cycle.
+-//!
++//! Client half of PyroWave phase lock. PDF2 can target a publication inside
++//! the post-wake selection window while reserving 1.5 ms before its deadline.
++//! Changes reset the sample window. Repeated unchanged live updates do not.
+ //! The render loop stores when `xrWaitFrame` returned; the decoder measures each publication
+ //! against it. Every `WINDOW` publications the median offset, minus the target, becomes the phase
+ //! error the client sends with its statistics. The server moves its virtual vsync by a fraction of
+@@ -30,19 +25,35 @@ static SAMPLES: Mutex<Vec<i64>> = Mutex::new(Vec::new());
+ /// Latest window's error, `i64::MIN` once taken.
+ static ERROR_US: AtomicI64 = AtomicI64::new(i64::MIN);
+ 
+-/// Called when a stream starts. `target_us` is where publications should land relative to the
+-/// wake, negative = before it.
+-pub fn start(enable: bool, pdf2: bool, target_us: i64) {
++pub fn pdf2_target(requested: i64, wait_us: u64) -> i64 {
++    let latest = (wait_us.min(4500) as i64 - 1500).max(-1000);
++    requested.clamp(-2000, latest)
++}
++
++pub fn pdf2_settings(root: bool, enable: &str, target: &str, wait_us: u64) -> (bool, i64) {
++    let on = match enable.trim() {
++        "0" => false,
++        "1" => true,
++        _ => root,
++    };
++    let desired = target.trim().parse().unwrap_or(if root { 1500 } else { -1500 });
++    (on, pdf2_target(desired, wait_us))
++}
++
++/// A new stream or a live change. Positive targets land after xrWaitFrame returns.
++pub fn start(enable: bool, pdf2: bool, target_us: i64, wait_us: u64) {
+     ENABLED.store(false, Ordering::Release);
+-    *INSET_WINDOW.lock() = InsetWindow::default();
++    let mut window = INSET_WINDOW.lock();
++    *window = InsetWindow::default();
+     PDF2.store(pdf2 && enable, Ordering::Relaxed);
+     WAKE_NS.store(0, Ordering::Relaxed);
+     PERIOD_NS.store(0, Ordering::Relaxed);
+-    let target_us = if pdf2 { target_us.clamp(-2000, -1000) } else { target_us };
++    let target_us = if pdf2 { pdf2_target(target_us, wait_us) } else { target_us };
+     TARGET_US.store(target_us, Ordering::Relaxed);
+     SAMPLES.lock().clear();
+     ERROR_US.store(i64::MIN, Ordering::Relaxed);
+     ENABLED.store(enable, Ordering::Release);
++    drop(window);
+     if enable {
+         alvr_common::info!("[Q3PW_PHASE_LOCK] client enabled target_us={target_us} window={WINDOW}");
+     }
+@@ -180,8 +191,12 @@ impl InsetWindow {
+             // The server applies -0.5 times this value once. Bound PDF2 to
+             // a quarter millisecond per 30 publications, with its existing
+             // 150 us deadband. Drop any correction not promptly delivered.
++            // Inside the positive wait window, compensate for the server's
++            // half gain on the final step. Leave errors in its deadband
++            // untouched. No correction can overshoot or exceed 250 us.
++            let feedback = if target_us > 0 && median.abs() > 150 { 2 * median } else { median };
+             self.pending = (clustered >= WINDOW * 4 / 5)
+-                .then_some((now + 2 * period, median.clamp(-500, 500) as i32));
++                .then_some((now + 2 * period, feedback.clamp(-500, 500) as i32));
+             self.errors.clear();
+         }
+     }
+@@ -197,7 +212,9 @@ pub fn on_publish() {
+         return;
+     }
+     if PDF2.load(Ordering::Relaxed) {
+-        INSET_WINDOW.lock().publish(
++        let mut window = INSET_WINDOW.lock();
++        if !enabled() || !PDF2.load(Ordering::Relaxed) { return; }
++        window.publish(
+             crate::frame_trace::mono_ns(),
+             WAKE_NS.load(Ordering::Relaxed),
+             PERIOD_NS.load(Ordering::Relaxed),
+@@ -231,6 +248,7 @@ pub fn on_publish() {
+ 
+ /// Statistics sender: the newest window's error, once.
+ pub fn take_error_us() -> Option<i32> {
++    if !enabled() { return None; }
+     if PDF2.load(Ordering::Relaxed) {
+         return INSET_WINDOW.lock().take(crate::frame_trace::mono_ns());
+     }
+@@ -271,6 +289,51 @@ mod tests {
+ 
+     const T: u64 = 8_333_333;
+ 
++    #[test]
++    fn pdf2_controls_respect_override_and_the_real_wait_budget() {
++        use super::pdf2_settings as settings;
++        assert_eq!(settings(false, "", "", 4000), (false, -1500));
++        assert_eq!(settings(false, "1", "", 4000), (true, -1500));
++        assert_eq!(settings(true, "", "", 4000), (true, 1500));
++        assert_eq!(settings(true, "0", "", 4000), (false, 1500));
++        assert_eq!(settings(true, "1", "3000", 4000), (true, 2500));
++        assert_eq!(settings(false, "1", "9000", 4500), (true, 3000));
++        assert_eq!(settings(true, "", "-9999", 6000), (true, -2000));
++        assert_eq!(settings(true, "", "", 0), (true, -1000));
++    }
++
++    #[test]
++    fn positive_target_converges_from_both_sides_across_the_wake_boundary() {
++        const P: u64 = 11_111_111;
++        const TARGET: i64 = 1500;
++        for initial in [-2000i64, 3500] {
++            let mut phase = initial;
++            let mut grid = 1_000_000_000u64;
++            let mut w = super::InsetWindow::default();
++            for _ in 0..18 {
++                for _ in 0..super::WINDOW {
++                    grid += P;
++                    let now = grid.checked_add_signed(phase * 1000).unwrap();
++                    let wake = if phase < 0 { grid - P } else { grid };
++                    w.publish(now, wake, P, TARGET);
++                }
++                let feedback = i64::from(w.take(w.last_ns).unwrap());
++                // server_core::statistics::client_phase_step_us
++                let step = if feedback.abs() <= 150 { 0 } else { -feedback / 2 };
++                assert!(step.abs() <= 250);
++                let next = phase + step;
++                if initial < TARGET {
++                    assert!((phase..=TARGET).contains(&next));
++                } else {
++                    assert!((TARGET..=phase).contains(&next));
++                }
++                assert!(next != phase || phase == TARGET);
++                phase = next;
++            }
++            assert_eq!(phase, TARGET);
++        }
++    }
++
+     #[test]
+     fn inset_is_bounded_wraps_and_expires() {
+         const P: u64 = 11_111_111;
+diff --git a/alvr/client_core/src/pico_root_boost.rs b/alvr/client_core/src/pico_root_boost.rs
+new file mode 100644
+index 0000000..0cb909d
+--- /dev/null
++++ b/alvr/client_core/src/pico_root_boost.rs
+@@ -0,0 +1,487 @@
++//! Opt-in Space Pro controller. The XR thread owns only a stop sender and
++//! a readiness flag. All privileged work (including recovery) runs off XR.
++
++pub fn requested(setting: bool, property: &str) -> bool {
++    match property.trim() {
++        "1" => true,
++        "0" => false,
++        _ => setting,
++    }
++}
++
++#[derive(Default)]
++pub struct RootBoost {
++    #[cfg(target_os = "android")]
++    worker: Option<android::Worker>,
++}
++
++impl RootBoost {
++    pub fn activate(&mut self) {
++        #[cfg(target_os = "android")]
++        if self.worker.is_none()
++            && alvr_system_info::platform() == alvr_system_info::Platform::PicoSpacePro
++        {
++            self.worker = Some(android::Worker::start());
++        }
++    }
++
++    pub fn deactivate(&mut self) {
++        // Dropping the only sender wakes recv_timeout even during teardown.
++        #[cfg(target_os = "android")]
++        {
++            self.worker = None;
++        }
++    }
++
++    pub fn active(&self) -> bool {
++        #[cfg(target_os = "android")]
++        return self.worker.as_ref().is_some_and(android::Worker::active);
++        #[cfg(not(target_os = "android"))]
++        false
++    }
++}
++
++impl Drop for RootBoost {
++    fn drop(&mut self) {
++        self.deactivate();
++    }
++}
++
++#[cfg(target_os = "android")]
++pub(crate) fn net_active() -> bool {
++    android::NET_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
++}
++
++#[cfg(any(test, target_os = "android"))]
++mod policy {
++    const STOCK: u8 = 6;
++    const FLOOR: u32 = 726_000_000;
++    const SWEET_SPOTS: [u32; 4] = [1_000_000_000, 902_000_000, 826_000_000, FLOOR];
++
++    fn level(property: &str) -> Option<u8> {
++        match property.trim() {
++            "" | "3" => Some(3),
++            "4" => Some(4),
++            "5" => Some(5),
++            "6" => Some(6),
++            "off" => None,
++            _ => None, // never accept a higher power level by accident
++        }
++    }
++
++    fn frequency(index: u8, table: &str) -> Option<u32> {
++        let expected = *SWEET_SPOTS.get(usize::from(index.checked_sub(3)?))?;
++        let hz = table
++            .split_whitespace()
++            .nth(index as usize)?
++            .parse::<u32>()
++            .ok()?;
++        (hz == expected).then_some(hz)
++    }
++
++    fn floor(property: &str, max: u32) -> u32 {
++        property
++            .trim()
++            .parse::<u32>()
++            .ok()
++            .filter(|v| *v > 0)
++            .unwrap_or(FLOOR)
++            .min(max)
++    }
++
++    fn wlan_irqs(interrupts: &str) -> Vec<u32> {
++        let mut found = Vec::new();
++        for line in interrupts.lines() {
++            let Some((id, names)) = line.split_once(':') else {
++                continue;
++            };
++            if names
++                .split(|c: char| c.is_ascii_whitespace() || c == ',')
++                .any(|n| matches!(n, "pci0_wlan_ce_7" | "pci0_wlan_grp_dp_0"))
++            {
++                if let Ok(n) = id.trim().parse::<u32>() {
++                    if n > 0 && !found.contains(&n) {
++                        found.push(n);
++                    }
++                }
++            }
++        }
++        found
++    }
++
++    #[derive(Default)]
++    pub(super) struct Guardian {
++        // Absolute level, not an offset from a possibly changed user setting.
++        backoff: Option<u8>,
++    }
++
++    impl Guardian {
++        fn step(&mut self, requested: u8, gpu: i32, battery: i32) -> u8 {
++            let mut cap = self.backoff.unwrap_or(requested).max(requested);
++            if gpu >= 76_000 || battery >= 46_000 {
++                cap = (cap + 1).min(STOCK);
++            } else if gpu <= 68_000 && battery <= 42_000 {
++                cap = cap.saturating_sub(1).max(requested);
++            }
++            self.backoff = (cap > requested).then_some(cap);
++            cap
++        }
++
++        /// Protocol to the fixed helper. No property text or procfs text is
++        /// interpolated into a shell command. Missing sensors release both
++        /// frequency overrides until there is a valid sample.
++        pub(super) fn plan(&mut self, sample: &str, knobs: [&str; 6]) -> Option<(String, bool)> {
++            let [power, gpu_min, bus_min, cpu, rt, net] = knobs;
++            let (state, interrupts) = sample.split_once('\n')?;
++            let mut fields = state.strip_prefix("STATE ")?.split_whitespace();
++            let temp = |s: &str| s.parse::<i32>().ok().filter(|t| (1..=150_000).contains(t));
++            let sensors = temp(fields.next()?).zip(temp(fields.next()?));
++            let mut gpu = [0; 4];
++            if let (Some(target), Some((die, cell))) = (level(power), sensors) {
++                let cap = self.step(target, die, cell);
++                let freqs = fields.collect::<Vec<_>>().join(" ");
++                if let Some(max) = frequency(cap, &freqs) {
++                    gpu = [cap.into(), max, floor(gpu_min, max), floor(bus_min, max)];
++                }
++            }
++            let enabled = |prop: &str| matches!(prop.trim(), "" | "1");
++            let cpu = enabled(cpu) && sensors.is_some();
++            let net = enabled(net);
++            let [cap, max, min, bus] = gpu;
++            let mut command = format!(
++                "apply {cap} {max} {min} {bus} {} {} {}",
++                cpu as u8,
++                enabled(rt) as u8,
++                net as u8
++            );
++            if net {
++                for irq in wlan_irqs(interrupts).into_iter().take(16) {
++                    command.push(' ');
++                    command.push_str(&irq.to_string());
++                }
++            }
++            Some((command, net))
++        }
++    }
++
++    #[cfg(test)]
++    mod tests {
++        use super::*;
++        const FREQS: &str =
++            "1200000000 1100000000 1050000000 1000000000 902000000 826000000 726000000";
++        #[test]
++        fn opt_in_and_force_property_precedence() {
++            for setting in [false, true] {
++                for p in ["", "  ", "other"] {
++                    assert_eq!(super::super::requested(setting, p), setting);
++                }
++                assert!(super::super::requested(setting, "1"));
++                assert!(!super::super::requested(setting, "0"));
++            }
++        }
++
++        #[test]
++        fn only_known_levels_and_matching_frequency_tables_are_allowed() {
++            assert_eq!(level(""), Some(3));
++            for n in 3..=6 {
++                assert_eq!(level(&n.to_string()), Some(n));
++                assert_eq!(frequency(n, FREQS), Some(SWEET_SPOTS[(n - 3) as usize]));
++            }
++            for invalid in ["0", "1", "2", "7", "off", "3; id", "-1"] {
++                assert_eq!(level(invalid), None);
++            }
++            assert_eq!(frequency(0, FREQS), None);
++            assert_eq!(frequency(3, "1 2 3 1200000000"), None);
++            assert_eq!(frequency(6, "1 2"), None);
++            assert_eq!(floor("1200000000", 826_000_000), 826_000_000);
++        }
++
++        #[test]
++        fn one_rung_each_sample_either_hot_both_cool_never_above_requested() {
++            let mut g = Guardian::default();
++            assert_eq!(g.step(3, 75_999, 45_999), 3);
++            assert_eq!(g.step(3, 76_000, 40_000), 4);
++            assert_eq!(g.step(3, 65_000, 46_000), 5);
++            assert_eq!(g.step(3, 80_000, 47_000), 6);
++            assert_eq!(g.step(3, 80_000, 47_000), 6);
++            assert_eq!(g.step(3, 68_001, 42_000), 6);
++            assert_eq!(g.step(3, 68_000, 42_001), 6);
++            assert_eq!(g.step(3, 68_000, 42_000), 5);
++            assert_eq!(g.step(4, 65_000, 40_000), 4);
++            assert_eq!(g.step(4, 65_000, 40_000), 4);
++            assert_eq!(g.step(6, 65_000, 40_000), 6);
++        }
++
++        #[test]
++        fn irqs_require_exact_names_numeric_ids_and_no_duplicates() {
++            let text = "  81: 0 3 MSI pci0_wlan_ce_7\n 605: 4 edge pci0_wlan_grp_dp_0, other\n\
++                        5: pci0_wlan_ce_70\nE: pci0_wlan_ce_7\n81: pci0_wlan_ce_7\n\
++                        2: other_pci0_wlan_grp_dp_0\n3;: pci0_wlan_ce_7";
++            assert_eq!(wlan_irqs(text), [81, 605]);
++        }
++
++        #[test]
++        fn independently_disable_each_lever_and_fail_closed_on_unreadable_sensors() {
++            let state = format!("STATE 55000 36000 {FREQS}\n 81: pci0_wlan_ce_7\n");
++            let mut g = Guardian::default();
++            let apply = g.plan(&state, [""; 6]).unwrap();
++            assert_eq!(
++                apply,
++                (
++                    "apply 3 1000000000 726000000 726000000 1 1 1 81".into(),
++                    true
++                )
++            );
++            let custom = g
++                .plan(&state, ["5", "990000000", "500000000", "0", "1", "0"])
++                .unwrap();
++            assert_eq!(
++                custom,
++                ("apply 5 826000000 826000000 500000000 0 1 0".into(), false)
++            );
++            let off = g.plan(&state, ["off", "", "", "", "0", "1"]).unwrap();
++            assert_eq!(off.0, "apply 0 0 0 0 1 0 1 81");
++            let missing = g.plan("STATE - 36000\n", [""; 6]).unwrap();
++            assert_eq!(missing.0, "apply 0 0 0 0 0 1 1");
++            assert_eq!(g.plan("bad", [""; 6]), None);
++        }
++    }
++}
++
++#[cfg(target_os = "android")]
++mod android {
++    use super::policy::Guardian;
++    use crate::thread_hints::{current_tid, property};
++    use alvr_common::{info, parking_lot::Mutex, warn};
++    use std::{
++        io::{Read, Write},
++        os::fd::AsRawFd,
++        process::{Child, Command, Stdio},
++        sync::{
++            atomic::{AtomicBool, Ordering},
++            mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
++            Arc,
++        },
++        thread,
++        time::{Duration, Instant},
++    };
++
++    const TIMEOUT: Duration = Duration::from_millis(1500);
++    const PERIOD: Duration = Duration::from_secs(2);
++    const HELPER: &str = include_str!("pico_root_helper.sh");
++    static OWNER: Mutex<()> = Mutex::new(());
++    pub(super) static NET_ACTIVE: AtomicBool = AtomicBool::new(false);
++
++    pub(super) struct Worker {
++        _stop: Sender<()>,
++        ready: Arc<AtomicBool>,
++    }
++
++    impl Worker {
++        pub(super) fn active(&self) -> bool {
++            self.ready.load(Ordering::Acquire)
++        }
++
++        pub(super) fn start() -> Self {
++            let (stop, rx) = mpsc::channel();
++            let ready = Arc::new(AtomicBool::new(false));
++            let active = ready.clone();
++            let xr_tid = current_tid();
++            // Never join from OpenXR. Serialize rapid stop/start transitions
++            // here so an outgoing restore cannot overwrite a new activation.
++            let started = thread::Builder::new()
++                .name("p4pw-root".into())
++                .spawn(move || {
++                    let _owner = OWNER.lock();
++                    if stopped(&rx) {
++                        return;
++                    }
++                    if !probe() {
++                        info!("[P4PW_ROOT] unavailable; staying in stock mode");
++                        return;
++                    }
++                    if stopped(&rx) {
++                        return;
++                    }
++                    let Some(mut helper) = Su::open(HELPER) else {
++                        info!("[P4PW_ROOT] unavailable; staying in stock mode");
++                        return;
++                    };
++                    run(&mut helper, &rx, &active, xr_tid);
++                    active.store(false, Ordering::Release);
++                    // EOF is also the cleanup signal on abrupt app death.
++                    helper.0.stdin.take();
++                    if helper.reply(b"\n").as_deref() == Some("RESTORED\n") {
++                        info!("[P4PW_ROOT] restored");
++                    } else {
++                        warn!("[P4PW_ROOT] restore not confirmed; check recovery journal");
++                    }
++                    NET_ACTIVE.store(false, Ordering::Release);
++                });
++            if started.is_err() {
++                info!("[P4PW_ROOT] unavailable; staying in stock mode");
++            }
++            Self { _stop: stop, ready }
++        }
++    }
++
++    fn stopped(rx: &Receiver<()>) -> bool {
++        !matches!(rx.try_recv(), Err(TryRecvError::Empty))
++    }
++
++    fn run(helper: &mut Su, rx: &Receiver<()>, ready: &AtomicBool, xr_tid: i32) -> Option<()> {
++        helper.send(&format!("{} {xr_tid}", std::process::id()))?;
++        if helper.reply(b"\n")? != "READY\n" {
++            return None;
++        }
++        let mut guardian = Guardian::default();
++        let mut partial = false;
++        while !stopped(rx) {
++            let start = Instant::now();
++            helper.send("sample")?;
++            let sample = helper.reply(b"\nEND\n")?;
++            let (command, net) = guardian.plan(
++                &sample,
++                [
++                    &property(c"debug.p4pw.root_gpu_pwrlevel"),
++                    &property(c"debug.p4pw.root_gpu_min_hz"),
++                    &property(c"debug.p4pw.root_bus_min_hz"),
++                    &property(c"debug.p4pw.root_cpu_boost"),
++                    &property(c"debug.p4pw.root_rt_threads"),
++                    &property(c"debug.p4pw.root_net_boost"),
++                ],
++            )?;
++            if stopped(rx) {
++                break;
++            }
++            helper.send(&command)?;
++            match helper.reply(b"\n")?.as_str() {
++                "OK\n" => partial = false,
++                "PARTIAL\n" => {
++                    if !partial {
++                        warn!("[P4PW_ROOT] optional control refused; retrying");
++                    }
++                    partial = true;
++                }
++                _ => return None,
++            }
++            NET_ACTIVE.store(net, Ordering::Release);
++            if !ready.swap(true, Ordering::AcqRel) {
++                info!("[P4PW_ROOT] active");
++            }
++            if !matches!(
++                rx.recv_timeout(PERIOD.saturating_sub(start.elapsed())),
++                Err(RecvTimeoutError::Timeout)
++            ) {
++                break;
++            }
++        }
++        Some(())
++    }
++
++    fn probe() -> bool {
++        let Some(mut probe) = Su::open("id -u") else {
++            return false;
++        };
++        probe.0.stdin.take();
++        let deadline = Instant::now() + TIMEOUT;
++        probe
++            .read_until(b"", deadline)
++            .is_some_and(|id| id.trim() == "0")
++            && probe.finished(deadline) == Some(true)
++    }
++
++    // One request at a time, well below PIPE_BUF, one response with a
++    // bounded size and deadline. Never read until EOF from a live helper.
++    struct Su(Child);
++
++    impl Su {
++        fn open(script: &str) -> Option<Self> {
++            Command::new("su")
++                .args(["-c", script])
++                .stdin(Stdio::piped())
++                .stdout(Stdio::piped())
++                .stderr(Stdio::null())
++                .spawn()
++                .ok()
++                .map(Self)
++        }
++
++        fn send(&mut self, text: &str) -> Option<()> {
++            if text.len() > 512 {
++                return None;
++            }
++            writeln!(self.0.stdin.as_mut()?, "{text}").ok()
++        }
++
++        fn reply(&mut self, end: &[u8]) -> Option<String> {
++            self.read_until(end, Instant::now() + TIMEOUT)
++        }
++
++        fn read_until(&mut self, end: &[u8], deadline: Instant) -> Option<String> {
++            let out = self.0.stdout.as_mut()?;
++            let mut poll = libc::pollfd {
++                fd: out.as_raw_fd(),
++                events: libc::POLLIN,
++                revents: 0,
++            };
++            let mut bytes = Vec::new();
++            let mut chunk = [0; 1024];
++            while bytes.len() < 16 * 1024 {
++                let ms = deadline.checked_duration_since(Instant::now())?.as_millis() as i32;
++                // SAFETY: one valid pollfd and exclusive ownership of the pipe.
++                let result = unsafe { libc::poll(&mut poll, 1, ms) };
++                if result < 0
++                    && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
++                {
++                    continue;
++                }
++                if result <= 0 {
++                    return None;
++                }
++                let n = match out.read(&mut chunk) {
++                    Ok(n) => n,
++                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
++                    Err(_) => return None,
++                };
++                if n == 0 {
++                    return if end.is_empty() {
++                        String::from_utf8(bytes).ok()
++                    } else {
++                        None
++                    };
++                }
++                bytes.extend_from_slice(&chunk[..n]);
++                if !end.is_empty() && bytes.ends_with(end) {
++                    return String::from_utf8(bytes).ok();
++                }
++            }
++            None
++        }
++
++        fn finished(&mut self, deadline: Instant) -> Option<bool> {
++            loop {
++                if let Some(status) = self.0.try_wait().ok()? {
++                    return Some(status.success());
++                }
++                if Instant::now() >= deadline {
++                    return None;
++                }
++                thread::sleep(Duration::from_millis(10));
++            }
++        }
++    }
++
++    impl Drop for Su {
++        fn drop(&mut self) {
++            self.0.stdin.take();
++            if self
++                .finished(Instant::now() + Duration::from_millis(100))
++                .is_none()
++            {
++                let _ = self.0.kill();
++                self.finished(Instant::now() + Duration::from_millis(200));
++            }
++        }
++    }
++}
+diff --git a/alvr/client_core/src/pico_root_helper.sh b/alvr/client_core/src/pico_root_helper.sh
+new file mode 100644
+index 0000000..f7656e9
+--- /dev/null
++++ b/alvr/client_core/src/pico_root_helper.sh
+@@ -0,0 +1,302 @@
++# Executed by su -c. The pipe carries numbers only. Never execute the
++# contents of the recovery file, an Android property, or a process name.
++PATH=/system/bin
++export PATH
++umask 077
++# A dead reader must not terminate us before the EXIT rollback.
++trap '' PIPE
++set -f
++[ "$(id -u)" = 0 ] || exit 1
++journal=/data/local/tmp/p4pw_root_orig.env
++gpu=/sys/class/kgsl/kgsl-3d0
++cpu=/sys/devices/system/cpu/cpufreq
++net=/proc/sys/net/core
++orig=
++managed=
++dma=0
++tmp=
++
++# A previous Activity may still be finishing its EOF cleanup. Serialize
++# helpers across processes as well as across in-process stream restarts.
++lock=/data/local/tmp/.p4pw_root_lock
++mkdir -m 700 "$lock" 2>/dev/null || :
++[ -d "$lock" ] && [ ! -L "$lock" ] && [ "$(stat -c %u:%a "$lock")" = 0:700 ] || exit 1
++exec 9<"$lock"
++toybox flock -n 9 || exit 1
++
++number() {
++    case "$1" in ''|*[!0-9]*) return 1;; esac
++    [ "$1" -ge 0 ] 2>/dev/null
++}
++
++# The only writable nodes. In particular, IRQ keys must still identify one
++# of the two WLAN queues, even during recovery after a process crash.
++node() {
++    case "$1" in
++        gpu_min) file=$gpu/devfreq/min_freq;;
++        gpu_max) file=$gpu/devfreq/max_freq;;
++        gpu_level) file=$gpu/thermal_pwrlevel;;
++        bus_min) file=/sys/class/devfreq/kgsl-busmon/min_freq;;
++        cpu0_min) file=$cpu/policy0/scaling_min_freq;;
++        cpu0_max) file=$cpu/policy0/scaling_max_freq;;
++        cpu6_min) file=$cpu/policy6/scaling_min_freq;;
++        cpu6_max) file=$cpu/policy6/scaling_max_freq;;
++        rmem_max|busy_poll|busy_read|netdev_budget|netdev_budget_usecs) file=$net/$1;;
++        irq_*)
++            irq=${1#irq_}
++            number "$irq" || return 1
++            case " $wlan " in *" $irq "*) file=/proc/irq/$irq/smp_affinity;; *) return 1;; esac
++            ;;
++        *) return 1;;
++    esac
++}
++
++valid() {
++    case "$1" in
++        irq_*) case "$2" in ''|*[!a-fA-F0-9,]*) return 1;; esac;;
++        *) number "$2" || return 1;;
++    esac
++    [ "${#2}" -le 32 ]
++}
++
++discover() {
++    wlan=
++    matches=$(grep -E '(^|[[:space:],])(pci0_wlan_ce_7|pci0_wlan_grp_dp_0)([[:space:],]|$)' /proc/interrupts)
++    while IFS=: read -r index rest; do
++        set -- $index
++        if [ "$#" = 1 ] && number "$1"; then wlan="$wlan $1"; fi
++    done <<EOF
++$matches
++EOF
++}
++
++# Keep an in-memory journal as well as a root-owned, atomically replaced
++# file. Capture all members before changing a ceiling that can move a floor.
++persist() {
++    if [ -z "$orig" ]; then
++        rm -f "$journal"
++        return
++    fi
++    [ ! -L "$journal" ] && [ ! -d "$journal" ] || return 1
++    tmp=$(mktemp "$journal.XXXXXX") || return 1
++    printf '%s\n' $orig >"$tmp" && mv -f "$tmp" "$journal" || return 1
++    tmp=
++}
++
++read_node() {
++    current=
++    IFS= read -r current <"$file" || [ -n "$current" ]
++}
++
++stage() {
++    node "$1" || return 1
++    [ -r "$file" ] && [ -w "$file" ] || return 0
++    case " $orig " in
++        *" $1="*) ;;
++        *)
++            read_node && valid "$1" "$current" || return 1
++            orig="$orig $1=$current"
++            ;;
++    esac
++    desired="$desired $1=$2"
++}
++
++# Lower floors first, then move ceilings and finally raise floors. This
++# works in both directions, including policy6's 1.4976 GHz stock ceiling.
++write_set() {
++    failed=0
++    for pass in lower limits raise; do
++        for pair in $1; do
++            key=${pair%%=*}
++            value=${pair#*=}
++            case "$key:$pass" in
++                *_min:limits|bus_min:lower) continue;;
++                *_min:*) ;;
++                *:limits) ;;
++                *) continue;;
++            esac
++            node "$key" && read_node || { failed=1; continue; }
++            [ "$current" != "$value" ] || continue
++            case "$key:$value:$current" in irq_*:03:3|irq_*:03:00000003) continue;; esac
++            if [ "$pass" = lower ] && [ "$current" -lt "$value" ]; then continue; fi
++            if ! printf '%s\n' "$value" >"$file"; then failed=1; fi
++        done
++    done
++    [ "$failed" = 0 ]
++}
++
++restore_set() {
++    write_set "$1" || return 1
++    for pair in $1; do
++        node "${pair%%=*}" && read_node &&
++            [ "$current" = "${pair#*=}" ] || return 1
++    done
++}
++
++reconcile() {
++    if [ "$before" != "$orig" ] && ! persist; then
++        orig=$before
++        return 1
++    fi
++    keep=
++    removed=
++    for pair in $orig; do
++        case " $desired " in
++            *" ${pair%%=*}="*) keep="$keep $pair";;
++            *) removed="$removed $pair";;
++        esac
++    done
++    if [ -n "$removed" ]; then
++        restore_set "$removed" || return 1
++        orig=$keep
++        persist || return 1
++    fi
++    # Optional sysctls and managed IRQs may reject a write. Keep their
++    # originals and retry on the next sample, without aborting the stream.
++    write_set "$desired" || partial=1
++}
++
++# Avoid scheduler syscalls and launching Toybox on steady-state ticks.
++# All three eligible comm names are single words, so stat fields 40/41
++# are unambiguous here. Any drift or new worker goes through taskset first.
++already_set() {
++    IFS= read -r line <"$task/stat" || return 1
++    set -- $line
++    [ "${40}" = "$priority" ] && [ "${41}" = 1 ] || return 1
++    while read -r tag allowed rest; do
++        if [ "$tag" = Cpus_allowed_list: ]; then
++            [ "$allowed" = "$cpus" ]
++            return
++        fi
++    done <"$task/status"
++    return 1
++}
++
++# Only the captured XR submitter may be treated as android_main. On swan
++# the Activity event pump and p4pw-openxr are separate threads.
++threads() {
++    next=
++    set +f
++    for task in /proc/"$pid"/task/[0-9]*; do
++        tid=${task##*/}
++        IFS= read -r name <"$task/comm" || continue
++        case "$name" in
++            pws2-udp-rx) priority=18; mask=40; cpus=6;;
++            pyrowave_decode) priority=16; mask=80; cpus=7;;
++            android_main|p4pw-openxr) [ "$tid" = "$xr" ] || continue; priority=20; mask=c0; cpus=6-7;;
++            *) continue;;
++        esac
++        if [ "$1" = 1 ]; then
++            # Never elevate a thread that could still run on cores 2-5.
++            case " $managed " in
++                *" $tid "*) if already_set; then next="$next $tid"; continue; fi;;
++            esac
++            if toybox taskset -p "$mask" "$tid" >/dev/null; then
++                next="$next $tid"
++                [ -d "$task" ] && toybox chrt -R -f -p "$tid" "$priority" || partial=1
++            else
++                partial=1
++                case " $managed " in *" $tid "*) next="$next $tid";; esac
++            fi
++        else
++            case " $managed " in
++                *" $tid "*)
++                    if ! (toybox chrt -o -p "$tid" 0 && toybox taskset -p ff "$tid" >/dev/null); then
++                        [ ! -d "$task" ] || next="$next $tid"
++                    fi
++                    ;;
++            esac
++        fi
++    done
++    set -f
++    managed=$next
++    [ "$1" = 1 ] || [ -z "$managed" ]
++}
++
++latency() {
++    if [ "$1" = 1 ] && [ "$dma" = 0 ] && [ -c /dev/cpu_dma_latency ] && [ -w /dev/cpu_dma_latency ]; then
++        exec 8>/dev/cpu_dma_latency
++        if printf '\000\000\000\000' >&8; then dma=1; else exec 8>&-; fi
++    elif [ "$1" = 0 ] && [ "$dma" = 1 ]; then
++        exec 8>&-
++        dma=0
++    fi
++}
++
++cleanup() {
++    trap - EXIT HUP INT TERM
++    latency 0
++    ok=1
++    if [ -n "$managed" ]; then threads 0 || ok=0; fi
++    if [ -n "$orig" ]; then
++        case "$orig" in *" irq_"*) discover;; esac
++        restore_set "$orig" && rm -f "$journal" || ok=0
++    fi
++    [ -z "$tmp" ] || rm -f "$tmp"
++    if [ "$ok" = 1 ]; then echo RESTORED; else echo RETAINED; fi
++}
++
++read -r pid xr || exit 1
++number "$pid" && number "$xr" && [ -d "/proc/$pid/task/$xr" ] || exit 1
++[ ! -L "$journal" ] || exit 1
++if [ -e "$journal" ]; then
++    [ -f "$journal" ] && [ "$(stat -c %u:%a:%h "$journal")" = 0:600:1 ] || exit 1
++    discover
++    while IFS= read -r pair; do
++        key=${pair%%=*}
++        value=${pair#*=}
++        node "$key" && valid "$key" "$value" || exit 1
++        case " $orig " in *" $key="*) exit 1;; esac
++        orig="$orig $pair"
++    done <"$journal"
++    [ -n "$orig" ] || exit 1
++fi
++trap cleanup EXIT
++trap 'exit 1' HUP INT TERM
++echo READY
++while read -r -t 8 request args; do
++    case "$request" in
++        sample)
++            die=-
++            battery=-
++            freqs=
++            IFS= read -r die </sys/class/thermal/thermal_zone36/temp || die=-
++            IFS= read -r battery </sys/class/thermal/thermal_zone134/temp || battery=-
++            IFS= read -r freqs <"$gpu/gpu_available_frequencies" || :
++            discover
++            printf 'STATE %s %s %s\n%s\nEND\n' "$die" "$battery" "$freqs" "$matches"
++            ;;
++        apply)
++            set -- $args
++            [ "$#" -ge 7 ] || break
++            for arg do number "$arg" || exit 1; done
++            before=$orig
++            desired=
++            partial=0
++            case "$1" in
++                0) ;;
++                3|4|5|6)
++                    stage gpu_level "$1" && stage gpu_max "$2" &&
++                        stage gpu_min "$3" && stage bus_min "$4" || break;;
++                *) break;;
++            esac
++            if [ "$5" = 1 ]; then
++                stage cpu0_max 2899200 && stage cpu0_min 1440000 &&
++                    stage cpu6_max 3398400 && stage cpu6_min 1632000 || break
++            fi
++            rt=$6
++            network=$7
++            shift 7
++            if [ "$network" = 1 ]; then
++                stage rmem_max 67108864 && stage busy_poll 50 && stage busy_read 50 &&
++                    stage netdev_budget 600 && stage netdev_budget_usecs 4000 || break
++                for irq do stage "irq_$irq" 03 || exit 1; done
++            fi
++            reconcile || break
++            if [ "$rt" = 1 ] || [ -n "$managed" ]; then threads "$rt" || break; fi
++            latency "$network"
++            if [ "$partial" = 0 ]; then echo OK; else echo PARTIAL; fi
++            ;;
++        *) break;;
++    esac
++done
+diff --git a/alvr/client_core/src/thread_hints.rs b/alvr/client_core/src/thread_hints.rs
+index a07181b..039f73e 100644
+--- a/alvr/client_core/src/thread_hints.rs
++++ b/alvr/client_core/src/thread_hints.rs
+@@ -53,8 +53,21 @@ pub(crate) fn prioritize_pws2_receiver() {
+     }
+ }
+ 
+-/// Publishes the calling thread for declaration. Does nothing unless requested.
++/// Set comm independently of the optional XR extension. A declaration
++/// label alone never reaches /proc/<pid>/task/<tid>/comm.
+ pub fn publish_current(role: ThreadRole, name: &'static str) {
++    #[cfg(target_os = "android")]
++    {
++        let comm = match role {
++            ThreadRole::RendererWorker if name == "pyrowave_decode" => Some(c"pyrowave_decode"),
++            ThreadRole::ApplicationWorker if name == "pws2-udp-rx" => Some(c"pws2-udp-rx"),
++            _ => None,
++        };
++        if let Some(comm) = comm {
++            // SAFETY: a static NUL-terminated name, at most 15 bytes.
++            unsafe { libc::prctl(libc::PR_SET_NAME, comm.as_ptr(), 0usize, 0usize, 0usize); }
++        }
++    }
+     if requested() {
+         publish(DeclaredThread { role, tid: current_tid(), name });
+     }
+@@ -163,7 +176,7 @@ pub fn soc_caps() -> String {
+ }
+ 
+ #[cfg(target_os = "android")]
+-fn property(name: &std::ffi::CStr) -> String {
++pub(crate) fn property(name: &std::ffi::CStr) -> String {
+     let mut value = [0u8; 92]; // PROP_VALUE_MAX
+     let len = unsafe { libc::__system_property_get(name.as_ptr(), value.as_mut_ptr().cast()) };
+     String::from_utf8_lossy(&value[..len.max(0) as usize]).into_owned()
+diff --git a/alvr/client_core/src/wired_video.rs b/alvr/client_core/src/wired_video.rs
+index f1fa7d2..ce5c70f 100644
+--- a/alvr/client_core/src/wired_video.rs
++++ b/alvr/client_core/src/wired_video.rs
+@@ -364,12 +364,61 @@ mod udp {
+         Some(socket)
+     }
+ 
++    // The socket is bound before StreamReady, normally before su raises
++    // rmem_max. Reapply on the receiver itself when the worker acknowledges
++    // a live net change. No duplicated fd or socket calls on the XR thread.
++    #[cfg(target_os = "android")]
++    #[derive(Default)]
++    struct Pws2Socket {
++        on: bool,
++        restore: [Option<i32>; 2],
++    }
++
++    #[cfg(target_os = "android")]
++    impl Pws2Socket {
++        fn update(&mut self, socket: &UdpSocket, on: bool) {
++            if self.on == on { return; }
++            const SO_BUSY_POLL: libc::c_int = 46;
++            for (index, (option, target)) in [(libc::SO_RCVBUF, 32 << 20), (SO_BUSY_POLL, 50)]
++                .into_iter().enumerate()
++            {
++                let mut previous: libc::c_int = 0;
++                let mut len = std::mem::size_of_val(&previous) as libc::socklen_t;
++                let value = if on {
++                    // Linux getsockopt returns twice the requested SO_RCVBUF
++                    // after clamping. Remember the actual pre-boost request.
++                    let result = unsafe {
++                        libc::getsockopt(socket.as_raw_fd(), libc::SOL_SOCKET, option,
++                            (&mut previous as *mut libc::c_int).cast(), &mut len)
++                    };
++                    if result != 0 || len as usize != std::mem::size_of_val(&previous) { continue; }
++                    self.restore[index] = Some(if option == libc::SO_RCVBUF { previous / 2 } else { previous });
++                    target
++                } else if let Some(original) = self.restore[index].take() {
++                    original
++                } else {
++                    continue;
++                };
++                // SAFETY: the integer and socket are valid throughout the call.
++                // EPERM/ENOPROTOOPT are harmless on builds without busy polling.
++                unsafe {
++                    libc::setsockopt(socket.as_raw_fd(), libc::SOL_SOCKET, option,
++                        (&value as *const libc::c_int).cast(), len);
++                }
++            }
++            self.on = on;
++        }
++    }
++
+     const BATCH: usize = 64;
+ 
+     /// Receives datagrams in batches (one system call for up to 64) until the stream ends.
+     pub fn receive(ctx: &ConnectionContext, socket: UdpSocket) {
+         use crate::thread_hints::{publish_current, ThreadRole};
+-        let mut v2 = (*ctx.dfe_stream.lock()).map(FrameAssemblerV2::new);
++        let stream = *ctx.dfe_stream.lock();
++        let mut v2 = stream.map(FrameAssemblerV2::new);
++        #[cfg(target_os = "android")]
++        let mut tuning = Pws2Socket::default();
+         if v2.is_some() {
+             #[cfg(target_os = "android")]
+             crate::thread_hints::prioritize_pws2_receiver();
+@@ -401,6 +450,10 @@ mod udp {
+         let mut report=Instant::now();
+         let mut malformed = 0u64;
+         while is_streaming(ctx) {
++            #[cfg(target_os = "android")]
++            if stream.is_some() {
++                tuning.update(&socket, crate::pico_root_boost::net_active());
++            }
+             for msg in &mut msgs {
+                 msg.msg_hdr.msg_flags = 0;
+                 msg.msg_len = 0;
+diff --git a/alvr/client_core/src/wired_video/assembler_v2.rs b/alvr/client_core/src/wired_video/assembler_v2.rs
+index 291d242..fcbf0ff 100644
+--- a/alvr/client_core/src/wired_video/assembler_v2.rs
++++ b/alvr/client_core/src/wired_video/assembler_v2.rs
+@@ -3,6 +3,8 @@ use alvr_packets::{
+ };
+ use std::{
+     collections::BTreeMap,
++    ops::{Deref, DerefMut},
++    sync::mpsc::{sync_channel, Receiver, SyncSender},
+     time::{Duration, Instant},
+ };
+ 
+@@ -47,10 +49,58 @@ pub struct Counts {
+     pub expired: u64,
+     pub buffer_drops: u64,
+ }
++// One pool per negotiated stream. Keep at most four idle allocations, each
++// bounded by the negotiated cap. Never wait for a decoder, and never share
++// mutable storage with it. Bytes drops the owner after the last slice/clone.
++const RECYCLE_SLOTS: usize = 4;
++struct FramePool {
++    cap: usize,
++    free: Receiver<Box<[u8]>>,
++    recycle: SyncSender<Box<[u8]>>,
++}
++
++impl FramePool {
++    fn new(cap: usize) -> Self {
++        let (recycle, free) = sync_channel(RECYCLE_SLOTS);
++        Self { cap, free, recycle }
++    }
++
++    fn take(&self, len: usize) -> Option<FrameBuffer> {
++        if len > self.cap {
++            return None;
++        }
++        let data = self.free.try_recv().unwrap_or_else(|_| vec![0; self.cap].into_boxed_slice());
++        Some(FrameBuffer { data, len, recycle: self.recycle.clone() })
++    }
++}
++
++struct FrameBuffer {
++    data: Box<[u8]>,
++    len: usize,
++    recycle: SyncSender<Box<[u8]>>,
++}
++
++impl Deref for FrameBuffer {
++    type Target = [u8];
++    fn deref(&self) -> &[u8] { &self.data[..self.len] }
++}
++impl DerefMut for FrameBuffer {
++    fn deref_mut(&mut self) -> &mut [u8] { &mut self.data[..self.len] }
++}
++impl AsRef<[u8]> for FrameBuffer {
++    fn as_ref(&self) -> &[u8] { self }
++}
++impl Drop for FrameBuffer {
++    fn drop(&mut self) {
++        // Also covers expiry, conflict, bad CRC and a disconnected receiver.
++        let _ = self.recycle.try_send(std::mem::take(&mut self.data));
++    }
++}
++
+ struct Pending {
+     first: Instant,
+     h: Slice,
+-    bytes: Vec<u8>,
++    bytes: FrameBuffer,
+     have: Vec<bool>,
+     left: usize,
+     parity: BTreeMap<u32, Vec<u8>>,
+@@ -76,7 +126,7 @@ impl Pending {
+         }
+     }
+     fn charge(&self) -> usize {
+-        self.bytes.len()
++        self.bytes.data.len()
+             + self.have.len()
+             + self.parity.len() * parity_charge(self.h.stride as usize)
+     }
+@@ -125,6 +175,7 @@ fn streaming_verify_default() -> bool {
+ pub struct FrameAssemblerV2 {
+     stream: StreamV2,
+     byte_limit: usize,
++    pool: FramePool,
+     frames: BTreeMap<u64, Pending>,
+     retired: u64,
+     stream_verify: bool,
+@@ -135,6 +186,7 @@ impl FrameAssemblerV2 {
+         Self {
+             stream,
+             byte_limit: pending_byte_limit(stream),
++            pool: FramePool::new(stream.budget().map_or(0, |b| b.frame_cap())),
+             frames: BTreeMap::new(),
+             retired: 0,
+             stream_verify: streaming_verify_default(),
+@@ -183,7 +235,7 @@ impl FrameAssemblerV2 {
+         }
+         let n = (h.total as usize).div_ceil(h.stride as usize);
+         if !self.frames.contains_key(&h.seq) {
+-            let needed = h.total as usize + n;
++            let needed = self.pool.cap + n;
+             if needed > self.byte_limit {
+                 self.counts.buffer_drops += 1;
+                 return None;
+@@ -204,7 +256,9 @@ impl FrameAssemblerV2 {
+                 Pending {
+                     first: now,
+                     h,
+-                    bytes: vec![0; h.total as usize],
++                    // Only have[] shards may be read. Every range is overwritten
++                    // before marking it present, including the short XOR tail.
++                    bytes: self.pool.take(h.total as usize)?,
+                     have: vec![false; n],
+                     left: n,
+                     parity: BTreeMap::new(),
+@@ -314,7 +368,7 @@ impl FrameAssemblerV2 {
+         self.counts.recovered_frames += (p.recovered > 0) as u64;
+         // Keep the verified allocation. Advancing the view skips the PDF
+         // prefix without shifting the entire codec packet on the UDP thread.
+-        let mut bytes = bytes::Bytes::from(p.bytes);
++        let mut bytes = bytes::Bytes::from_owner(p.bytes);
+         bytes::Buf::advance(&mut bytes, FRAME_META_BYTES);
+         Some(EncodedFrame { meta: m, bytes })
+     }
+@@ -376,6 +430,87 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn pool_is_bounded_and_never_recycles_a_live_decoder_view() {
++        let pool = FramePool::new(512);
++        assert!(pool.take(513).is_none());
++        let mut buf = pool.take(512).unwrap();
++        buf.fill(0xab);
++        let ptr = buf.as_ptr();
++        let bytes = bytes::Bytes::from_owner(buf);
++        let tail = bytes.slice(128..);
++        drop(bytes);
++        let next = pool.take(129).unwrap();
++        assert_ne!(next.as_ptr(), ptr);
++        assert!(tail.iter().all(|b| *b == 0xab));
++        std::thread::spawn(move || drop(tail)).join().unwrap();
++        let recycled = pool.take(64).unwrap();
++        assert_eq!(recycled.as_ptr(), ptr);
++        assert_eq!(recycled.len(), 64);
++        let more: Vec<_> = (0..8).map(|_| pool.take(256).unwrap()).collect();
++        drop(more);
++        assert_eq!(pool.free.try_iter().count(), RECYCLE_SLOTS);
++        drop(pool);
++        drop((recycled, next));
++    }
++
++    #[test]
++    fn poisoned_reuse_after_expiry_overwrites_every_byte_including_xor_tail() {
++        for check in [true, false] {
++            let s = stream(Protection::XorK4);
++            let mut rx = FrameAssemblerV2::new(s);
++            rx.stream_verify = check;
++            let now = Instant::now();
++            let first = packets(&s, &framed_near_cap(&s, 1));
++            rx.push_with_clock(&first[0], now, 4, || now);
++            let pending = rx.frames.get_mut(&1).unwrap();
++            pending.bytes.fill(0xa5);
++            let ptr = pending.bytes.as_ptr();
++            let later = now + DEADLINE;
++            rx.tick(later);
++            assert_eq!(rx.counts.expired, 1);
++
++            let mut frame = framed(2);
++            // Use one critical block and a short final data shard.
++            frame.truncate(FRAME_META_BYTES + 8 + 1208);
++            frame[44..48].copy_from_slice(&1216u32.to_le_bytes());
++            frame[52..55].copy_from_slice(&[1, 0, 0]);
++            frame[60..64].fill(0);
++            let shards = packets(&s, &frame);
++            assert_eq!(shards.len(), 2);
++            // No data at all. Recover the whole short shard from XOR.
++            let mut bad = shards[1].clone();
++            let header = Slice::parse(&bad, &s).unwrap();
++            let mut data = bad[HEADER..].to_vec();
++            data[frame.len()] ^= 1;
++            header.write(&data, &mut bad);
++            let mut reject = FrameAssemblerV2::new(s);
++            assert!(reject.push_with_clock(&bad, later, 4, || later).is_none());
++            assert_eq!(reject.counts.conflicts, 1);
++            let result = rx.push_with_clock(&shards[1], later, 4, || later).unwrap();
++            assert_eq!(result.bytes.as_ptr(), ptr.wrapping_add(FRAME_META_BYTES));
++            assert_eq!(result.bytes, frame[FRAME_META_BYTES..]);
++            assert_eq!(rx.counts.recovered_shards, 1);
++        }
++    }
++
++    #[test]
++    fn fast_sender_payload_with_fresh_crcs_still_fails_receiver_block_checks() {
++        let s = stream(Protection::Off);
++        let mut f = framed(1);
++        f[56..58].fill(0);
++        assert!(alvr_packets::pws2::packet_plan_fast_off(&f, &s).is_some());
++        let mut rx = FrameAssemblerV2::new(s);
++        let t = Instant::now();
++        let mut packet = vec![];
++        assert!(alvr_packets::pws2::visit(&f, &s, &[], |h, payload| {
++            h.write(payload, &mut packet);
++            assert!(rx.push_with_clock(&packet, t, 4, || t).is_none());
++            true
++        }));
++        assert_eq!((rx.counts.complete, rx.counts.bad), (0, 1));
++    }
++
+     #[test]
+     fn verified_codec_payload_reaches_the_decode_slot_in_the_same_allocation() {
+         let stream = stream(Protection::Off);
+diff --git a/alvr/client_openxr/src/lib.rs b/alvr/client_openxr/src/lib.rs
+index f1e3d9d..53d6d41 100644
+--- a/alvr/client_openxr/src/lib.rs
++++ b/alvr/client_openxr/src/lib.rs
+@@ -1151,6 +1151,9 @@ fn run_openxr(platform: Platform, activity: Option<&ActivitySignals>) -> Result<
+                         }
+                     }
+                     ClientCoreEvent::RealTimeConfig(config) => {
++                        if let Some(overlay) = &mut performance_overlay {
++                            overlay.sync_root_mode(config.pico_root_low_latency);
++                        }
+                         if config.passthrough.is_some() && passthrough_layer.is_none() {
+                             passthrough_layer = PassthroughLayer::new(&xr_session, platform).ok();
+                         } else if config.passthrough.is_none() && passthrough_layer.is_some() {
+diff --git a/alvr/client_openxr/src/performance.rs b/alvr/client_openxr/src/performance.rs
+index 40c9e0c..93fba75 100644
+--- a/alvr/client_openxr/src/performance.rs
++++ b/alvr/client_openxr/src/performance.rs
+@@ -129,6 +129,7 @@ struct StreamInfo {
+     bitrate_mbps: Option<u64>,
+     pws2_cap_mbps: Option<u32>,
+     pico_inset: bool,
++    pico_root_low_latency: bool,
+     chroma_444: bool,
+     stream_eye: (u32, u32),
+     render_eye: (u32, u32),
+@@ -304,6 +305,7 @@ impl PerformanceOverlay {
+                 _ => None,
+             },
+             pws2_cap_mbps: n.pws2.map(|s| s.cap_mbps),
++            pico_root_low_latency: v.pyrowave.pico_root_low_latency,
+             pico_inset: n.pws2.is_some_and(|s| s.geometry.inset().is_some()),
+             chroma_444: pyrowave && v.pyrowave.chroma_444,
+             stream_eye: configured(&v.transcoding_view_resolution),
+@@ -342,6 +344,18 @@ impl PerformanceOverlay {
+         set_menu_captures_input(false);
+     }
+ 
++    pub fn sync_root_mode(&mut self, enabled: bool) {
++        if let Some(stream) = &mut self.stream {
++            if stream.pico_root_low_latency != enabled {
++                stream.pico_root_low_latency = enabled;
++                if let Some(menu) = &mut self.menu {
++                    menu.sync_root_mode(enabled);
++                    self.menu_dirty = true;
++                }
++            }
++        }
++    }
++
+     fn open_menu(&mut self, core: &ClientCoreContext) {
+         let Some(stream) = &self.stream else {
+             return;
+@@ -366,7 +380,7 @@ impl PerformanceOverlay {
+             stream.pyrowave,
+         );
+         let menu = if self.swan {
+-            menu.with_pico_inset(stream.pico_inset)
++            menu.with_pico_inset(stream.pico_inset).with_root_mode(stream.pico_root_low_latency)
+         } else {
+             menu
+         };
+@@ -936,6 +950,8 @@ fn settings_status(raw: &str) -> String {
+             let values = values
+                 .replace("Dual-layer inset", "双层注视点")
+                 .replace("Pure single layer", "纯单层")
++                .replace("Root mode on", "Root 极限低延迟模式开启")
++                .replace("Root mode off", "Root 极限低延迟模式关闭")
+                 .replace("bitrate ", "码率 ")
+                 .replace("stream ", "串流 ")
+                 .replace("render ", "游戏渲染 ")
+diff --git a/alvr/client_openxr/src/stream.rs b/alvr/client_openxr/src/stream.rs
+index f532bac..404e52f 100644
+--- a/alvr/client_openxr/src/stream.rs
++++ b/alvr/client_openxr/src/stream.rs
+@@ -46,6 +46,7 @@ use std::{
+ const DECODER_MAX_TIMEOUT_MULTIPLIER: f32 = 0.8;
+ 
+ pub struct ParsedStreamConfig {
++    pub pico_root_low_latency: bool,
+     pub pws2:Option<alvr_packets::pws2::StreamV2>,
+     pub view_resolution: UVec2,
+     pub refresh_rate_hint: f32,
+@@ -68,6 +69,7 @@ pub struct ParsedStreamConfig {
+ impl ParsedStreamConfig {
+     pub fn new(config: &StreamConfig) -> Self {
+         Self {
++            pico_root_low_latency: config.settings.video.pyrowave.pico_root_low_latency,
+             pws2:config.negotiated_config.pws2,
+             view_resolution: config.negotiated_config.view_resolution,
+             refresh_rate_hint: config.negotiated_config.refresh_rate_hint,
+@@ -161,6 +163,8 @@ pub struct StreamContext {
+     /// selecting; the opt-in Quest3 PyroWave pre-wait poll only takes a ready frame.
+     /// Its existing native-buffer lease remains protected until the eye copy is ready.
+     pending_frame: Option<video_decoder::ReadyFrame>,
++    root_boost: alvr_client_core::pico_root_boost::RootBoost,
++    phase_settings: Option<(bool, i64)>,
+     frame_wait_budget: Duration,
+     frame_wait_event: bool,
+     event_wait_stats: [u64; 4], // eligible calls, condvar calls, pending seen, fallback calls
+@@ -452,6 +456,8 @@ impl StreamContext {
+             renderer,
+             decoder: None,
+             pending_frame: None,
++            root_boost: Default::default(),
++            phase_settings: None,
+             frame_wait_budget: frame_wait_budget_property(),
+             frame_wait_event: platform.pyrowave_presentation() && video_decoder::publication_event(
+                 &crate::extra_extensions::perf_settings::system_property("debug.q3pw.frame_wait_event"),
+@@ -477,14 +483,7 @@ impl StreamContext {
+         };
+         alvr_client_core::frame_trace::start(platform.pyrowave_presentation()
+             && crate::extra_extensions::perf_settings::system_property("debug.q3pw.frame_trace") == "1");
+-        alvr_client_core::phase_lock::start(
+-            (platform == Platform::Quest3 || pico_inset)
+-                && crate::extra_extensions::perf_settings::system_property("debug.q3pw.phase_lock") == "1",
+-            pico_inset,
+-            crate::extra_extensions::perf_settings::system_property("debug.q3pw.phase_target_us")
+-                .parse()
+-                .unwrap_or(-1500),
+-        );
++        this.refresh_latency_controls();
+         alvr_client_core::phase_lock::start_gate(
+             (platform == Platform::Quest3)
+                 .then(|| crate::extra_extensions::perf_settings::system_property("debug.q3pw.decode_gate_us"))
+@@ -722,7 +721,37 @@ impl StreamContext {
+         ready
+     }
+ 
++    fn refresh_latency_controls(&mut self) {
++        use crate::extra_extensions::perf_settings::system_property;
++        use alvr_client_core::{phase_lock, pico_root_boost};
++        let swan = self.platform == Platform::PicoSpacePro;
++        if swan {
++            let on = pico_root_boost::requested(
++                self.config.pico_root_low_latency, &system_property("debug.p4pw.root_low_latency"),
++            );
++            if on { self.root_boost.activate(); } else { self.root_boost.deactivate(); }
++        }
++        let pdf2 = swan && self.is_inset_mode();
++        let wait_us = self.frame_wait_budget.as_micros() as u64;
++        let enable = system_property("debug.q3pw.phase_lock");
++        let target = system_property("debug.q3pw.phase_target_us");
++        let settings = if pdf2 {
++            // Only arm automatic correction once the worker confirms root.
++            phase_lock::pdf2_settings(self.root_boost.active(), &enable, &target, wait_us)
++        } else {
++            (self.platform == Platform::Quest3 && enable == "1", target.parse().unwrap_or(-1500))
++        };
++        if self.phase_settings != Some(settings) {
++            self.phase_settings = Some(settings);
++            phase_lock::start(settings.0, pdf2, settings.1, wait_us);
++        }
++    }
++
+     pub fn update_real_time_config(&mut self, config: &RealTimeConfig) {
++        if self.config.pico_root_low_latency != config.pico_root_low_latency {
++            self.config.pico_root_low_latency = config.pico_root_low_latency;
++            self.refresh_latency_controls();
++        }
+         // The server sends this every second, including unchanged values.
+         // An unchanged notification must not stall the GPU or invalidate reuse.
+         if self.is_inset_mode() || self.config.passthrough == config.passthrough { return; }
+@@ -777,7 +806,10 @@ impl StreamContext {
+         let latest_only = self.uses_latest_frame_polling();
+         if self.fresh_last.elapsed() >= Duration::from_secs(1) {
+             self.fresh_last = Instant::now();
+-            self.frame_wait_budget = frame_wait_budget_property();
++            self.frame_wait_budget = latest_wait::selection_wait_budget(frame_wait_budget_property(), frame_interval);
++            if self.platform == Platform::PicoSpacePro {
++                self.refresh_latency_controls();
++            }
+             self.packet_grace_budget = latest_wait::packet_grace(&crate::extra_extensions::perf_settings::system_property("debug.q3pw.packet_grace_us"));
+             if let Some(f) = self.decoder.as_ref().filter(|_| self.fresh_probe)
+                 .and_then(|(_, source)| source.take_freshness())
+@@ -1238,6 +1270,7 @@ fn projection_for_pair<'a>(
+ 
+ impl Drop for StreamContext {
+     fn drop(&mut self) {
++        self.root_boost.deactivate();
+         self.input_thread_running.set(false);
+         if let Some(input) = self.input_thread.take() {
+             input.join().ok();
+diff --git a/alvr/dashboard/src/dashboard/components/settings.rs b/alvr/dashboard/src/dashboard/components/settings.rs
+index dada112..8dc602d 100644
+--- a/alvr/dashboard/src/dashboard/components/settings.rs
++++ b/alvr/dashboard/src/dashboard/components/settings.rs
+@@ -217,6 +217,7 @@ impl SettingsTab {
+                                             &["pyrowave", "wavelet"],
+                                             &["pyrowave", "sharpening"],
+                                             &["pyrowave", "sharpening_location"],
++                                            &["pyrowave", "pico_root_low_latency"],
+                                             &["pyrowave", "pico_dfe"],
+                                             &["pyrowave", "ll_protection"],
+                                         ],
+diff --git a/alvr/dashboard/src/dashboard/zh_cn.rs b/alvr/dashboard/src/dashboard/zh_cn.rs
+index 722029a..f9d0648 100644
+--- a/alvr/dashboard/src/dashboard/zh_cn.rs
++++ b/alvr/dashboard/src/dashboard/zh_cn.rs
+@@ -63,6 +63,7 @@ pub(super) fn label(id: &str, strings: &HashMap<String, String>) -> Option<&'sta
+         "PyroWave" => "PyroWave",
+         "pyrowave" => "PyroWave",
+         "pico_dfe" => "PICO 眼动注视点渲染（仅限可信 Wi-Fi）",
++        "pico_root_low_latency" => "PICO Root 极限低延迟模式（需 Root）",
+         "pico_inset" => "双层注视点渲染 (4:4:4)",
+         "ll_protection" => "抗丢包保护",
+         "Off" => "关闭",
+@@ -618,6 +619,7 @@ pub(super) fn description(id: &str, key: &str, original: &str) -> Option<&'stati
+         ("preferred_codec", "help") => "PyroWave 采用帧内小波编码，由头显 GPU 解码。H.264 使用针对头显调校的 ALVR 硬件编解码。",
+         ("pyrowave", "notice") => "默认使用 4:2:0，开启全色度采样可切换到 4:4:4。两者均保留完整亮度分辨率，画面各处采样均匀。码率需单独设置。",
+         ("pico_dfe", "help") => "PWS2 在私有局域网内获 Android 眼动权限后会自动共享视线。需使用 90 Hz、4:4:4、轻度周边压缩和固定码率（含抗丢包开销的 IP 总上限为 100–4000 Mbps）。修改上限会重新连接。",
++        ("pico_root_low_latency", "help") => "仅适用于已通过 KernelSU/su 授权 Root 的 PICO Space Pro，未授权时安全跳过。适度提高 GPU 和 CPU 频率上限，启用实时线程调度、Wi-Fi 7 低延迟网络设置和唤醒后相位锁定。不会改动系统高温预警或自动关机保护。关闭或停止串流时自动恢复原有硬件设置。可在串流中切换，无需重启。",
+         ("pico_inset", "help") => "开启后使用 90 Hz、4:4:4 双投影，单眼 5120×5120 或 5600×5176。获 Android 眼动权限后在私有局域网内自动共享视线。关闭后回到单层，同时关闭眼动、DFE 和 FFR，超出安全范围的分辨率会还原为 3840×3840。在头显端应用关闭设置会立即停止共享。此操作可能重启 SteamVR。",
+         ("light_foveated_encoding", "help") => "压缩单眼画面边缘，双眼重叠的中心区域保持原分辨率。减少编码像素，重建画面大小不变。Quest 3 需配套客户端，请对比画质和帧间隔。关闭时全帧编码。修改后重启 SteamVR。",
+         ("foveation_profile", "help") => "仅周边压缩开启时生效。PICO DFE 的中心随视线水平和垂直移动。轻度（默认）、均衡、强分别保留 80%、68%、60% 的中心区域，单眼 3840 时约节省 13%、25%、36% 的编码像素。Quest 固定模式使用独立双眼参数。均衡和强尚未完成头显内画质验证。修改后重启 SteamVR。",
+diff --git a/alvr/packets/src/lib.rs b/alvr/packets/src/lib.rs
+index f1fd036..e6ebd2a 100644
+--- a/alvr/packets/src/lib.rs
++++ b/alvr/packets/src/lib.rs
+@@ -525,6 +525,9 @@ pub enum ServerRequest {
+ #[derive(Serialize, Deserialize)]
+ pub struct RealTimeConfig {
+     pub passthrough: Option<PassthroughMode>,
++    // Keep this last. The initial value travels in StreamConfig.settings.video.pyrowave.
++    #[serde(default)]
++    pub pico_root_low_latency: bool,
+ }
+ 
+ /// Small one-second overlay feedback sent through the reserved control channel.
+@@ -560,7 +563,19 @@ pub fn encode_real_time_config(config: &RealTimeConfig) -> Result<ServerControlP
+ }
+ 
+ pub fn decode_real_time_config(buffer: &[u8]) -> Result<RealTimeConfig> {
+-    Ok(bincode::deserialize(buffer)?)
++    // bincode sequences have no field count. serde(default) alone cannot
++    // distinguish the old one-field payload from a truncated trailing bool.
++    match bincode::deserialize(buffer) {
++        Ok(config) => Ok(config),
++        Err(error) => {
++            let mut input = buffer;
++            let passthrough = bincode::deserialize_from(&mut input)?;
++            if !input.is_empty() {
++                return Err(error.into());
++            }
++            Ok(RealTimeConfig { passthrough, pico_root_low_latency: false })
++        }
++    }
+ }
+ 
+ // Per eye view parameters
+@@ -867,3 +882,34 @@ mod beta_telemetry_tests {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod pico_root_tests {
++    use super::*;
++
++    #[test]
++    fn stream_start_and_binary_live_config_round_trip_root_without_changing_passthrough() {
++        let mut session = SessionConfig::default();
++        assert!(!session.to_settings().video.pyrowave.pico_root_low_latency);
++        let negotiated = NegotiatedStreamingConfig {
++            view_resolution: UVec2::new(5600, 5176), refresh_rate_hint: 90.,
++            game_audio_sample_rate: 48000, enable_foveated_encoding: false,
++            use_multimodal_protocol: false, use_full_range: true, encoding_gamma: 1.,
++            enable_hdr: false, wired: false, dfe: Default::default(), pws2: None,
++        };
++        for on in [true, false] {
++            session.session_settings.video.pyrowave.pico_root_low_latency = on;
++            let packet = encode_stream_config(&session, &negotiated).unwrap();
++            let config = decode_stream_config(&packet).unwrap();
++            assert_eq!(config.settings.video.pyrowave.pico_root_low_latency, on);
++            let live = RealTimeConfig { passthrough: None, pico_root_low_latency: on };
++            let ServerControlPacket::ReservedBuffer(data) = encode_real_time_config(&live).unwrap()
++                else { panic!("unexpected live packet") };
++            let decoded = decode_real_time_config(&data).unwrap();
++            assert!(decoded.passthrough.is_none());
++            assert_eq!(decoded.pico_root_low_latency, on);
++        }
++        assert!(!decode_real_time_config(&[0]).unwrap().pico_root_low_latency);
++        assert!(decode_real_time_config(&[0, 2]).is_err());
++    }
++}
+diff --git a/alvr/packets/src/pws2.rs b/alvr/packets/src/pws2.rs
+index 0477297..9f9cc81 100644
+--- a/alvr/packets/src/pws2.rs
++++ b/alvr/packets/src/pws2.rs
+@@ -783,6 +783,35 @@ pub fn critical(frame: &[u8], geometry: impl Into<ProjectionGeometry>, stride: u
+     }
+     (advertised == Some(blocks)).then_some(spans)
+ }
++/// Admission for locally encoded, sequence-first CDF 5/3 4:4:4 only. With
++/// protection off there is no block-dependent charge or critical mask. This
++/// is NOT block validation. Never use it on received frames or for FEC.
++pub fn packet_plan_fast_off(frame: &[u8], stream: &StreamV2) -> Option<usize> {
++    if stream.mode != Protection::Off || frame.len() % 4 != 0
++        || !(MIN_FRAME..=MAX_FRAME).contains(&frame.len())
++    {
++        return None;
++    }
++    let budget = stream.budget()?;
++    let meta = stream.frame_meta(frame, stream.geometry.id())?;
++    let (w, h, _, max_blocks) = coded_frame_block_limits(stream.geometry)?;
++    let header = frame.get(FRAME_META_BYTES..FRAME_META_BYTES + 8)?;
++    let a = u32at(header, 0);
++    let b = u32at(header, 4);
++    let blocks = (b & 0xff_ffff) as usize;
++    // Every nonempty block has a two-word header and at least one
++    // three-byte subheader. The encoded word count is a 12-bit field.
++    let block_bytes = meta.codec_bytes as usize - 8;
++    if a >> 31 != 1 || (a & 0x3fff) + 1 != w || ((a >> 14) & 0x3fff) + 1 != h
++        || (b >> 24) & 7 != 5 || !(1..=max_blocks).contains(&blocks)
++        || block_bytes < blocks * 12 || block_bytes > blocks * (0xfff * 4)
++    {
++        return None;
++    }
++    let wire = frame.len() + frame.len().div_ceil(budget.stride) * budget.overhead;
++    (wire <= budget.wire_per_frame()).then_some(wire)
++}
++
+ /// Validate the frame and charge all data and protection against the exact IP byte limit.
+ pub fn packet_plan(frame: &[u8], stream: &StreamV2) -> Option<(Vec<bool>, usize)> {
+     let b = stream.budget()?;
+@@ -808,7 +837,8 @@ pub fn packet_plan(frame: &[u8], stream: &StreamV2) -> Option<(Vec<bool>, usize)
+ }
+ 
+ /// Produce data first, then stagger copies/parity behind the originals. Pass the critical
+-/// mask from packet_plan. Payloads borrow the frame or a single reusable XOR scratch shard.
++/// mask from packet_plan, or an empty slice for packet_plan_fast_off.
++/// Payloads borrow the frame or a single reusable XOR scratch shard.
+ pub fn visit(
+     frame: &[u8],
+     stream: &StreamV2,
+@@ -821,7 +851,9 @@ pub fn visit(
+     let Some(m) = stream.frame_meta(frame, stream.geometry.id()) else {
+         return false;
+     };
+-    if critical.len() != frame.len().div_ceil(b.stride) {
++    if !(stream.mode == Protection::Off && critical.is_empty())
++        && critical.len() != frame.len().div_ceil(b.stride)
++    {
+         return false;
+     }
+     // MAX_FRAME fits u32. At negotiated strides there are fewer than 4700 shards
+diff --git a/alvr/packets/tests/phase_b.rs b/alvr/packets/tests/phase_b.rs
+index 54ffbe3..85e52ee 100644
+--- a/alvr/packets/tests/phase_b.rs
++++ b/alvr/packets/tests/phase_b.rs
+@@ -471,3 +471,46 @@ fn light_boundary_uses_both_14_bit_axes_and_full_24_bit_block_indices() {
+         assert!(packet_plan(&frame, &s).is_none());
+     }
+ }
++
++#[test]
++fn fast_off_checks_the_envelope_and_sequence_but_does_not_replace_validation() {
++    let s = stream(Protection::Off);
++    let f = framed(1);
++    let strict = packet_plan(&f, &s).unwrap();
++    assert_eq!(packet_plan_fast_off(&f, &s), Some(strict.1));
++    for mode in MODES.into_iter().skip(1) {
++        let protected = StreamV2 { mode, ..s };
++        assert!(packet_plan_fast_off(&f, &protected).is_none());
++        assert!(!visit(&f, &protected, &[], |_, _| panic!("unexpected data")));
++    }
++    for len in [0, 47, 48, 55, 56, f.len() - 1] {
++        assert!(packet_plan_fast_off(&f[..len], &s).is_none());
++    }
++    for (at, bit) in [(0, 1), (8, 1), (12, 1), (44, 1), (48, 1), (50, 1),
++                      (51, 128), (55, 1), (55, 4)] {
++        let mut bad = f.clone();
++        bad[at] ^= bit;
++        assert!(packet_plan_fast_off(&bad, &s).is_none(), "byte {at} mask {bit}");
++    }
++    for fill in [0, 255] {
++        let mut bad = f.clone();
++        bad[52..55].fill(fill);
++        assert!(packet_plan_fast_off(&bad, &s).is_none());
++    }
++    let mut impossible = framed_near_cap(&s, 7);
++    impossible[52..55].copy_from_slice(&[1, 0, 0]);
++    assert!(packet_plan_fast_off(&impossible, &s).is_none());
++    impossible.truncate(64);
++    impossible[44..48].copy_from_slice(&16u32.to_le_bytes());
++    assert!(packet_plan_fast_off(&impossible, &s).is_none());
++    let mut long = f.clone();
++    long.resize(s.budget().unwrap().frame_cap() + 4, 0);
++    let bytes = (long.len() - FRAME_META_BYTES) as u32;
++    long[44..48].copy_from_slice(&bytes.to_le_bytes());
++    assert!(packet_plan_fast_off(&long, &s).is_none());
++    let mut payload = f;
++    payload[56..58].fill(0);
++    assert_eq!(packet_plan_fast_off(&payload, &s), Some(strict.1));
++    assert!(packet_plan(&payload, &s).is_none());
++    assert!(!BlockValidator::new(s.geometry, payload.len()).unwrap().finish(&payload));
++}
+diff --git a/alvr/server_core/src/connection.rs b/alvr/server_core/src/connection.rs
+index 9455e0c..05f269d 100644
+--- a/alvr/server_core/src/connection.rs
++++ b/alvr/server_core/src/connection.rs
+@@ -561,6 +561,11 @@ fn stream_start_settings(session: &SessionConfig) -> serde_json::Map<String, ser
+     ] {
+         map.insert(format!("video.{key}"), value.unwrap_or_default());
+     }
++    // This field is delivered live. Comparing the whole PyroWave object
++    // would disconnect even though the OpenVR driver config never changed.
++    if let Some(serde_json::Value::Object(pyro)) = map.get_mut("video.pyrowave") {
++        pyro.remove("pico_root_low_latency");
++    }
+     if alvr_server_io::openvr_config::pico_windows(&settings) {
+         let e = &video.encoder_config;
+         map.insert("video.encoding_overrides".into(), serde_json::json!((
+@@ -1808,6 +1813,7 @@ fn connection_pipeline(
+ 
+                     RealTimeConfig {
+                         passthrough: settings.video.passthrough.clone().into_option(),
++                        pico_root_low_latency: settings.video.pyrowave.pico_root_low_latency,
+                     }
+                 };
+ 
+@@ -2484,6 +2490,22 @@ mod beta_tests {
+         );
+     }
+ 
++    #[test]
++    fn root_menu_live_toggle_never_changes_the_driver_or_negotiated_settings() {
++        use alvr_session::headset_settings::HeadsetSettingsRequest;
++        let mut manager = alvr_server_io::ServerSessionManager::new(None);
++        let before = stream_start_settings(manager.session());
++        for enabled in [true, false] {
++            let request = HeadsetSettingsRequest {
++                pico_root_low_latency: Some(enabled), ..Default::default()
++            };
++            let ack = apply_headset_settings(&mut manager, &request, &[90.], false);
++            assert!(ack.applied && !ack.reconnect);
++            assert_eq!(manager.settings().video.pyrowave.pico_root_low_latency, enabled);
++            assert_eq!(before, stream_start_settings(manager.session()));
++        }
++    }
++
+     #[test]
+     fn inset_wire_toggle_reconnects_both_directions_and_leaves_static_udp_unwarped() {
+         use alvr_session::headset_settings::HeadsetSettingsRequest;
+diff --git a/alvr/server_core/src/pws2_send.rs b/alvr/server_core/src/pws2_send.rs
+index 7d0324b..365d656 100644
+--- a/alvr/server_core/src/pws2_send.rs
++++ b/alvr/server_core/src/pws2_send.rs
+@@ -1,7 +1,7 @@
+ //! PWS2 frame admission, datagram pacing and nonblocking socket backpressure.
+ use crate::dfe::{ActiveGeometry, QUEUE_DROPS};
+ use alvr_common::{info, warn};
+-use alvr_packets::pws2::{packet_plan, visit, FrameMeta, Slice, StreamV2, HEADER};
++use alvr_packets::pws2::{packet_plan, packet_plan_fast_off, visit, FrameMeta, Slice, StreamV2, HEADER};
+ use std::{
+     io::{self, ErrorKind},
+     sync::{atomic::Ordering, Arc},
+@@ -613,7 +613,14 @@ impl Pws2Sender {
+             self.counters.stale_geometry += 1;
+             return None;
+         }
+-        let Some((critical, wire_bytes)) = packet_plan(frame, &stream) else {
++        // Local Vulkan output only. The receiver still checks both CRCs
++        // and every block. No protected mode may bypass critical().
++        let plan = if stream.mode == alvr_packets::pws2::Protection::Off {
++            packet_plan_fast_off(frame, &stream).map(|wire| (Vec::new(), wire))
++        } else {
++            packet_plan(frame, &stream)
++        };
++        let Some((critical, wire_bytes)) = plan else {
+             self.counters.plan_reject += 1;
+             return None;
+         };
+@@ -1210,6 +1217,30 @@ mod tests {
+         (stream, frame)
+     }
+ 
++    #[test]
++    fn fast_off_pdf2_has_identical_wire_charge_and_datagrams() {
++        let (mut stream, frame) = pdf2_2200();
++        for ipv6 in [false, true] {
++            stream.ipv6 = ipv6;
++            for mtu in [1280, 1500] {
++                stream.mtu = mtu;
++                let (mask, wire) = packet_plan(&frame, &stream).unwrap();
++                assert_eq!(packet_plan_fast_off(&frame, &stream), Some(wire));
++                let emit = |mask: &[bool]| {
++                    let mut all = vec![];
++                    assert!(visit(&frame, &stream, mask, |h, data| {
++                        let mut datagram = vec![];
++                        h.write(data, &mut datagram);
++                        all.push(datagram);
++                        true
++                    }));
++                    all
++                };
++                assert_eq!(emit(&mask), emit(&[]));
++            }
++        }
++    }
++
+     #[test]
+     fn pacing_scale_is_finite_bounded_and_only_applies_to_offload() {
+         let (stream, _) = pdf2_2200();
+diff --git a/alvr/session/src/beta_tests.rs b/alvr/session/src/beta_tests.rs
+index 664e937..ed38dcf 100644
+--- a/alvr/session/src/beta_tests.rs
++++ b/alvr/session/src/beta_tests.rs
+@@ -61,7 +61,7 @@ fn pyrowave_section_exposes_codec_and_explicit_light_controls() {
+     assert_eq!(
+         names(entries, Visibility::Experiment),
+         sorted(&[
+-            "chroma_444","pico_dfe","pico_inset","ll_protection","chroma_roi",
++            "chroma_444","pico_dfe","pico_inset","pico_root_low_latency","ll_protection","chroma_roi",
+             "transport",
+             "wavelet",
+             "decode_path",
+@@ -706,11 +706,13 @@ fn pico_inset_is_opt_in_and_legacy_session_json_loads_without_it() {
+     old.session_settings.video.pyrowave.pico_dfe = true;
+     let mut saved = serde_json::to_value(&old).unwrap();
+     saved["openvr_config"].as_object_mut().unwrap().remove("pico_inset");
++    saved["session_settings"]["video"]["pyrowave"].as_object_mut().unwrap().remove("pico_root_low_latency");
+     saved["session_settings"]["video"]["pyrowave"].as_object_mut().unwrap().remove("pico_inset");
+     let loaded: crate::SessionConfig = serde_json::from_value(saved).unwrap();
+     assert!(!loaded.openvr_config.pico_inset);
+     assert!(loaded.to_settings().video.pyrowave.pico_dfe);
+     assert!(!loaded.to_settings().video.pyrowave.pico_inset);
++    assert!(!loaded.to_settings().video.pyrowave.pico_root_low_latency);
+     let options = streaming_profiles();
+     let inset = options.iter().find(|p| p.name == PICO_WIFI_INSET).unwrap();
+     assert!(!inset.menu.as_ref().unwrap().usb_only);
+diff --git a/alvr/session/src/headset_settings.rs b/alvr/session/src/headset_settings.rs
+index 42088ba..d988d86 100644
+--- a/alvr/session/src/headset_settings.rs
++++ b/alvr/session/src/headset_settings.rs
+@@ -37,6 +37,8 @@ pub struct HeadsetSettingsRequest {
+     /// Standalone projection change. None must not clear legacy DFE on other edits.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub pico_inset: Option<bool>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub pico_root_low_latency: Option<bool>,
+ }
+ 
+ #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+@@ -155,6 +157,16 @@ pub fn plan(
+         return Ok(plan);
+     }
+ 
++    if let Some(enabled) = request.pico_root_low_latency {
++        if request.pico_inset.is_some() {
++            return Err("Apply Dual-layer inset separately from individual edits.".into());
++        }
++        if video.pyrowave.pico_root_low_latency != enabled {
++            plan.assignments.push(("video.pyrowave.pico_root_low_latency".into(), enabled.into()));
++            plan.changes.push(if enabled { "Root mode on" } else { "Root mode off" }.into());
++        }
++    }
++
+     if let Some(enabled) = request.pico_inset {
+         if request.bitrate_mbps.is_some() || request.refresh_hz.is_some()
+             || request.stream_percent.is_some() || request.render_percent.is_some()
+@@ -420,12 +432,13 @@ mod tests {
+             render_percent: Some(150),
+             profile: None,
+             pico_inset: None,
++            pico_root_low_latency: Some(true),
+         };
+         let p = plan(&request, &settings(), &[90.0, 120.0], true).unwrap();
+         let s = apply(&p.assignments);
+         assert!(matches!(s.video.bitrate.mode, BitrateMode::ConstantMbps(600)));
+         assert_eq!(s.video.preferred_fps, 90.0);
+-        assert!(s.video.pyrowave.chroma_444);
++        assert!(s.video.pyrowave.chroma_444 && s.video.pyrowave.pico_root_low_latency);
+         assert!(size_matches(&s.video.transcoding_view_resolution, panel_percent_size(80)));
+         assert!(size_matches(&s.video.emulated_headset_view_resolution, panel_percent_size(150)));
+         // Applying the same request again changes nothing
+diff --git a/alvr/session/src/lib.rs b/alvr/session/src/lib.rs
+index 27fa398..ae777f3 100644
+--- a/alvr/session/src/lib.rs
++++ b/alvr/session/src/lib.rs
+@@ -175,12 +175,13 @@ pub struct SessionConfig {
+ }
+ 
+ // SettingsSchema generates SessionSettings without copying field attributes.
+-// Treat a pre-Inset saved document as explicit 'off', without rewriting any
++// Treat absent Inset and Root settings as off, without rewriting any
+ // other field or requiring all callers to use the schema extrapolation path.
+ fn deserialize_session_settings<'de, D: serde::Deserializer<'de>>(d: D) -> Result<SessionSettings, D::Error> {
+     let mut saved = json::Value::deserialize(d)?;
+     if let Some(pyrowave) = saved.get_mut("video").and_then(|v| v.get_mut("pyrowave")).and_then(json::Value::as_object_mut) {
+         pyrowave.entry("pico_inset").or_insert(json::Value::Bool(false));
++        pyrowave.entry("pico_root_low_latency").or_insert(json::Value::Bool(false));
+     }
+     json::from_value(saved).map_err(serde::de::Error::custom)
+ }
+diff --git a/alvr/session/src/settings.rs b/alvr/session/src/settings.rs
+index 5ca7f84..21c1ef6 100644
+--- a/alvr/session/src/settings.rs
++++ b/alvr/session/src/settings.rs
+@@ -689,6 +689,12 @@ pub struct PyroWaveConfig {
+     ))]
+     pub pico_inset: bool,
+     #[serde(default)]
++    #[schema(flag = "real-time", strings(
++        display_name = "PICO Root Low-Latency Mode (requires root)",
++        help = "Requires KernelSU/su on PICO Space Pro. Skipped without root. Raises GPU and CPU limits, enables real-time scheduling, Wi-Fi 7 tuning and post-wake PDF2 phase lock. Leaves system heat warnings and automatic shutdown intact. Restores previous hardware settings when disabled or streaming stops."
++    ))]
++    pub pico_root_low_latency: bool,
++    #[serde(default)]
+     #[schema(flag = "steamvr-restart")]
+     pub ll_protection: LlProtection,
+     #[serde(default)]
+@@ -2020,6 +2026,7 @@ pub fn session_settings_default() -> SettingsDefault {
+                 light_foveated_encoding: false,
+                 pico_dfe: false,
+                 pico_inset: false,
++                pico_root_low_latency: false,
+                 ll_protection: LlProtectionDefault {variant: LlProtectionDefaultVariant::Off},
+                 chroma_roi: false,
+                 foveation_profile: PyroWaveFoveationProfileDefault {
