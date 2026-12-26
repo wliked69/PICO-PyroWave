@@ -65,6 +65,10 @@ pyroclient *pyroclient_create_prioritized(uint32_t width, uint32_t height, int c
 // Returns 1 when the current frame is complete and ready to decode, 0 otherwise, <0 on error.
 int pyroclient_push_packet(pyroclient *c, const void *data, size_t size);
 
+// PICO build only. Requires validated layout-1 PDF2 crop metadata and one
+// complete frame. Caller must clear first and drain any prior submission.
+int pyroclient_push_pdf2(pyroclient *c, const void *data, size_t size);
+
 // Whether a decode would produce a complete frame (allow_partial=0) or any frame at all (1).
 int pyroclient_is_ready(pyroclient *c, int allow_partial);
 

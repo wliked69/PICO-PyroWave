@@ -3,6 +3,293 @@
 Prepared October 4, 2026, with dated updates below. Read [AGENTS.md](../AGENTS.md) first.
 Machine-specific state, raw captures, signing material and rollback snapshots stay outside this repo.
 
+## December 26, 2026 — Space Pro PDF2 without root, based on 23b9c8c2d1aa
+
+This entry supersedes the earlier PDF2 defaults below. Only the `P4PW_PICO=1`
+recipe applies `pico-pdf2-nonroot-alvr.patch` and `pico-pdf2-nonroot-pyrowave.patch`.
+The existing `pico_root_low_latency` option is unchanged and off. All device work
+used an unprivileged shell on an idle B3110/swan. No app install, deployment,
+live VR session, system property write or driver change. No change to 2200 Mbit/s,
+90 Hz, 5600×5176 virtual per eye, 4928×4160 PDF2, 320 px guard, full-range 4:4:4,
+CDF 5/3 mode 7, quantization, color conversion, filtering, sharpening or controllers.
+
+### Decoder gate on the headset
+
+Two distinct, dense, synthetic RX chart frames carried 2,643,620 and 2,643,568
+codec bytes. The first carried 10,391 blocks. The benchmark used the same input
+each frame within a timing arm. Android arm64 Release, FP32 math enabled, LOW
+graphics/compute family 0, headset asleep on AC, battery 100%, 27–28 °C battery
+reading, thermal status 0. The driver reports Adreno 840. Neither GPU nor memory
+clock was readable from this shell. Timings vary between performance states.
+No fixed MHz, in-game throughput or optical latency can be inferred.
+
+Build `decoder_ab` with each library's own headers. Use `AB_CHROMA=444 AB_WAVELET=53
+AB_STAGES=1 PYROWAVE_V2_LEVEL_TIMES=2 AB_WARM=350 AB_FRAMES=900` and
+`decoder_ab pdf2 frame.wave write reference.bin` on the full decoder, then
+`decoder_ab pdf2 frame.wave check reference.bin` on each build. This runs a
+separate readback before timing. `AB_INTERLEAVE=1` compares full and PDF2 in
+one candidate process. `AB_FULL=1` forces the ordinary path. The stage probe
+serializes the per-component dispatches. All tables use milliseconds. GPU, CPU
+push, command record and wall are arm medians unless labeled otherwise. Wall
+runs from clear through the completed Vulkan fence. Stage intervals are means
+and need not sum to the median. The original library lacks an upload interval.
+
+| Build and arm | GPU | GPU p90 | Push | Record | Wall | Upload | Dequant | iDWT | L0 | L1 | L2 | L3 | L4 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Original first screen, 100 | 7.4766 | 7.5208 | 2.2144 | 1.4544 | 12.1298 | — | 2.286 | 4.998 | 3.178 | 1.304 | .336 | .117 | .061 |
+| Original A1 | 6.3650 | 6.3803 | 2.1277 | 1.4626 | 10.7097 | — | 2.089 | 4.136 | 2.703 | 1.032 | .272 | .085 | .043 |
+| Candidate B1 | 4.1493 | 4.4208 | 1.2409 | .9253 | 7.1969 | .015 | 1.360 | 2.898 | 1.715 | .777 | .273 | .087 | .044 |
+| Candidate B2 | 4.2533 | 4.5939 | 1.2541 | .9322 | 7.3869 | .016 | 1.369 | 2.987 | 1.768 | .807 | .278 | .089 | .045 |
+| Original A2 | 6.5315 | 6.5515 | 2.1475 | 1.4234 | 10.8616 | — | 2.125 | 4.285 | 2.793 | 1.071 | .282 | .091 | .047 |
+| Same binary full A1 | 6.2295 | 6.3355 | 2.1234 | 1.4243 | 10.5970 | .108 | 2.092 | 4.054 | 2.652 | 1.007 | .269 | .084 | .042 |
+| Same binary PDF2 B1 | 4.1364 | 4.1450 | 1.2361 | .9434 | 7.0815 | .014 | 1.346 | 2.775 | 1.646 | .737 | .267 | .083 | .041 |
+| Same binary PDF2 B2 | 4.1363 | 4.1445 | 1.2472 | .9678 | 7.1440 | .014 | 1.345 | 2.775 | 1.646 | .737 | .267 | .083 | .041 |
+| Same binary full A2 | 6.2262 | 6.2359 | 2.1164 | 1.4415 | 10.5505 | .106 | 2.086 | 4.032 | 2.638 | 1.002 | .267 | .083 | .041 |
+
+The independent library ABBA averages of arm medians were 6.44825 → 4.20130 GPU
+(−34.85%) and 10.78565 → 7.29190 wall (−32.39%). The paired same-process
+result was 6.22785 → 4.13635 GPU (−33.58%), 10.57375 → 7.11275 wall.
+With stage recording off, 360 warm + 950 measured per arm in one process,
+GPU was 6.1672 / 4.0694 / 4.0694 / 6.1592, wall 10.4284 / 6.8841 / 6.9080 /
+10.3479. Another short run on the second chart gave 7.3156 / 4.1779 /
+4.1704 / 6.1596 GPU, illustrating why the initial screen is a poor control.
+
+#### What the decoder skips
+
+* The client selects the new push only for swan, mode 7, the matching format
+  and validated PDF2 crop metadata. A same-sized non-inset stream stays full.
+  One complete frame is indexed in place with sequence, block count, bounds,
+  duplicate and length checks. One copy goes to a reusable 4 MiB
+  `LinkedDeviceHost` SSBO and the mapping is flushed before submit. The small
+  offset/flag table still uses staging. Unsupported features, sizes or mapping
+  fall back to ordinary push. Block statistics are optional. Contiguous bands
+  batch into 15 dispatches instead of 48. `debug.q3pw.dequant_batch=0`
+  overrides this at decoder creation.
+* Layout 1 has 2304² tiles at (0,0) and (2624,0) and 1536² tiles at
+  (0,2624) and (1856,2624). The 5,165,056 other atlas pixels (25.195%) are
+  undefined on output. The renderer clamps to a tile before addressing a
+  packed texel. L0 skips 4×4 blocks outside those tiles. In either dimension
+  the four reconstructed samples starting at 2i consume LL[i..i+2].
+  Only the odd sample on the far edge needs the next LL value. Extend L1
+  by one sample right and down, round out to 4×4 and clip at the atlas edge.
+  Negative offsets belong to detail bands. There is no left/top LL apron.
+* For chroma L0/L1, take the union of present HL/LH/HH 32² blocks, including
+  coded zeros. A one-block halo covers every 5/3 detail fetch. Outside it,
+  interpolate LL vertically then horizontally with the original half rounding
+  points. A second halo retains zero writes available to the outermost full
+  synthesis reads. Conservative row wrap can only keep extra work.
+* Both frames matched on all **15,335,424 active pixels per frame**. Packed
+  Y/Cb/Cr and the CPU RGB8 reference conversion from `pico_inset.glsl` each
+  gave 0 differences in 46,006,272 samples, maximum 0 LSB, PSNR +∞. These are
+  comparisons to the full decoder. The separate EGL gate below reads AHBs.
+
+#### Isolated experiments
+
+Each row shows A/B/B/A GPU medians with its own setup. Compare within a row.
+Short runs screened individual choices and several changed speed tier. The
+long runs above decide the combined result.
+
+| A → B | Frames per arm | A1 | B1 | B2 | A2 | Decision |
+|---|---:|---:|---:|---:|---:|---|
+| Staged separate → batch | 100 | 7.4631 | 6.6640 | 7.4058 | 7.4746 | Record 1.4054 / 1.2919 / 1.2510 / 1.5780 |
+| Staged linear → SSBO, batch | 100 | 6.6699 | 7.3660 | 7.3949 | 6.6533 | No global switch |
+| Staged linear → texel buffer, batch | 100 | 6.4762 | 7.3619 | 7.3890 | 6.6436 | `NO_LINEAR_TEX` alone selects mode 1 |
+| Direct full → L0/L1 tile skip | 160 | 6.1042 | 5.6764 | 5.6876 | 6.3287 | Keep |
+| Tile skip staged → mapped bulk | 100 | 6.6708 | 5.5277 | 5.6824 | 6.6702 | Keep, wall 11.0194 / 8.3767 / 8.3666 / 11.1531 |
+| Mapped → sparse chroma | 180 | 5.2601 | 4.1974 | 4.1405 | 5.2666 | Keep |
+| Sparse → aligned 32-bit payload reads | 180 | 4.1482 | 4.1383 | 4.1385 | 4.1214 | Neutral, reject |
+| FP32 → FP16, direct cropped | 130 | 5.6899 | 5.4969 | 5.3435 | 5.5032 | Reject on RGB error |
+| 8×8 → 16×8, direct cropped | 160 | 6.4716 | 5.4934 | 5.6667 | 5.3754 | Unstable control, retain 8×8 |
+| Sparse LOW family 0 → LOW compute family 1 | 160 | 4.5839 | 4.7061 | 4.7016 | 4.5786 | Slower, LPAC off |
+| Sparse mapped mode 1 → mode 0 | 160 | 4.5855 | 4.5871 | 4.5812 | 5.4430 | Comparable, mode 0 avoids texel views |
+| Linked → cached host memory | 160 | 4.5830 | 5.4417 | 4.5812 | 5.4240 | Mixed, retain linked |
+| Sparse separate → batch | 160 | 5.5085 | 5.4421 | 4.5837 | 4.4656 | Keep for record 1.0387 / .9513 / .8828 / 1.0704 |
+
+The pinned shader set includes FP16. A temporary build permitted precision 0
+for mode 7 and timed it even after the parity failure. Y/Cb/Cr differed in
+1,158,747 samples, maximum 1, PSNR 64.11909 dB. RGB8 differed in 2,106,493,
+maximum **3**, PSNR 58.87146 dB. Production stays FP32.
+
+Vulkan 1.4 reported subgroup min/default/max 64/64/64, 32 KiB shared memory,
+FP16 and 8-bit storage. 16×8 is two subgroups. Families 0–3 reported
+flags/count/timestamp bits 0x19f/4/48, 0x6/1/48, 0x8/1/48 and 0x400/1/0.
+LOW was available on all four. The device listed these `VK_QCOM_` suffixes
+in the standalone probe.
+
+```text
+render_pass_store_ops render_pass_shader_resolve ycbcr_degamma
+fragment_density_map_offset multiview_per_view_viewports tile_shading
+filter_cubic_weights rotated_copy_commands tile_memory_heap tile_properties
+render_pass_transform multiview_per_view_render_areas image_processing image_processing2
+```
+
+### Ready fences, display controls and GLES
+
+`ready_fence_gpu_test a.wave b.wave --pdf2` on this driver exported Vulkan
+SYNC_FD, imported it with EGL_ANDROID_native_fence_sync and enqueued
+`eglWaitSyncKHR`. All 12 alternating reads were initially unsignaled, had
+different prior slot content, and matched the synchronous reference across
+the active packed bytes. All 12 duplicate submissions were rejected. Two
+protected slots stayed untouched and teardown drained a pending decode.
+In the final repeat, open descriptors were 22 (2 sync) at both readback
+checkpoints and all four early endpoints, 23 (3 sync) at all four synchronous
+endpoints. DMA descriptors fell from 12 to 0 at teardown, leaving 9 total
+with the EGL context still alive. No growth observed at equivalent checkpoints.
+
+| Final repeat, synchronous / early / early / synchronous | A1 | B1 | B2 | A2 |
+|---|---:|---:|---:|---:|
+| Run 1, CPU through return or queued EGL wait | 7.7764 | 1.1032 | 1.1643 | 6.5750 |
+| Run 1, verified completion | 7.7769 | 6.4813 | 6.4980 | 6.5755 |
+| Run 2, CPU through return or queued EGL wait | 6.1608 | 1.2505 | 1.0219 | 6.1320 |
+| Run 2, verified completion | 6.1615 | 6.3697 | 6.0779 | 6.1328 |
+
+Each arm had 20 warm and 80 timed submits, with packet push, rendering and
+readback outside this interval. The earlier return allows the consumer to
+queue work. The producer still drains before touching the next packet,
+command or mapped buffer. Do not subtract these times from live latency.
+
+* Single-worker swan PDF2 defaults to guarded early publication with LOW,
+  export support and layout 7. `debug.q3pw.ready_fd=0` disables it at creation,
+  `debug.q3pw.ready_fd_active=0` disables it live. Export failure drains
+  synchronously. The renderer checks the owned FD before `render_inset` and
+  rejects the read on wait failure. Asynchronous eye copy remains enabled.
+  Poll the previous GLES copy fence before taking another lease. The producer
+  snapshots pending and leased AHBs under one lock and writes neither.
+  Hold, release-FD and speculative prerecord paths stay out of this mode.
+* Phase feedback defaults to **+1500 µs** after wake on swan PDF2, independent
+  of the legacy toggle. `debug.q3pw.phase_lock=0` disables it.
+  `debug.q3pw.phase_target_us` accepts −2000…+3000 with the standard 4000 µs
+  wait. This leaves ≥1000 µs. Shorter waits keep the earlier 1500 µs reserve
+  and clamp the target. The 30 contiguous publications, 90 Hz period check,
+  cluster threshold, deadband and 250 µs step limit remain. Sample only after
+  verified completion, even if GLES already has the FD.
+
+#### Offscreen dual-eye shader check
+
+An unprivileged EGL pbuffer harness used the real mode-7 AHB, external sampler,
+direct-eye vertex and fragment sources, four sRGB8_ALPHA8 FBOs, 1536² background
+and 2304² inset per eye, 64 px feather and EXT elapsed-time queries. Each
+sample covers four draws, with a finish before the next sample. There is no
+XR runtime or concurrent compositor in this test. Its absolute values are
+not interchangeable with the owner's live `gles_dual_gpu`.
+
+* A blanket mediump experiment changed 3,560,971 RGB bytes (peak 1, PSNR
+  59.24329 dB) and 17,448 alpha bytes. Reject it. A 650-sample/arm screen
+  gave 4.16505 / 4.33578 / 4.33333 / 4.67312 GPU.
+* Identity coordinates alone gave 4.67260 / 4.16818 / 4.18448 / 4.66990.
+  Folding the three fixed color controls as well gave 4.16479 / 4.18245 /
+  4.19234 / 4.67401. With drift this large, alternate adjacent draws and
+  reverse the order. On the first chart the coordinate-only prototype
+  then measured 4.66807 → 4.15854 and 4.66875 → 4.16781. The combined
+  prototype measured 4.16521 → 3.35989 and 4.16359 → 3.35828.
+* The final packed specialization requires exact 1:1 background size, sRGB
+  target and correction, full range, gamma 1.0. Each draw has a zero-origin
+  viewport equal to the tile. Truncating the half-integer fragment center
+  gives the same in-bounds texel. Keep the Y flip, three plane fetches, matrix,
+  transfer, precision, feather and premultiplication. Other paths retain the
+  original scaling and uniforms. All required uniforms linked on this driver.
+
+| Final source vs original, 300 warm then 800 per variant per row | Original GPU p50 / p90 | Specialized GPU p50 / p90 |
+|---|---:|---:|
+| First chart, repeated ABBA | 4.16568 / 4.67479 | 3.35995 / 4.21656 |
+| First chart, repeated BAAB | 4.16495 / 4.16594 | 3.35922 / 3.36036 |
+| Second chart, repeated ABBA | 4.67276 / 4.68031 | 4.20182 / 4.26339 |
+| Second chart, repeated BAAB | 4.16526 / 4.17630 | 3.35953 / 3.66984 |
+
+Readback of the actual GLES outputs for both charts, including the fallback
+shader, matched the original on 46,006,272 RGB bytes and 15,335,424 alpha
+bytes each, 0 differing, maximum 0, RGB PSNR +∞.
+
+### RX 9070 XT producer fence
+
+The PDF2 path in `FrameRender` draws directly into the three shared R8 planes.
+No separate staging copy or second color conversion was available to remove.
+The CPU event interval includes earlier queued D3D work, signal, flush and
+wakeup. GPU pass durations alone cannot identify the source of the owner's
+3.03–3.47 ms live wait. Offscreen testing did not reproduce that load.
+
+For RX 9070 XT, matching 4928×4160 4:4:4 CDF 5/3 and a PDF2 prefix, import a
+shared D3D11 fence as a Vulkan D3D12_FENCE_BIT timeline. Put its value only
+on acquire. Vulkan recording and submission can overlap the producer. Still
+register and check the event, completion value, bounded timeout and device
+removal after submit, before readback, including on encode failure. The release
+operation never signals this timeline. `ALVR_P4PW_GPU_SYNC=0` or unavailable
+interop retains CPU-event ordering. The logged `fence` now ends at signal/flush
+in the overlapping path. The residual event wait moves into `gpu`. Compare
+wall time, not the change in the first counter alone.
+
+An instrumented offscreen D3D11/Vulkan probe requested high compute priority
+on the matched RX. 5600×5176 per eye procedural source, 90 Hz pacing, cap
+2,643,696 bytes, 2,643,620 codec bytes. 20 warm + 112 measured each arm.
+A = CPU event, B = shared timeline. The final frame in each arm decoded to
+the same YUV bytes (SHA-256 prefix `77549338f5287463`). Packet order varied.
+Signal → packet includes waiting for both APIs and packetization. Atlas → packet
+starts before the D3D draw. Neither includes network send.
+
+| Arm | Atlas GPU | Pre-submit fence | Submit | D3D checked from signal | Post-check wait | Encode GPU | Packet | Signal → packet p50 / p95 | Atlas → packet p50 / p95 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| A1 | .6504 | .7565 | .1753 | .9388 | 1.4506 | 1.1667 | .2755 | 2.6971 / 2.9335 | 2.7972 / 3.0455 |
+| B1 | .6412 | .0168 | .1484 | .7650 | 1.4457 | 1.1614 | .2528 | 2.4918 / 2.6829 | 2.5987 / 2.8262 |
+| B2 | .6473 | .0168 | .1445 | .7620 | 1.4417 | 1.1629 | .2206 | 2.4364 / 2.8245 | 2.5316 / 2.9256 |
+| A2 | .6429 | .7701 | .1778 | .9512 | 1.4485 | 1.1637 | .2963 | 2.7241 / 3.0091 | 2.8190 / 3.1728 |
+| B3 | .6488 | .0171 | .1553 | .7681 | 1.4409 | 1.1606 | .2528 | 2.4693 / 2.8780 | 2.5668 / 2.9902 |
+| A3 | .6500 | .7656 | .1638 | .9297 | 1.4480 | 1.1651 | .2495 | 2.6608 / 2.9192 | 2.7772 / 3.0203 |
+| A4 | .6427 | .7841 | .1584 | .9451 | 1.4288 | 1.1496 | .2463 | 2.6535 / 3.7531 | 2.7508 / 3.8552 |
+| B4 | .6395 | .0172 | .1864 | .7672 | 1.4522 | 1.1355 | .3328 | 2.5547 / 3.0262 | 2.6607 / 3.1287 |
+
+| Pooled samples, 448 per mode | CPU event p50 / p95 | Timeline p50 / p95 |
+|---|---:|---:|
+| Atlas GPU | .64644 / .68320 | .64518 / .68180 |
+| Pre-submit fence | .76600 / .99610 | .01700 / .02740 |
+| Submit | .17045 / .22450 | .15850 / .24710 |
+| Signal through submit and D3D check | .93835 / 1.19160 | .76525 / .98320 |
+| Remaining wait through readback | 1.44570 / 1.50770 | 1.44395 / 1.54680 |
+| Encode GPU | 1.16374 / 1.20680 | 1.15982 / 1.19576 |
+| Packetize | .26925 / .39590 | .28070 / .38890 |
+| Signal → packet | 2.68155 / 2.97220 | 2.49960 / 2.84610 |
+| Atlas → packet | 2.78480 / 3.12900 | 2.60345 / 2.94250 |
+
+Keep the timeline. The tables use the final rebuilt DLL. Median signal-to-packet
+saved .18195 ms (6.79%), with .18135 ms saved from the start of the atlas draw.
+An earlier run with the previous DLL and the same encoder code gave signal-to-packet
+medians 3.1539 / 2.7051 / 2.6258 / 2.8150 and 2.5826 / 2.8592 / 2.8327 / 2.7003
+in the same arm order, pooled 2.90720 → 2.66295 (−.24425 ms). A separate
+normal-priority ABBA removing the pre-signal flush gave atlas-to-packet
+2.9129 / 2.8984 / 2.9449 / 2.9569 and fence .7709 / .8701 / .8759 / .7717.
+No convincing wall benefit. Keep the existing flush points.
+
+### Verification and next measurements
+
+* Regenerated `shaders/slangmosh.hpp` and `shaders/quest3-manifest.json` using
+  the pinned Granite slangmosh workflow (`--namespace PyroWave -O --strip`).
+  `check_shader_manifest.py` passed on both the benchmark and reconstructed
+  PyroWave sources. Both patches pass `git apply --check --binary --whitespace=error`.
+  All eight ALVR and nine PyroWave files matched the reconstruction byte for byte.
+* Rebuilt the Windows PyroWave DLL. `tools/pico/roi_probe.py --inset --frames 6`
+  passed 7/7 on the RX with layout 7, including PWS2 replay. The four isolated
+  tiles had 0 changes in 15,925,248 / 15,925,248 / 7,077,888 / 7,077,888
+  samples, maximum 0. Repeating with the timeline acquisition in a private
+  instrumented probe also passed 7/7 with 0 differences. The normal command
+  uses CPU-event ordering. The guard suite includes reduced-rate test vectors.
+  The final timing probe DLL matched the rebuilt Release DLL byte for byte.
+* `python -m pytest tests -q` passed 318 tests and 126 subtests.
+  `build_pico.py verify` passed. `build_pico.py test` passed native controller
+  and downsample checks and 380 Rust tests across 14 packages, 0 failures,
+  2 existing ignored helpers (`child_handle_probe` and `report_from_a_recorded_cell`).
+* Locked offline `cargo check --target aarch64-linux-android -p alvr_client_openxr
+  -p alvr_client_core` passed with 0 warnings and 0 errors, including graphics.
+  Windows `alvr_server_openvr` check with PyroWave enabled passed. No APK build,
+  signing, commit or installation. Removed all 17 temporary device entries and
+  verified that the dedicated directory was absent.
+* Keep LOW and SUSTAINED_HIGH. An isolated XR BOOST comparison requires an
+  active OpenXR session. It was not run. When a deployment and live session
+  are authorized, compare ready FD, phase and GPU sync individually. Capture
+  `Q3PW_FRESH` taken/superseded/empty, true fence completion, eye GPU time,
+  effective period, 30-frame lock rate, clocks and thermals at the unchanged
+  profile. Check whether an early lease defers the compositor. The offscreen
+  gains do not establish 90/90 fresh display, sustained performance, visual
+  quality in the headset, or an optical motion-to-photon reduction.
+
 ## December 26, 2026 — PICO Space Pro live Root mode and PWS2 latency
 
 `pico-root-low-latency-alvr.patch` follows streaming verification in the PICO recipe.

@@ -3,6 +3,13 @@
 // three AHB slots. Compare against synchronous decode; not an FPS/optical test.
 #include "pyroclient.h"
 #include "gpu_readback_android.h"
+#include <GLES3/gl3.h>
+#include <vulkan/vulkan.h>
+#include "pyrowave.h"
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <dirent.h>
 #include <android/hardware_buffer.h>
 #include <cmath>
 #include <cstdio>
@@ -27,20 +34,49 @@ struct Image {
     AHardwareBuffer *buffer;
     ~Image() {destroy(display,image); AHardwareBuffer_release(buffer);}
 };
+static int open_fds() {
+    DIR *d = opendir("/proc/self/fd");
+    if (!d) return -1;
+    int n=0, fences=0, buffers=0;
+    while (dirent *entry = readdir(d)) {
+        if (entry->d_name[0]=='.' || atoi(entry->d_name)==dirfd(d)) continue;
+        char name[256]={};
+        ++n;
+        if (readlinkat(dirfd(d),entry->d_name,name,sizeof(name)-1)<0) continue;
+        if (strstr(name,"sync_file")) ++fences;
+        if (strstr(name,"dmabuf") || strstr(name,"dma_buf")) ++buffers;
+    }
+    closedir(d);
+    printf("FD_COUNT total=%d sync=%d dma=%d\n",n,fences,buffers);
+    return n;
+}
+
 int main(int argc,char **argv) {
-    if (argc!=3) {fprintf(stderr,"usage: %s A.wave B.wave (Haar/compute, debug.q3pw.ready_fd=1)\n",argv[0]);return 2;}
+    const bool pdf2 = argc == 4 && !strcmp(argv[3], "--pdf2");
+    if (argc!=3 && !pdf2) {fprintf(stderr,"usage: %s A.wave B.wave [--pdf2]\n",argv[0]);return 2;}
     Wave a,b; if (!load(argv[1],a)||!load(argv[2],b)) return 2;
     for (int i=0;i<5;++i) if (a.params[i]!=b.params[i]) return 2;
     const int width=a.params[0],height=a.params[1];
     if (width<=0||height<=0||uint64_t(width)*height*4>256ull*1024*1024) return 2;
-    pyroclient *raw=pyroclient_create_ex(width,height,a.params[3]==1,a.params[4],3,2,2);
+    if (pdf2 && (width!=4928 || height!=4160 || a.params[3]!=1)) return 2;
+    // PDF2 specifies full-range 444; the chart container may omit its range tag.
+    pyroclient *raw=pdf2 ? pyroclient_create_prioritized(width,height,1,1,3,53,2,1)
+                         : pyroclient_create_ex(width,height,a.params[3]==1,a.params[4],3,2,2);
     if (!raw) return 1;
     std::unique_ptr<pyroclient,decltype(&pyroclient_destroy)> client(raw,&pyroclient_destroy);
     std::string error;
     auto fail=[&](){fprintf(stderr,"FAIL %s\n",error.c_str());return 1;};
-    auto push=[&](const Wave &w) {
+    if (pdf2 && pyroclient_present_layout(raw)!=7) {error="Expected layout 7";return fail();}
+    auto push=[&](const Wave &w, bool optimized=true) {
         pyroclient_clear(raw);
-        if (pyroclient_push_packet(raw,w.bytes.data(),w.bytes.size())!=1) {error="Complete packet assembly failed";return false;}
+        auto submit = pyroclient_push_packet;
+#ifdef PYROWAVE_PDF2
+        if (pdf2 && optimized) submit = pyroclient_push_pdf2;
+#else
+        (void)optimized;
+        if (pdf2) return false;
+#endif
+        if (submit(raw,w.bytes.data(),w.bytes.size())!=1) {error="Complete packet assembly failed";return false;}
         return true;
     };
     q3pw::ReadbackContext context;
@@ -58,6 +94,23 @@ int main(int argc,char **argv) {
     std::vector<std::unique_ptr<Image>> images;
     std::vector<int> slot_content; // 0=A, 1=B; tracks what a stale read would return.
     std::vector<unsigned char> ref_a,ref_b,actual;
+    auto read_pixels=[&](EGLImageKHR image) {
+        const int w = pdf2 ? width*3/2 : width, h = pdf2 ? height/2 : height;
+        if (!q3pw::readback_egl_image(image,w,h,false,actual,error)) return false;
+        if (pdf2) {
+            // Compare every active RGBA quad for all three planes. Gutters
+            // are deliberately undefined and may differ across slots.
+            for (int y=0; y<h; ++y) {
+                int side = y<1152 ? 1152 : y>=1312 ? 768 : 0;
+                for (int c=0; c<3; ++c) {
+                    auto *row = actual.data()+4*(y*w+c*width/2);
+                    memset(row+4*side,0,4*160);
+                    memset(row+4*(2*side+160),0,4*(width/2-2*side-160));
+                }
+            }
+        }
+        return true;
+    };
     // Initialize every EGL import and the same persistent GLES context before
     // early submission, avoiding expensive context creation in the fenced path.
     // B,A,B makes every fenced A,B,A,... write replace different pixels, so a
@@ -65,24 +118,27 @@ int main(int argc,char **argv) {
     for (int i=0;i<3;++i) {
         const Wave &w=i==1?a:b;
         AHardwareBuffer *buffer=nullptr; pyroclient_frame_info info{};
-        if (!push(w)||pyroclient_decode(raw,&buffer,&info)!=0||!buffer||!info.complete) {error="Synchronous reference decode failed";return fail();}
+        if (!push(w,false)||pyroclient_decode(raw,&buffer,&info)!=0||!buffer||!info.complete) {error="Synchronous reference decode failed";return fail();}
         const EGLint attrs[]={EGL_IMAGE_PRESERVED_KHR,EGL_TRUE,EGL_NONE};
         EGLImageKHR img=image_create(context.display(),EGL_NO_CONTEXT,EGL_NATIVE_BUFFER_ANDROID,native(buffer),attrs);
         if (img==EGL_NO_IMAGE_KHR) {error="Reference import failed";return fail();}
         AHardwareBuffer_acquire(buffer);
         auto image=std::unique_ptr<Image>(new Image{context.display(),img,image_destroy,buffer});
-        if (!q3pw::readback_egl_image(img,width,height,false,actual,error)) return fail();
+        if (!read_pixels(img)) return fail();
         if (i==1) ref_a=actual; else if (i==0) ref_b=actual; else if (actual!=ref_b) {error="Reference slots differ";return fail();}
         images.push_back(std::move(image));
         slot_content.push_back(i==1?0:1);
     }
     if (ref_a==ref_b) {error="Distinct reference images required";return fail();}
     constexpr int kFenced=12;
+    int warmed_fds=-1;
     int unsignaled=0,completed=0,guard_rejections=0,discriminating=0,discriminating_unsignaled=0;
     for (int i=0;i<kFenced;++i) {
         const Wave &w=i%2?b:a;
         AHardwareBuffer *buffer=nullptr; pyroclient_frame_info info{}; int fd=-1;
-        if (!push(w)||pyroclient_submit_guarded(raw,&buffer,&info,nullptr,nullptr,&fd)!=0||!buffer||fd<0) {
+        auto *leased=images[(i+1)%3]->buffer, *pending=images[(i+2)%3]->buffer;
+        if (!push(w)||pyroclient_submit_guarded(raw,&buffer,&info,leased,pending,&fd)!=0||
+            !buffer||buffer==leased||buffer==pending||fd<0) {
             if(fd>=0) close(fd); error="Early publication inactive or submission failed";return fail();
         }
         pollfd observed{fd,POLLIN,0}; int ready=poll(&observed,1,0);
@@ -108,7 +164,7 @@ int main(int argc,char **argv) {
         if (slot==images.size()) {error="Output outside three-slot ring";return fail();}
         if (slot_content[slot]!=i%2) {++discriminating; if (ready==0) ++discriminating_unsignaled;}
         slot_content[slot]=i%2;
-        if (!q3pw::readback_egl_image(images[slot]->image,width,height,false,actual,error)) return fail();
+        if (!read_pixels(images[slot]->image)) return fail();
         if (actual!=(i%2?ref_b:ref_a)) {error="Fenced pixels differ from synchronous reference";return fail();}
         // Decoder::decode clears packet readiness after recording; it is not a
         // completion signal. The native fence and original complete-frame info,
@@ -116,13 +172,64 @@ int main(int argc,char **argv) {
         if (pyroclient_finish_pending(raw,&info)!=0 || !std::isfinite(info.total_ms) || info.total_ms<=0 || !info.complete
             || !std::isfinite(info.decode_ms) || info.decode_ms<=0) {error="Verified fence/timing completion failed";return fail();}
         ++completed;
+        if (i==5) warmed_fds=open_fds();
     }
     if (discriminating!=kFenced) {error="A fenced read could match stale slot contents";return fail();}
     if (!discriminating_unsignaled) {error="No initially unsignaled native fence observed; queued handoff not exercised";return fail();}
+    if (warmed_fds<0 || open_fds()!=warmed_fds) {error="Readback descriptor count changed";return fail();}
+    if (pdf2) {
+        // Time publication separately from verified completion. No render
+        // pass or readback in this interval. Both paths drain before reuse.
+        using Clock=std::chrono::steady_clock;
+        // A completed synchronous submit and an exported submit leave
+        // different numbers of cached driver fences. Compare like with like.
+        int descriptors[2]={-1,-1};
+        for (int block=0; block<8; ++block) {
+            const bool early=block%4==1 || block%4==2;
+            std::vector<double> publish,finish;
+            for (int i=0; i<100; ++i) {
+                AHardwareBuffer *buffer=nullptr;
+                pyroclient_frame_info info{};
+                int fd=-1;
+                if (!push(i%2?b:a)) return fail();
+                auto start=Clock::now();
+                int rc=pyroclient_submit_guarded(raw,&buffer,&info,nullptr,nullptr,early?&fd:nullptr);
+                if (rc || !buffer || early!=(fd>=0)) {
+                    if (fd>=0) close(fd);
+                    error="Unexpected handoff path";return fail();
+                }
+                if (early) {
+                    const EGLint attrs[]={EGL_SYNC_NATIVE_FENCE_FD_ANDROID,fd,EGL_NONE};
+                    EGLSyncKHR sync=create(context.display(),EGL_SYNC_NATIVE_FENCE_ANDROID,attrs);
+                    if (sync==EGL_NO_SYNC_KHR) {error="Timing import failed";return fail();}
+                    bool ok=wait(context.display(),sync,0)==EGL_TRUE;
+                    if (!destroy(context.display(),sync)||!ok) {error="Timing wait failed";return fail();}
+                    glFlush();
+                }
+                const auto queued=Clock::now();
+                if (pyroclient_finish_pending(raw,&info)!=0) {error="Timing drain failed";return fail();}
+                if (i>=20) {
+                    publish.push_back(std::chrono::duration<double,std::milli>(queued-start).count());
+                    finish.push_back(std::chrono::duration<double,std::milli>(Clock::now()-start).count());
+                }
+            }
+            std::sort(publish.begin(),publish.end());
+            std::sort(finish.begin(),finish.end());
+            printf("HANDOFF early=%d queue_p50_ms=%.4f verified_p50_ms=%.4f\n",early,publish[40],finish[40]);
+            glFinish();
+            const int n=open_fds();
+            if (n<0 || (descriptors[early]>=0 && n!=descriptors[early])) {
+                error="Steady-state descriptor count changed";return fail();
+            }
+            descriptors[early]=n;
+        }
+        glFinish();
+    }
     // Explicit pending teardown must drain safely without another decode/clear.
     AHardwareBuffer *last=nullptr; int fd=-1;
     if (!push(a)||pyroclient_submit_guarded(raw,&last,nullptr,nullptr,nullptr,&fd)!=0||fd<0) {if(fd>=0)close(fd);error="Pending teardown submission failed";return fail();}
     close(fd); images.clear(); client.reset();
+    if (pdf2 && open_fds()>=warmed_fds) {error="Pending teardown did not release its buffers";return fail();}
     printf("{\"probe\":\"ready_fd_gpu_handoff\",\"width\":%d,\"height\":%d,\"completed\":%d,\"unsignaled_at_export\":%d,"
            "\"discriminating\":%d,\"discriminating_unsignaled\":%d,"
            "\"guard_rejections\":%d,\"exact_pixels\":true,\"pending_teardown\":true,\"max_inflight\":1}\n",

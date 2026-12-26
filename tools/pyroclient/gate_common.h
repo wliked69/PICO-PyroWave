@@ -54,7 +54,7 @@ uint32_t memory_type(const Gpu &g, uint32_t bits, VkMemoryPropertyFlags want) {
     exit(2);
 }
 
-void create_gpu(Gpu &g) {
+void create_gpu(Gpu &g, bool low = false) {
     g.app = { VK_STRUCTURE_TYPE_APPLICATION_INFO };
     g.app.pApplicationName = "q3pw_gate";
     g.app.apiVersion = VK_API_VERSION_1_3;
@@ -96,6 +96,47 @@ void create_gpu(Gpu &g) {
     g.device_info.pNext = &g.f2;
     g.device_info.queueCreateInfoCount = 1;
     g.device_info.pQueueCreateInfos = &g.queue_info;
+    VkDeviceQueueGlobalPriorityCreateInfoKHR priority{VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR};
+    VkDeviceQueueCreateInfo queues[2]{};
+    const char *priority_ext = nullptr;
+    if (low) {
+        VkPhysicalDeviceSubgroupProperties sg{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+        VkPhysicalDeviceProperties2 info{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &sg};
+        vkGetPhysicalDeviceProperties2(g.physical, &info);
+        printf("[Q3PW_GPU_CAPS] subgroup=%u fp16=%d ssbo8=%d\n", sg.subgroupSize,
+               g.f12.shaderFloat16, g.f12.storageBuffer8BitAccess);
+        for (uint32_t i = 0; i < fc; ++i)
+            printf("family=%u flags=0x%x count=%u timestamps=%u\n", i, fams[i].queueFlags,
+                   fams[i].queueCount, fams[i].timestampValidBits);
+        uint32_t count = 0;
+        VK_CHECK(vkEnumerateDeviceExtensionProperties(g.physical, nullptr, &count, nullptr));
+        std::vector<VkExtensionProperties> exts(count);
+        VK_CHECK(vkEnumerateDeviceExtensionProperties(g.physical, nullptr, &count, exts.data()));
+        for (auto &e : exts) {
+            if (!strncmp(e.extensionName, "VK_QCOM_", 8)) puts(e.extensionName);
+            if (!strcmp(e.extensionName, VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME))
+                priority_ext = VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME;
+            if (!priority_ext && !strcmp(e.extensionName, VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME))
+                priority_ext = VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME;
+        }
+        if (!priority_ext) { fprintf(stderr, "LOW unavailable\n"); exit(2); }
+        priority.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR;
+        queues[0] = g.queue_info;
+        if (getenv("AB_LPAC")) {
+            uint32_t i = 0;
+            while (i < fc && ((fams[i].queueFlags & (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_GRAPHICS_BIT))
+                               != VK_QUEUE_COMPUTE_BIT || !fams[i].timestampValidBits)) ++i;
+            if (i == fc) { fprintf(stderr, "LOW compute queue unavailable\n"); exit(2); }
+            queues[1] = g.queue_info;
+            queues[1].queueFamilyIndex = g.family = i;
+            g.device_info.queueCreateInfoCount = 2;
+        }
+        queues[g.device_info.queueCreateInfoCount - 1].pNext = &priority;
+        g.device_info.pQueueCreateInfos = queues;
+        printf("[Q3PW_GPU_CAPS] LOW family=%u\n", g.family);
+        g.device_info.enabledExtensionCount = 1;
+        g.device_info.ppEnabledExtensionNames = &priority_ext;
+    }
     VK_CHECK(vkCreateDevice(g.physical, &g.device_info, nullptr, &g.device));
     vkGetDeviceQueue(g.device, g.family, 0, &g.queue);
 
@@ -108,6 +149,10 @@ void create_gpu(Gpu &g) {
     pi.device_create_info = &g.device_info;
     PW_CHECK(pyrowave_create_device(&pi, &g.pyro));
     PW_CHECK(pyrowave_device_set_queue_type(g.pyro, VK_QUEUE_COMPUTE_BIT));
+    g.device_info.queueCreateInfoCount = 1;
+    g.device_info.pQueueCreateInfos = &g.queue_info;
+    g.device_info.enabledExtensionCount = 0;
+    g.device_info.ppEnabledExtensionNames = nullptr;
 
     VkCommandPoolCreateInfo pool = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
     pool.queueFamilyIndex = g.family;

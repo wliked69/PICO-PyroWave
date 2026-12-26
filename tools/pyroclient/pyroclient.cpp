@@ -368,7 +368,13 @@ bool pyroclient::create_device() {
     char release_prop[PROP_VALUE_MAX] = {};
     const bool release_requested = !pico_baseline && __system_property_get("debug.q3pw.release_fd", release_prop) > 0 && !strcmp(release_prop, "1");
     char ready_prop[PROP_VALUE_MAX] = {};
-    const bool ready_requested = !pico_baseline && __system_property_get("debug.q3pw.ready_fd", ready_prop) > 0 && !strcmp(ready_prop, "1");
+    __system_property_get("debug.q3pw.ready_fd", ready_prop);
+    // Export is used only by the guarded submit API. The PICO worker
+    // requests that API exclusively for validated PDF2 crop metadata.
+    const bool pdf2_ready = swan_fast_path && low_queue_priority && legall53 && chroma444 &&
+                            full_range && width == 4928 && height == 4160;
+    const bool ready_requested = pico_baseline ? pdf2_ready && strcmp(ready_prop, "0") != 0
+                                               : !strcmp(ready_prop, "1");
     if (release_requested || ready_requested) {
         uint32_t count = 0;
         vkEnumerateDeviceExtensionProperties(gpu, nullptr, &count, nullptr);
@@ -1244,7 +1250,8 @@ bool pyroclient::finish_pending(pyroclient_frame_info *info) {
     if (decode_stage_probe && ++stage_probe_completions % 120 == 0) {
         pyrowave_device_report_performance_stats(pyro, [](void *userdata, const char *message) {
             const auto *client = static_cast<const pyroclient *>(userdata);
-            if (!strncmp(message, "Dequant:", 8) || !strncmp(message, "iDWT:", 5) ||
+            if (!strncmp(message, "Upload:", 7) || !strncmp(message, "Dequant:", 8) ||
+                !strncmp(message, "iDWT:", 5) ||
                 !strncmp(message, "iDWT fragment:", 14)) {
                 LOGI("[Q3PW_DECODE_STAGE] complete=%llu %s",
                      (unsigned long long)client->stage_probe_completions, message);
@@ -1347,8 +1354,9 @@ extern "C" pyroclient *pyroclient_create_prioritized(uint32_t width, uint32_t he
     char batch_prop[PROP_VALUE_MAX] = {};
     if (__system_property_get("debug.q3pw.dequant_batch", batch_prop) > 0)
         setenv("PYROWAVE_BATCH_DEQUANT", !strcmp(batch_prop, "1") ? "1" : "0", 1);
-    LOGI("optional batched dequant: %s", getenv("PYROWAVE_BATCH_DEQUANT") &&
-         !strcmp(getenv("PYROWAVE_BATCH_DEQUANT"), "1") ? "enabled" : "disabled");
+    const char *batch = getenv("PYROWAVE_BATCH_DEQUANT");
+    LOGI("batched dequant override: %s", !batch ? "decoder default" :
+         !strcmp(batch, "1") ? "enabled" : "disabled");
     char convert_prop[PROP_VALUE_MAX] = {};
     if (__system_property_get("debug.q3pw.convert_compute", convert_prop) > 0) {
         if (!strcmp(convert_prop, "1")) setenv("PYROWAVE_CONVERT_COMPUTE", "1", 1);
@@ -1414,11 +1422,10 @@ extern "C" pyroclient *pyroclient_create_prioritized(uint32_t width, uint32_t he
         LOGI("[Q3PW_PACKED_LEVELS] %s", packed_prop[0] ? packed_prop : "default");
     }
     if (c->pico_baseline) {
-        // Keep a three-slot ring and CPU-verified decode. No vendor native
-        // sync_fds, LPAC or experimental Haar paths on PICO.
+        // CPU verification still precedes packet, command and slot reuse.
         c->haar32_requested = 0;
         ring_size = 3;
-        LOGI("[P4PW_FRAME] native_swan=%d ring=3 lpac=off ready_fd=off release_fd=off", c->pico_space_pro);
+        LOGI("[P4PW_FRAME] native_swan=%d ring=3 lpac=off release_fd=off", c->pico_space_pro);
     }
     c->ring.resize(ring_size < 2 ? 2 : ring_size);
     if (!c->create_device()) { c->destroy(); delete c; return nullptr; }
@@ -1587,6 +1594,19 @@ extern "C" int pyroclient_push_packet(pyroclient *c, const void *data, size_t si
     if (r != PYROWAVE_SUCCESS) return -2;
     return pyrowave_decoder_decode_is_ready(c->decoder, false) ? 1 : 0;
 }
+
+#ifdef PYROWAVE_PDF2
+extern "C" int pyroclient_push_pdf2(pyroclient *c, const void *data, size_t size) {
+    if (!c || !data || !size) return -1;
+    if (c->pending_submission || c->release_poisoned || c->prerecord_enabled) return -3;
+    if (!c->swan_fast_path || c->cdf53v2_mode != 7 || !c->full_range ||
+        c->width != 4928 || c->height != 4160)
+        return pyroclient_push_packet(c, data, size);
+    if (pyrowave_decoder_push_pdf2(c->decoder, data, size, c->decode_stage_probe) != PYROWAVE_SUCCESS)
+        return -2;
+    return pyrowave_decoder_decode_is_ready(c->decoder, false) ? 1 : 0;
+}
+#endif
 
 extern "C" int pyroclient_is_ready(pyroclient *c, int allow_partial) {
     return c && pyrowave_decoder_decode_is_ready(c->decoder, allow_partial != 0) ? 1 : 0;

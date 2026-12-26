@@ -19,6 +19,7 @@
 #include "gate_common.h"
 
 #include <algorithm>
+#include <chrono>
 #include <string>
 
 namespace {
@@ -71,6 +72,7 @@ const Arm ARMS[] = {
 };
 
 struct Session {
+    bool pdf2 = false;
     pyrowave_decoder decoder = nullptr;
     Image planes[3];
     pyrowave_gpu_buffers buffers = {};
@@ -145,14 +147,30 @@ void destroy_session(const Gpu &g, Session &s) {
     s = {};
 }
 
+struct CpuTimes { double push, record, wall; };
+using Clock = std::chrono::steady_clock;
+static double elapsed(Clock::time_point since) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - since).count();
+}
+
 // One frame: push the packets, record the decode between two timestamps, submit, wait.
 // Returns GPU milliseconds. With readback, also copies the three planes out.
 double decode(const Gpu &g, Session &s, const std::vector<std::vector<uint8_t>> &packets, double ns_per_tick,
-              std::vector<std::vector<uint8_t>> *readback = nullptr) {
+              std::vector<std::vector<uint8_t>> *readback = nullptr, CpuTimes *cpu = nullptr) {
+    const auto start = Clock::now();
     pyrowave_decoder_clear(s.decoder);
-    for (const auto &p : packets) PW_CHECK(pyrowave_decoder_push_packet(s.decoder, p.data(), p.size()));
+    for (const auto &p : packets) {
+#ifdef PYROWAVE_PDF2
+        if (s.pdf2) {
+            PW_CHECK(pyrowave_decoder_push_pdf2(s.decoder, p.data(), p.size(), 0));
+            continue;
+        }
+#endif
+        PW_CHECK(pyrowave_decoder_push_packet(s.decoder, p.data(), p.size()));
+    }
     if (!pyrowave_decoder_decode_is_ready(s.decoder, false)) { fprintf(stderr, "frame incomplete\n"); exit(2); }
 
+    const auto pushed = Clock::now();
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkDeviceSize offsets[3] = {}, total = 0;
@@ -204,11 +222,16 @@ double decode(const Gpu &g, Session &s, const std::vector<std::vector<uint8_t>> 
         }
     }
     VK_CHECK(vkEndCommandBuffer(s.cmd));
+    if (cpu) {
+        cpu->record = elapsed(pushed);
+        cpu->push = std::chrono::duration<double, std::milli>(pushed - start).count();
+    }
     VK_CHECK(vkResetFences(g.device, 1, &s.fence));
     VkSubmitInfo submit = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     submit.commandBufferCount = 1; submit.pCommandBuffers = &s.cmd;
     VK_CHECK(vkQueueSubmit(g.queue, 1, &submit, s.fence));
     VK_CHECK(vkWaitForFences(g.device, 1, &s.fence, VK_TRUE, 60ull * 1000 * 1000 * 1000));
+    if (cpu) cpu->wall = elapsed(start);
 
     uint64_t ticks[2] = {};
     VK_CHECK(vkGetQueryPoolResults(g.device, s.queries, 0, 2, sizeof ticks, ticks, sizeof(uint64_t),
@@ -414,8 +437,11 @@ int run_wavelets(uint32_t w, uint32_t h, size_t bytes, int blocks, int frames, b
     return 0;
 }
 
+#include "pdf2_ab.h"
+
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc >= 2 && !strcmp(argv[1], "pdf2")) return run_pdf2(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "wavelets"))
         return run_wavelets(argc > 4 ? atoi(argv[2]) : 4160, argc > 4 ? atoi(argv[3]) : 2208,
                             argc > 4 ? size_t(atoll(argv[4])) : 603864,
