@@ -1,0 +1,2888 @@
+diff --git a/alvr/client_core/src/connection.rs b/alvr/client_core/src/connection.rs
+index 170fedd..a1c2b2d 100644
+--- a/alvr/client_core/src/connection.rs
++++ b/alvr/client_core/src/connection.rs
+@@ -939,7 +939,7 @@ mod tests {
+         let peer = IpAddr::from([192, 168, 1, 1]);
+         for off in [
+             HeadsetSettingsRequest { pico_inset: Some(false), ..Default::default() },
+-            HeadsetSettingsRequest { profile: Some(alvr_session::beta::PICO_WIFI_444.into()), ..Default::default() },
++            HeadsetSettingsRequest { profile: Some(alvr_session::beta::PICO_WIFI_4K.into()), ..Default::default() },
+         ] {
+             let ctx = ConnectionContext::new(true);
+             ctx.begin_video(peer, inset_stream());
+diff --git a/alvr/client_core/src/performance.rs b/alvr/client_core/src/performance.rs
+index 9d13f9e..edd52aa 100644
+--- a/alvr/client_core/src/performance.rs
++++ b/alvr/client_core/src/performance.rs
+@@ -335,24 +335,10 @@ fn changed_resolution(
+ fn menu_profile(mut menu: MenuProfile) -> MenuProfile {
+     if has_cjk_font() {
+         (menu.label, menu.help) = match menu.label {
+-            "PICO Wi-Fi 444" => ("PICO Wi-Fi 全色度", "Wi-Fi 请求 90 Hz，700 Mbps，4:4:4 全色度。"),
+-            "PICO Wi-Fi 420" => ("PICO Wi-Fi 4:2:0", "4:2:0、600 Mbps，适合对比画质和排查问题。"),
+-            "PICO 4K 444" => ("PICO 4K 全色度", "单眼 3840×3840、800 Mbps，目标 90 Hz。单独设置游戏渲染尺寸。\n固定画面，不使用眼动或注视点渲染。"),
+-            "PICO 4K DFE" => ("PICO 4K 眼动 DFE", "单眼 3840×3840，IP 上限 800 Mbps，目标 90 Hz。\n获得 Android 眼动权限后，在私有局域网内自动共享视线。"),
+-            "4K DFE Strong" | "4K DFE Balanced" => (
+-                if menu.label == "4K DFE Strong" { "4K DFE 强" } else { "4K DFE 均衡" },
+-                "单层动态注视点渲染，缩小原生分辨率的中心区域。\n获得 Android 眼动权限后，在私有局域网内自动共享视线。"),
+-            "PICO 5K Inset" => ("PICO 5K 双层注视点", "双投影、900 Mbps、4:4:4。游戏渲染建议设为 5K 或更高。\n获得 Android 眼动权限后，在私有局域网内自动共享视线。"),
+-            "DFE 500" | "DFE 650" | "DFE 800" => (menu.label,
+-                "获得 Android 眼动权限后，在私有局域网内自动共享视线。\n切换至固定模式可停止共享。拒绝授权仍可串流。"),
+-            "Quality 120 (best)" => ("高画质 120（推荐）", "推荐 USB，120 Hz、1500 Mbps，兼顾清晰度与流畅度。\n单眼 110%（2272×2432），实测 111–120 FPS。"),
+-            "Godlike 120" => ("极致 120", "USB、单眼 3072×3216、Haar，实测 115–118 FPS。\n渐变处可能有轻微色块。可选极致 90 改善。"),
+-            "Godlike 90" => ("极致 90", "USB、90 Hz、CDF 5/3。完整尺寸，每帧可用数据更多。\n适合模拟、赛车和慢节奏游戏。"),
+-            "Colour 4:4:4 120" => ("全色度 4:4:4 120", "USB、120 Hz、1500 Mbps，全色度保留彩色细节。\n红蓝文字更清晰，色块比高画质 120 略明显。"),
+-            "Wi-Fi Quality 120" => ("Wi-Fi 高画质 120", "Wi-Fi 6E、6 GHz、120 Hz、1000 Mbps，电脑需接网线。\n画面卡顿时可改用 Wi-Fi 90。"),
+-            "Wi-Fi 90" => ("Wi-Fi 90", "适合 5 GHz Wi-Fi 6，90 Hz、700 Mbps。\n使用完整面板分辨率，网络较弱时更稳定。"),
+-            "Competitive 207" => ("竞技 207", "低延迟模式。USB、207 Hz、1000 Mbps。\n若 Horizon OS 限制在 120 Hz，请改用高画质 120。"),
+-            "Starter 72" => ("入门 72", "通用兼容模式。72 Hz、400 Mbps，完整面板分辨率。\n其他预设无法启动时可尝试此项。"),
++            "PICO 5.6K Inset" => ("5.6K 双层 1300", "5600×5176 双投影、1300 Mbps、90 Hz、4:4:4。\n获眼动权限后在私有局域网自动共享视线。"),
++            "PICO 5K Inset" => ("5K 双层 1300", "5120×5120 双投影、1300 Mbps、90 Hz、4:4:4。\n获眼动权限后在私有局域网自动共享视线。"),
++            "PICO 4K DFE" => ("4K 眼动 1300", "3840×3840 单层眼动 DFE、1300 Mbps、90 Hz、4:4:4。\n获眼动权限后在私有局域网自动共享视线。"),
++            "PICO 4K Single" => ("4K 单层 1300", "3840×3840 纯单层、1300 Mbps、90 Hz、4:4:4。\n不启用眼动或注视点压缩，游戏渲染独立设置。"),
+             _ => (menu.label, menu.help),
+         };
+     }
+@@ -652,26 +638,26 @@ impl SettingsMenu {
+         match self.selected_row() {
+             MenuRow::Profile => match self.profile {
+                 Some(i) => self.profiles[i].1.help.into(),
+-                None => ui("Custom values. Pick a profile to set refresh, bitrate, size and codec\n\
+-                         together; Quality 120 is the best over USB.", "当前使用自定义参数。选择预设可同时设置刷新率、码率、分辨率和编码格式。\nUSB 连接可试用高画质 120。")
++                None => ui("Custom values. Pick a profile to set refresh, bitrate, size and mode\n\
++                         together; PICO 5.6K Inset (1300 Mbps) is recommended.", "当前使用自定义参数。选择预设可一键配置刷新率、码率与分辨率。\n推荐 5.6K 双层 1300。")
+                     .into(),
+             },
+             MenuRow::PicoInset => ui("Right: auto gaze on private LAN with Android eye permission.\n\
+                                    Left: pure single layer. Apply Off to stop sharing now.", "向右开启。获 Android 眼动权限后，在私有局域网内自动共享视线。\n向左切回纯单层。应用关闭设置后立即停止共享。")
+                 .into(),
+             MenuRow::Refresh => ui("Higher is smoother with lower latency, but each frame gets fewer\n\
+-                                 bits and less decode time. 120 Hz is the best balance.", "提高刷新率可让画面更流畅、延迟更低，但每帧可用的数据和解码时间更少。\n请选择头显支持的刷新率。")
++                                 bits and less decode time. 90 Hz is standard on Space Pro.", "提高刷新率可让画面更流畅、延迟更低，但每帧可用的数据和解码时间更少。\nPICO Space Pro 推荐使用 90 Hz。")
+                 .into(),
+             MenuRow::Bitrate if self.pws2 => {
+                 ui("Fixed IP wire cap, including protection. Changes reconnect\n\
+                  to sync the cap. High caps may exceed Wi-Fi capacity.", "固定 IP 总码率上限，包含抗丢包开销。修改后会重新连接以同步上限。\n过高的上限可能超出 Wi-Fi 承载能力。")
+                     .into()
+             }
+-            MenuRow::Bitrate => ui("More Mbps means fewer artifacts, mostly in motion. USB carries\n\
+-                                 about 2000 Mbps, Wi-Fi 6E about 1000. Applies without a reconnect.", "提高码率可减少运动画面的压缩失真，修改后无需重连。\nUSB 约可承载 2000 Mbps，Wi-Fi 6E 约为 1000 Mbps。")
++            MenuRow::Bitrate => ui("More Mbps means fewer artifacts, mostly in motion. Wi-Fi 6E/7\n\
++                                 handles 1300-2200 Mbps well. Applies without a reconnect.", "提高码率可减少运动画面的压缩失真，修改后无需重连。\nWi-Fi 6E / 7 建议 1300–2200 Mbps。")
+                 .into(),
+-            MenuRow::StreamSize => ui("Encoded size per eye. PICO Max saves 5500 x 5500 (aligns to\n\
+-                                    5504 x 5504). Higher sizes cost headset GPU time.", "单眼编码尺寸越大，头显 GPU 负载越高。最高档保存为 5500×5500，\n对齐后为 5504×5504。")
++            MenuRow::StreamSize => ui("Encoded size per eye. 5.6K Inset (5600 x 5176) matches Space Pro\n\
++                                    dual projection; higher sizes cost headset GPU time.", "单眼编码尺寸越大，头显 GPU 负载越高。\n双层模式推荐 5600×5176（5.6K 双层）或 5120×5120。")
+                 .into(),
+             MenuRow::RenderSize => ui("Independent game size per eye, at PC GPU cost. For custom\n\
+                                     dimensions use the Dashboard's advanced Video settings.", "单眼游戏渲染尺寸独立设置。调高会增加电脑 GPU 负载。\n可在控制台“视频”的高级设置中自定义宽高。")
+@@ -720,7 +706,13 @@ impl SettingsMenu {
+                     ),
+                     MenuRow::PicoInset => {
+                         let on = if self.profile_changed() {
+-                            self.profile.is_some_and(|p| self.profiles[p].0 == alvr_session::beta::PICO_WIFI_INSET)
++                            self.profile.is_some_and(|p| {
++                                matches!(
++                                    self.profiles[p].0.as_str(),
++                                    alvr_session::beta::PICO_WIFI_INSET
++                                        | alvr_session::beta::PICO_WIFI_INSET_5K
++                                )
++                            })
+                         } else {
+                             self.inset_edit.unwrap_or(self.running_inset)
+                         };
+@@ -918,11 +910,11 @@ mod tests {
+ 
+     fn values() -> MenuValues {
+         MenuValues {
+-            refresh_hz: 120.0,
+-            bitrate_mbps: 1000,
+-            chroma_444: false,
+-            stream_eye: (2064, 2208),
+-            render_eye: (2064, 2208),
++            refresh_hz: 90.0,
++            bitrate_mbps: 1300,
++            chroma_444: true,
++            stream_eye: (3840, 3840),
++            render_eye: (3840, 3840),
+             profile: None,
+         }
+     }
+@@ -934,8 +926,8 @@ mod tests {
+                 refresh_hz: 120.0,
+                 bitrate_mbps: 1000,
+                 chroma_444: false,
+-                stream_eye: (2064, 2208),
+-                render_eye: (2064, 2208),
++                stream_eye: (3840, 3840),
++                render_eye: (3840, 3840),
+                 profile: None,
+             },
+             &[72.0, 90.0, 120.0, 144.0],
+@@ -1094,13 +1086,14 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn pico_4k_and_max_are_reachable_in_each_eye_size_row() {
++    fn pico_4k_and_inset_are_reachable_in_each_eye_size_row() {
+         for render in [false, true] {
+             let mut m = menu();
+             for _ in 0..(2 + usize::from(render)) {
+                 press(&mut m, DOWN);
+             }
+             let mut saw_4k = false;
++            press(&mut m, LEFT);
+             for _ in 0..24 {
+                 press(&mut m, RIGHT);
+                 let eye = if render { m.values().render_eye } else { m.values().stream_eye };
+@@ -1111,7 +1104,7 @@ mod tests {
+             assert_eq!(request.stream_percent.is_some(), !render);
+             assert_eq!(request.render_percent.is_some(), render);
+             assert!(m.lines().iter().any(|line| line.value
+-                == ui("5500 x 5500 (Max)", "5500 x 5500（最高）")
++                == ui("5600 x 5176 (5.6K Inset)", "5600 x 5176（5.6K 双层）")
+                 && line.selected));
+         }
+     }
+@@ -1128,18 +1121,18 @@ mod tests {
+         for _ in 0..100 {
+             press(&mut m, LEFT);
+         }
+-        assert_eq!(m.values().stream_eye, (1032, 1104));
++        assert_eq!(m.values().stream_eye, (3072, 3072));
+         press(&mut m, DOWN);
+         for _ in 0..100 {
+             press(&mut m, RIGHT);
+         }
+-        assert_eq!(m.values().render_eye, (5500, 5500));
++        assert_eq!(m.values().render_eye, (5600, 5176));
+         let request = m.request();
+         assert!(alvr_session::headset_settings::plan(
+             &request,
+             &alvr_session::SessionConfig::default().to_settings(),
+-            &[120.0],
+-            true,
++            &[90.0],
++            false,
+         )
+         .is_ok());
+     }
+@@ -1204,7 +1197,7 @@ mod tests {
+         assert_eq!(m.selected_row(), MenuRow::Profile);
+         assert_eq!(
+             m.lines()[0].value,
+-            ui(names[0].menu.unwrap().label, "PICO Wi-Fi 全色度")
++            ui(names[0].menu.unwrap().label, "5.6K 双层 1300")
+         );
+         assert!(!m.has_changes());
+         // a value edit, then a profile: only the profile is sent
+@@ -1220,7 +1213,7 @@ mod tests {
+             m.help(),
+             ui(
+                 names[1].menu.unwrap().help,
+-                "4:2:0、600 Mbps，适合对比画质和排查问题。"
++                "5120×5120 双投影、1300 Mbps、90 Hz、4:4:4。\n获眼动权限后在私有局域网自动共享视线。"
+             )
+         );
+         assert!(m.help().lines().count() <= 2);
+diff --git a/alvr/dashboard/src/dashboard/components/devices.rs b/alvr/dashboard/src/dashboard/components/devices.rs
+index 5235464..2ee4881 100644
+--- a/alvr/dashboard/src/dashboard/components/devices.rs
++++ b/alvr/dashboard/src/dashboard/components/devices.rs
+@@ -5,7 +5,7 @@ use alvr_packets::ClientListAction;
+ use alvr_session::{ClientConnectionConfig, SessionConfig};
+ use alvr_sockets::WIRED_CLIENT_HOSTNAME;
+ use eframe::{
+-    egui::{self, Frame, Grid, Layout, ProgressBar, RichText, TextEdit, Ui, Window},
++    egui::{self, Frame, Grid, Layout, RichText, TextEdit, Ui, Window},
+     emath::{Align, Align2},
+     epaint::Color32,
+ };
+@@ -20,7 +20,6 @@ pub struct DevicesTab {
+     new_devices: Option<Vec<(String, ClientConnectionConfig)>>,
+     trusted_devices: Option<Vec<(String, ClientConnectionConfig)>>,
+     edit_popup_state: Option<EditPopupState>,
+-    adb_download_progress: Option<f32>,
+ }
+ 
+ impl DevicesTab {
+@@ -29,7 +28,6 @@ impl DevicesTab {
+             new_devices: None,
+             trusted_devices: None,
+             edit_popup_state: None,
+-            adb_download_progress: None,
+         }
+     }
+ 
+@@ -45,9 +43,7 @@ impl DevicesTab {
+         self.new_devices = Some(untrusted_clients);
+     }
+ 
+-    pub fn update_adb_download_progress(&mut self, progress: f32) {
+-        self.adb_download_progress = Some(progress);
+-    }
++    pub fn update_adb_download_progress(&mut self, _progress: f32) {}
+ 
+     pub fn ui(&mut self, ui: &mut Ui, connected_to_server: bool) -> Vec<ServerRequest> {
+         let mut requests = vec![];
+@@ -83,19 +79,6 @@ impl DevicesTab {
+         }
+ 
+         ui.vertical_centered_justified(|ui| {
+-            if let Some(clients) = &mut self.trusted_devices {
+-                let wired_client = clients
+-                    .iter()
+-                    .find(|(hostname, _)| hostname == WIRED_CLIENT_HOSTNAME);
+-                if let Some(request) =
+-                    wired_client_section(ui, wired_client, self.adb_download_progress)
+-                {
+-                    requests.push(request);
+-                }
+-            }
+-
+-            ui.add_space(10.0);
+-
+             if let Some(clients) = &self.new_devices {
+                 if let Some(request) = new_clients_section(ui, clients) {
+                     requests.push(request);
+@@ -183,66 +166,6 @@ impl DevicesTab {
+     }
+ }
+ 
+-fn wired_client_section(
+-    ui: &mut Ui,
+-    maybe_client: Option<&(String, ClientConnectionConfig)>,
+-    adb_download_progress: Option<f32>,
+-) -> Option<ServerRequest> {
+-    let mut request = None;
+-
+-    Frame::group(ui.style())
+-        .fill(theme::SECTION_BG)
+-        .inner_margin(egui::vec2(15.0, 12.0))
+-        .show(ui, |ui| {
+-            Grid::new("wired-client")
+-                .num_columns(2)
+-                .spacing(egui::vec2(8.0, 8.0))
+-                .show(ui, |ui| {
+-                    ui.heading("有线连接");
+-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+-                        let mut wired = maybe_client.is_some();
+-                        if alvr_gui_common::switch(ui, &mut wired).changed() {
+-                            if wired {
+-                                request = Some(ServerRequest::UpdateClientList {
+-                                    hostname: WIRED_CLIENT_HOSTNAME.to_owned(),
+-                                    action: ClientListAction::AddIfMissing {
+-                                        trusted: true,
+-                                        manual_ips: Vec::new(),
+-                                    },
+-                                });
+-                            } else {
+-                                request = Some(ServerRequest::UpdateClientList {
+-                                    hostname: WIRED_CLIENT_HOSTNAME.to_owned(),
+-                                    action: ClientListAction::RemoveEntry,
+-                                });
+-                            }
+-                        }
+-                    });
+-                    ui.end_row();
+-
+-                    if let Some(progress) = adb_download_progress.filter(|p| *p < 1.0) {
+-                        ui.horizontal(|ui| {
+-                            ui.label("ADB 下载进度");
+-                        });
+-                        ui.horizontal(|ui| {
+-                            ui.add(ProgressBar::new(progress).animate(true).show_percentage());
+-                        });
+-                        ui.end_row();
+-                    } else if let Some((_, data)) = maybe_client {
+-                        ui.horizontal(|ui| {
+-                            ui.label(&data.display_name);
+-                        });
+-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+-                            connection_label(ui, &data.connection_state);
+-                        });
+-                        ui.end_row();
+-                    }
+-                });
+-        });
+-
+-    request
+-}
+-
+ fn new_clients_section(
+     ui: &mut Ui,
+     clients: &[(String, ClientConnectionConfig)],
+diff --git a/alvr/dashboard/src/dashboard/components/settings.rs b/alvr/dashboard/src/dashboard/components/settings.rs
+index dada112..a1ed5d4 100644
+--- a/alvr/dashboard/src/dashboard/components/settings.rs
++++ b/alvr/dashboard/src/dashboard/components/settings.rs
+@@ -30,12 +30,10 @@ pub struct SettingsTab {
+     selected_top_tab_id: String,
+     streaming_profile_preset: PresetControl,
+     stream_resolution_preset: PresetControl,
+-    quest_colour_preset: PresetControl,
+     game_render_resolution_preset: PresetControl,
+     refresh_rate_preset: PresetControl,
+     game_audio_preset: Option<PresetControl>,
+     microphone_preset: Option<PresetControl>,
+-    hand_tracking_interaction_preset: PresetControl,
+     eye_face_tracking_preset: PresetControl,
+     top_level_entries: Vec<TopLevelEntry>,
+     session_settings_json: Option<json::Value>,
+@@ -75,16 +73,12 @@ impl SettingsTab {
+             selected_top_tab_id: "presets".into(),
+             streaming_profile_preset: PresetControl::new(builtin_schema::streaming_profile_schema()),
+             stream_resolution_preset: PresetControl::new(builtin_schema::stream_resolution_schema()),
+-            quest_colour_preset: PresetControl::new(builtin_schema::quest_colour_schema()),
+             game_render_resolution_preset: PresetControl::new(
+                 builtin_schema::game_render_resolution_schema(),
+             ),
+             refresh_rate_preset: PresetControl::new(builtin_schema::refresh_rate_schema()),
+             game_audio_preset: None,
+             microphone_preset: None,
+-            hand_tracking_interaction_preset: PresetControl::new(
+-                builtin_schema::hand_tracking_interaction_schema(),
+-            ),
+             eye_face_tracking_preset: PresetControl::new(builtin_schema::eye_face_tracking_schema()),
+             top_level_entries,
+             session_settings_json: None,
+@@ -103,16 +97,12 @@ impl SettingsTab {
+             .update_session_settings(&settings_json);
+         self.refresh_rate_preset
+             .update_session_settings(&settings_json);
+-        self.quest_colour_preset
+-            .update_session_settings(&settings_json);
+         if let Some(preset) = self.game_audio_preset.as_mut() {
+             preset.update_session_settings(&settings_json)
+         }
+         if let Some(preset) = self.microphone_preset.as_mut() {
+             preset.update_session_settings(&settings_json)
+         }
+-        self.hand_tracking_interaction_preset
+-            .update_session_settings(&settings_json);
+         self.eye_face_tracking_preset
+             .update_session_settings(&settings_json);
+ 
+@@ -212,15 +202,9 @@ impl SettingsTab {
+                                     let section_id = &tab.id.id;
+                                     let rows: &[&[&str]] = match section_id.as_str() {
+                                         "video" => &[
+-                                            &["preferred_codec"],
+-                                            &["pyrowave", "chroma_444"],
+-                                            &["pyrowave", "wavelet"],
+                                             &["pyrowave", "sharpening"],
+-                                            &["pyrowave", "sharpening_location"],
+-                                            &["pyrowave", "pico_dfe"],
+                                             &["pyrowave", "ll_protection"],
+                                         ],
+-                                        "headset" => &[&["controllers", "emulation_mode"]],
+                                         _ => continue,
+                                     };
+                                     for &row in rows {
+@@ -238,8 +222,6 @@ impl SettingsTab {
+                                     }
+                                 }
+                             }
+-                            path_value_pairs.extend(self.quest_colour_preset.ui(ui));
+-                            ui.end_row();
+ 
+                             if let Some(preset) = &mut self.game_audio_preset {
+                                 path_value_pairs.extend(preset.ui(ui));
+@@ -251,9 +233,6 @@ impl SettingsTab {
+                                 ui.end_row();
+                             }
+ 
+-                            path_value_pairs.extend(self.hand_tracking_interaction_preset.ui(ui));
+-                            ui.end_row();
+-
+                             path_value_pairs.extend(self.eye_face_tracking_preset.ui(ui));
+                             ui.end_row();
+                         })
+@@ -474,9 +453,9 @@ mod inset_tests {
+         let v = &manager.settings().video;
+         assert!(matches!(v.bitrate.mode, BitrateMode::Adaptive { .. }));
+         assert!(!v.pyrowave.chroma_444 && v.preferred_fps == 72.);
+-        assert!(matches!(v.transcoding_view_resolution, FrameSize::Absolute { width: 2048, height: Some(2048) }));
++        assert!(matches!(v.transcoding_view_resolution, FrameSize::Absolute { width: 3840, height: Some(3840) }));
+         toggle(&mut manager, true, true);
+-        assert!(matches!(manager.settings().video.bitrate.mode, BitrateMode::ConstantMbps(900)));
++        assert!(matches!(manager.settings().video.bitrate.mode, BitrateMode::ConstantMbps(1300)));
+     }
+ }
+ 
+@@ -651,7 +630,7 @@ fn bitrate_controls(ui: &mut Ui, settings: &mut json::Value) -> Vec<PathValuePai
+                 } else {
+                     format!("{floor} Mbps")
+                 };
+-                ui.label(text).on_hover_text("PyroWave 按每帧每像素 0.25 比特计算固定码率下限（4:2:0，4:4:4 翻倍）。低于此值时，平滑区域的实测画质低于旧编码器在 1000 Mbps、207 Hz、全屏分辨率下的表现。自动码率以此为起点，网络拥塞、编码延迟或手动上限仍可能使码率低于此值。");
++                ui.label(text).on_hover_text("PyroWave 按每帧每像素 0.25 比特计算固定码率下限（4:2:0，4:4:4 翻倍），以保证平滑区域细节清晰。自动码率以此为起点，网络拥塞、编码延迟或手动上限仍可能使码率低于此值。");
+             }
+         } else {
+             ui.label("请选择有效的分辨率和刷新率");
+diff --git a/alvr/dashboard/src/dashboard/components/settings_controls/presets/builtin_schema.rs b/alvr/dashboard/src/dashboard/components/settings_controls/presets/builtin_schema.rs
+index ce223c4..98b28cc 100644
+--- a/alvr/dashboard/src/dashboard/components/settings_controls/presets/builtin_schema.rs
++++ b/alvr/dashboard/src/dashboard/components/settings_controls/presets/builtin_schema.rs
+@@ -202,70 +202,6 @@ pub fn microphone_schema() -> PresetSchemaNode {
+     })
+ }
+ 
+-pub fn hand_tracking_interaction_schema() -> PresetSchemaNode {
+-    const HELP: &str = r"禁用后无法用手势模拟按键，适合使用 Joy-Con 等非原生手柄。\nSteamVR 输入 2.0 会为手部追踪创建独立设备。\nALVR 按键绑定可让手势模拟手柄按键，详见项目 Wiki。";
+-
+-    const PREFIX: &str = "session_settings.headset.controllers.content";
+-
+-    PresetSchemaNode::HigherOrderChoice(HigherOrderChoiceSchema {
+-        name: "Hand tracking interaction".into(),
+-        strings: [("help".into(), HELP.into())].into_iter().collect(),
+-        flags: ["steamvr-restart".into()].into_iter().collect(),
+-        options: [
+-            HigherOrderChoiceOption {
+-                display_name: "Disabled".into(),
+-                description: None,
+-                modifiers: vec![
+-                    bool_modifier("session_settings.headset.controllers.enabled", true),
+-                    bool_modifier(
+-                        &format!("{PREFIX}.hand_skeleton.content.steamvr_input_2_0"),
+-                        false,
+-                    ),
+-                    bool_modifier(
+-                        &format!("{PREFIX}.hand_tracking_interaction.enabled"),
+-                        false,
+-                    ),
+-                ],
+-                content: None,
+-            },
+-            HigherOrderChoiceOption {
+-                display_name: "SteamVR Input 2.0".into(),
+-                description: None,
+-                modifiers: vec![
+-                    bool_modifier("session_settings.headset.controllers.enabled", true),
+-                    bool_modifier(&format!("{PREFIX}.hand_skeleton.enabled"), true),
+-                    bool_modifier(
+-                        &format!("{PREFIX}.hand_skeleton.content.steamvr_input_2_0"),
+-                        true,
+-                    ),
+-                    bool_modifier(
+-                        &format!("{PREFIX}.hand_tracking_interaction.enabled"),
+-                        false,
+-                    ),
+-                ],
+-                content: None,
+-            },
+-            HigherOrderChoiceOption {
+-                display_name: "ALVR bindings".into(),
+-                description: None,
+-                modifiers: vec![
+-                    bool_modifier("session_settings.headset.controllers.enabled", true),
+-                    bool_modifier(
+-                        &format!("{PREFIX}.hand_skeleton.content.steamvr_input_2_0"),
+-                        false,
+-                    ),
+-                    bool_modifier(&format!("{PREFIX}.hand_tracking_interaction.enabled"), true),
+-                ],
+-                content: None,
+-            },
+-        ]
+-        .into_iter()
+-        .collect(),
+-        default_option_display_name: "SteamVR Input 2.0".into(),
+-        gui: ChoiceControlType::ButtonGroup,
+-    })
+-}
+-
+ pub fn eye_face_tracking_schema() -> PresetSchemaNode {
+     PresetSchemaNode::HigherOrderChoice(HigherOrderChoiceSchema {
+         name: "Eye and face tracking".into(),
+@@ -313,14 +249,13 @@ pub fn eye_face_tracking_schema() -> PresetSchemaNode {
+     })
+ }
+ 
+-/// The beta's one-click profiles, from the shared table in `alvr_session::beta`, so a fresh
+-/// install, the dashboard and the documentation agree.
++/// Pure PICO Space Pro one-click profiles from `alvr_session::beta`.
+ pub fn streaming_profile_schema() -> PresetSchemaNode {
+     PresetSchemaNode::HigherOrderChoice(HigherOrderChoiceSchema {
+         name: "streaming_profile".into(),
+         strings: [(
+             "help".into(),
+-            "新安装的 PICO 默认使用 Wi-Fi 4:4:4、700 Mbps。可选 4:2:0、600 Mbps 对比。4K 预设请求单眼 3840×3840、90 Hz、800 Mbps，实际显示周期以头显报告为准。重新选择预设可恢复该预设的参数。详见 docs/PICO-PHASE-B.md。"
++            "专为 PICO Space Pro 优化的 90 Hz / 1300 Mbps 预设，默认启用 5.6K 双层注视点渲染（4:4:4）。游戏渲染分辨率独立设置，切换预设不会覆盖；码率可在上方滑条自由调整（100–4000 Mbps）。"
+                 .into(),
+         )]
+         .into_iter()
+@@ -347,26 +282,33 @@ pub fn streaming_profile_schema() -> PresetSchemaNode {
+     })
+ }
+ 
++fn pico_eye_option_label(name: &str, (w, h): (u32, u32)) -> String {
++    format!("PICO {name} ({w}x{h} per eye)")
++}
++
+ fn panel_size_schema(
+     name: &str,
+     help: &str,
+     field: &str,
+-    percents: &[u32],
+-    max_120hz: Option<u32>,
++    default_eye: (u32, u32),
+ ) -> PresetSchemaNode {
++    let default_option_display_name = alvr_session::beta::PICO_EYE_PRESETS
++        .into_iter()
++        .find(|(_, eye)| *eye == default_eye)
++        .map(|(label, eye)| pico_eye_option_label(label, eye))
++        .unwrap_or_else(|| {
++            let (label, eye) = alvr_session::beta::PICO_EYE_PRESETS[0];
++            pico_eye_option_label(label, eye)
++        });
+     PresetSchemaNode::HigherOrderChoice(HigherOrderChoiceSchema {
+         name: name.into(),
+         strings: [("help".into(), help.into())].into_iter().collect(),
+         flags: ["steamvr-restart".into()].into_iter().collect(),
+         options: alvr_session::beta::PICO_EYE_PRESETS
+             .into_iter()
+-            .map(|(name, (w, h))| HigherOrderChoiceOption {
+-                display_name: format!("PICO {name} ({w}x{h} per eye)"),
+-                description: if (w, h) == alvr_session::beta::PICO_MAX_PRESET_EYE {
+-                    Some("保存为 5500×5500，按编码要求对齐后协商为 5504×5504。".into())
+-                } else {
+-                    Some("这里显示的是请求的单眼尺寸，实际分辨率与帧率以串流结果为准。".into())
+-                },
++            .map(|(label, (w, h))| HigherOrderChoiceOption {
++                display_name: pico_eye_option_label(label, (w, h)),
++                description: Some("这里显示的是请求的单眼尺寸，实际分辨率以串流协商结果为准。".into()),
+                 modifiers: alvr_session::beta::eye_size_assignments(field, (w, h))
+                     .into_iter()
+                     .map(|(path, value)| PresetModifier {
+@@ -376,127 +318,54 @@ fn panel_size_schema(
+                     .collect(),
+                 content: None,
+             })
+-            .chain(percents
+-            .iter()
+-            .map(|&percent| {
+-                let (width, height) = alvr_session::beta::render_scale_size(percent);
+-                let note = if percent == 100 {
+-                    ", panel"
+-                } else if max_120hz.is_some_and(|max| percent > max) {
+-                    ", below 120 Hz"
+-                } else {
+-                    ""
+-                };
+-                HigherOrderChoiceOption {
+-                    display_name: format!("{percent} % ({width}x{height} per eye{note})"),
+-                    description: None,
+-                    modifiers: alvr_session::beta::panel_size_assignments(field, percent)
+-                        .into_iter()
+-                        .map(|(path, value)| PresetModifier {
+-                            target_path: format!("session_settings.{path}"),
+-                            operation: PresetModifierOperation::Assign(value),
+-                        })
+-                        .collect(),
+-                    content: None,
+-                }
+-            }))
+             .collect(),
+-        default_option_display_name: "100 % (2064x2208 per eye, panel)".into(),
++        default_option_display_name,
+         gui: ChoiceControlType::Dropdown,
+     })
+ }
+ 
+-/// What PyroWave encodes and the headset decodes. Sets headset GPU cost; never touches the
++/// What PyroWave encodes and PICO Space Pro decodes. Sets headset GPU cost; never touches the
+ /// game render size.
+ pub fn stream_resolution_schema() -> PresetSchemaNode {
+-    let mut schema = panel_size_schema(
++    panel_size_schema(
+         "stream_resolution",
+-        "PyroWave 编码和头显解码的单眼尺寸。分辨率越高，头显 GPU 开销越大，带宽由码率决定。PICO 采用指定尺寸，百分比以 Quest 3 面板为基准。要自定义比例，请在“视频”高级设置中将“串流分辨率（自定义）”改为“指定尺寸”，启用高度后可分别设置宽高。此项不改变游戏渲染分辨率。",
++        "PyroWave 编码和 PICO Space Pro 解码的单眼尺寸。双层注视点推荐使用 5.6K 双层（5600×5176）或 5K（5120×5120），单层推荐使用 4K（3840×3840）。如需自定义宽高，请在“视频 → 高级设置与实验选项”中修改。此项不改变游戏渲染分辨率。",
+         "transcoding_view_resolution",
+-        &alvr_session::beta::STREAM_SCALES,
+-        Some(alvr_session::beta::STREAM_SCALE_120HZ_MAX),
+-    );
+-    if let PresetSchemaNode::HigherOrderChoice(choice) = &mut schema {
+-        choice.default_option_display_name = choice.options[0].display_name.clone();
+-    }
+-    schema
++        alvr_session::beta::PICO_INSET_DP_EYE,
++    )
+ }
+ 
+ /// What SteamVR asks games to render, independent of the stream (Virtual Desktop style).
+ pub fn game_render_resolution_schema() -> PresetSchemaNode {
+     panel_size_schema(
+         "game_render_resolution",
+-        "SteamVR 向游戏建议的单眼渲染尺寸，仅影响电脑 GPU 开销。PICO 使用指定尺寸，百分比以 Quest 3 面板为基准。可在“视频”高级设置中的“游戏渲染分辨率（自定义）”选择“指定尺寸”。SteamVR 请设为自定义 100%，并重启会缓存渲染尺寸的游戏。",
++        "SteamVR 向游戏建议的单眼渲染尺寸，仅影响电脑显卡负载。默认 4K（3840×3840）兼顾清晰度与帧率，高端显卡可调至 5K 或 5.6K。请将 SteamVR 渲染比例设为自定义 100%，修改后重启游戏生效。",
+         "emulated_headset_view_resolution",
+-        &alvr_session::beta::GAME_RENDER_SCALES,
+-        None,
++        alvr_session::beta::PICO_4K_EYE,
+     )
+ }
+ 
+-/// The OpenXR colour space the headset shows the stream in (`video.pyrowave.quest_color_space`).
+-pub fn quest_colour_schema() -> PresetSchemaNode {
+-    PresetSchemaNode::HigherOrderChoice(HigherOrderChoiceSchema {
+-        name: "quest_colour".into(),
+-        strings: [
+-            ("display_name".into(), "色彩".into()),
+-            (
+-                "help".into(),
+-                "鲜艳模式使用 Quest 3 原生广色域，与 Virtual Desktop 及多数 Quest 应用一致，饱和度更高、白色偏冷。准确模式采用 Rec. 709，更接近电脑显示器，在 Quest 3 上略淡。PICO 使用 SDR BT.709，不请求 Quest 运行时色域。"
+-                    .into(),
+-            ),
+-        ]
+-        .into_iter()
+-        .collect(),
+-        flags: ["steamvr-restart".into()].into_iter().collect(),
+-        options: [("Vivid (Quest)", true), ("Accurate (Rec. 709)", false)]
+-            .into_iter()
+-            .map(|(name, quest)| HigherOrderChoiceOption {
+-                display_name: name.into(),
+-                description: None,
+-                modifiers: vec![bool_modifier(
+-                    "session_settings.video.pyrowave.quest_color_space",
+-                    quest,
+-                )],
+-                content: None,
+-            })
+-            .collect(),
+-        default_option_display_name: "Accurate (Rec. 709)".into(),
+-        gui: ChoiceControlType::ButtonGroup,
+-    })
+-}
+-
+-/// Preference list, not evidence that the connected runtime provides these rates.
++/// Refresh rates applicable to PICO Space Pro.
+ pub fn refresh_rate_schema() -> PresetSchemaNode {
+     PresetSchemaNode::HigherOrderChoice(HigherOrderChoiceSchema {
+         name: "refresh_rate".into(),
+         strings: [(
+             "help".into(),
+-            "PICO 仅在头显支持时请求 90 Hz，实测显示周期会写入日志。以下高刷新率选项适用于 Quest。90/120 Hz 为常用值，144/207 Hz 会检测帧周期。Quest 3 在 144–207 Hz 下保持 4128×2208，最高 240 Hz 的缩放模式为 3104×1664。选择 165、180、200 或 240 Hz 会启用 USB 面板设置，降至 120 Hz 或更低时恢复。其他整数刷新率请在“视频”中设置首选帧率并开启 USB 面板设置。"
++            "PICO Space Pro 推荐使用 90 Hz（72 Hz 仅在头显系统提供该档位时生效）。修改后将重新连接并按需重启 SteamVR。"
+                 .into(),
+         )]
+         .into_iter()
+         .collect(),
+         flags: ["steamvr-restart".into()].into_iter().collect(),
+-        options: [72, 80, 90, 120, 144, 165, 180, 200, 207, 240]
++        options: [72, 90]
+             .into_iter()
+             .map(|hz| HigherOrderChoiceOption {
+                 display_name: format!("{hz} Hz"),
+                 description: None,
+-                modifiers: {
+-                    let mut modifiers = vec![num_modifier(
+-                        "session_settings.video.preferred_fps",
+-                        &format!("{:?}", hz as f32),
+-                    )];
+-                    // The runtime grants these only when the panel is forced to them; let the PC
+-                    // set the panel over USB (natively up to 207 Hz, scaled above).
+-                    if matches!(hz, 165 | 180 | 200 | 240) {
+-                        modifiers.push(bool_modifier(
+-                            "session_settings.video.pyrowave.quest3_240hz_display_scaling",
+-                            true,
+-                        ));
+-                    }
+-                    modifiers
+-                },
++                modifiers: vec![num_modifier(
++                    "session_settings.video.preferred_fps",
++                    &format!("{:?}", hz as f32),
++                )],
+                 content: None,
+             })
+             .collect(),
+@@ -518,7 +387,7 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn streaming_profile_lists_the_product_modes_first() {
++    fn streaming_profile_lists_only_pico_space_pro_presets() {
+         let schema = choice(streaming_profile_schema());
+         let names = schema
+             .options
+@@ -528,39 +397,16 @@ mod tests {
+         assert_eq!(
+             names,
+             [
+-                beta::PICO_WIFI_444,
+-                beta::PICO_WIFI_420,
+-                beta::DFE_PROFILES[0],
+-                beta::DFE_PROFILES[1],
+-                beta::DFE_PROFILES[2],
+-                beta::PICO_WIFI_4K,
+-                beta::PICO_WIFI_4K_DFE, beta::PICO_4K_DFE_BALANCED, beta::PICO_4K_DFE_STRONG,
+                 beta::PICO_WIFI_INSET,
+-                "Quest 3 Quality 120 Hz",
+-                "Quest 3 Godlike 120 Hz",
+-                "Quest 3 Godlike 90 Hz",
+-                "Quest 3 Colour 4:4:4 120 Hz",
+-                "Quest 3 Wi-Fi Quality 120 Hz",
+-                "Quest 3 Wi-Fi 90 Hz",
+-                "Quest 3 Competitive 207 Hz",
+-                "Quest 3 Starter 72 Hz",
+-                "Quest 3 PyroWave native 120 Hz (measured)",
+-                "Quest 3 PyroWave 207 Hz (measured)",
+-                "Quest 3 PyroWave 240 Hz scaled panel (measured)",
+-                "H.264 comparison",
+-                "HEVC comparison",
+-                "AV1 comparison"
++                beta::PICO_WIFI_INSET_5K,
++                beta::PICO_WIFI_4K_DFE,
++                beta::PICO_WIFI_4K,
+             ]
+         );
+         assert_eq!(
+             schema.default_option_display_name,
+             beta::RECOMMENDED_PROFILE
+         );
+-        assert_eq!(
+-            schema.options.iter().find(|o| o.display_name == beta::STARTER_PROFILE).unwrap().description.as_deref(),
+-            Some(beta::STARTER_SUBTITLE)
+-        );
+-        // every assignment of the shared profile table, under session_settings
+         let profile = &beta::streaming_profiles()[0];
+         assert_eq!(schema.options[0].modifiers.len(), profile.assignments.len());
+         for (modifier, (path, value)) in
+@@ -593,21 +439,22 @@ mod tests {
+             })
+     }
+ 
+-    const PICO_LABELS: [&str; 9] = [
+-        "PICO Wi-Fi baseline (2048x2048 per eye)",
++    const PICO_LABELS: [&str; 5] = [
+         "PICO 3K (3072x3072 per eye)",
+-        "PICO 4K (3552x3840 per eye)",
+         "PICO 4K (3840x3840 per eye)",
+-        "PICO 4K+ (4096x4096 per eye)",
+         "PICO 4.5K (4608x4608 per eye)",
+         "PICO 5K (5120x5120 per eye)",
+-        "PICO Max (5500x5500 per eye)",
+         "PICO 5.6K Inset (5600x5176 per eye)",
+     ];
+ 
+     fn assert_pico_resolutions(schema: &HigherOrderChoiceSchema, field: &str) {
+-        let sizes = [(2048, 2048), (3072, 3072), (3552, 3840), (3840, 3840),
+-                     (4096, 4096), (4608, 4608), (5120, 5120), (5500, 5500), (5600, 5176)];
++        let sizes = [
++            (3072, 3072),
++            (3840, 3840),
++            (4608, 4608),
++            (5120, 5120),
++            (5600, 5176),
++        ];
+         for (i, (w, h)) in sizes.into_iter().enumerate() {
+             assert_eq!(size_value(schema, i, field, "width"), Some(w.into()));
+             assert_eq!(size_value(schema, i, field, "height.content"), Some(h.into()));
+@@ -616,111 +463,59 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn stream_resolution_separates_pico_from_quest_panel_scales_and_leaves_game_render_alone() {
++    fn stream_resolution_offers_only_pico_sizes_and_leaves_game_render_alone() {
+         let schema = choice(stream_resolution_schema());
+         let names = schema
+             .options
+             .iter()
+             .map(|o| o.display_name.as_str())
+             .collect::<Vec<_>>();
++        assert_eq!(names, PICO_LABELS);
+         assert_eq!(
+-            names[PICO_LABELS.len()..],
+-            [
+-                "50 % (1032x1104 per eye)",
+-                "60 % (1238x1325 per eye)",
+-                "70 % (1445x1546 per eye)",
+-                "80 % (1651x1766 per eye)",
+-                "90 % (1858x1987 per eye)",
+-                "100 % (2064x2208 per eye, panel)",
+-                "110 % (2270x2429 per eye)",
+-                "120 % (2477x2650 per eye, below 120 Hz)",
+-                "125 % (2580x2760 per eye, below 120 Hz)",
+-                "135 % (2786x2981 per eye, below 120 Hz)",
+-                "150 % (3096x3312 per eye, below 120 Hz)",
+-            ]
++            schema.default_option_display_name,
++            "PICO 5.6K Inset (5600x5176 per eye)"
+         );
+-        assert!(schema
+-            .options
+-            .iter()
+-            .any(|o| o.display_name == schema.default_option_display_name));
+         for option in 0..schema.options.len() {
+             assert_eq!(sizes_set(&schema, option), ["transcoding_view_resolution"]);
+         }
+-        assert_eq!(names[..PICO_LABELS.len()], PICO_LABELS);
+         assert_pico_resolutions(&schema, "transcoding_view_resolution");
+     }
+ 
+     #[test]
+-    fn game_render_resolution_goes_above_the_panel_without_touching_the_stream() {
++    fn game_render_resolution_offers_only_pico_sizes_and_defaults_to_4k() {
+         let schema = choice(game_render_resolution_schema());
+         let names = schema
+             .options
+             .iter()
+             .map(|o| o.display_name.as_str())
+             .collect::<Vec<_>>();
+-        assert_eq!(
+-            names[PICO_LABELS.len()..],
+-            [
+-                "100 % (2064x2208 per eye, panel)",
+-                "125 % (2580x2760 per eye)",
+-                "150 % (3096x3312 per eye)",
+-                "175 % (3612x3864 per eye)",
+-                "200 % (4128x4416 per eye)",
+-            ]
+-        );
++        assert_eq!(names, PICO_LABELS);
+         assert_eq!(
+             schema.default_option_display_name,
+-            "100 % (2064x2208 per eye, panel)"
++            "PICO 4K (3840x3840 per eye)"
+         );
+         for option in 0..schema.options.len() {
+             assert_eq!(sizes_set(&schema, option), ["emulated_headset_view_resolution"]);
+         }
+-        assert_eq!(names[..PICO_LABELS.len()], PICO_LABELS);
+         assert_pico_resolutions(&schema, "emulated_headset_view_resolution");
+-        assert_eq!(size_value(&schema, PICO_LABELS.len() + 2, "emulated_headset_view_resolution", "width"), Some(3096.into()));
+-    }
+-
+-    #[test]
+-    fn colour_keeps_the_quest_choice_but_defaults_to_rec709_for_pico() {
+-        let schema = choice(quest_colour_schema());
+-        assert_eq!(schema.default_option_display_name, schema.options[1].display_name);
+-        for (option, quest) in schema.options.iter().zip([true, false]) {
+-            assert_eq!(option.modifiers.len(), 1);
+-            assert_eq!(
+-                option.modifiers[0].target_path,
+-                "session_settings.video.pyrowave.quest_color_space"
+-            );
+-            let PresetModifierOperation::Assign(value) = &option.modifiers[0].operation;
+-            assert_eq!(value, &serde_json::Value::Bool(quest));
+-        }
+-        assert!(!alvr_session::SessionConfig::default()
+-            .session_settings
+-            .video
+-            .pyrowave
+-            .quest_color_space);
+     }
+ 
+     #[test]
+-    fn refresh_rate_offers_what_the_headset_runs() {
++    fn refresh_rate_offers_only_pico_space_pro_rates() {
+         let schema = choice(refresh_rate_schema());
+         let names = schema
+             .options
+             .iter()
+             .map(|o| o.display_name.as_str())
+             .collect::<Vec<_>>();
+-        assert_eq!(
+-            names,
+-            ["72 Hz", "80 Hz", "90 Hz", "120 Hz", "144 Hz", "165 Hz", "180 Hz", "200 Hz", "207 Hz", "240 Hz"]
+-        );
++        assert_eq!(names, ["72 Hz", "90 Hz"]);
+         assert_eq!(schema.default_option_display_name, "90 Hz");
+-        let enables_helper = |name: &str| {
+-            schema.options.iter().find(|o| o.display_name == name).unwrap().modifiers.len() == 2
+-        };
+-        for forced in ["165 Hz", "180 Hz", "200 Hz", "240 Hz"] {
+-            assert!(enables_helper(forced), "{forced}");
+-        }
+-        for requested in ["120 Hz", "144 Hz", "207 Hz"] {
+-            assert!(!enables_helper(requested), "{requested}");
++        for option in &schema.options {
++            assert_eq!(option.modifiers.len(), 1);
++            assert_eq!(
++                option.modifiers[0].target_path,
++                "session_settings.video.preferred_fps"
++            );
+         }
+     }
+ }
+diff --git a/alvr/dashboard/src/dashboard/components/test_report.rs b/alvr/dashboard/src/dashboard/components/test_report.rs
+index db3b7cc..7c2e6dd 100644
+--- a/alvr/dashboard/src/dashboard/components/test_report.rs
++++ b/alvr/dashboard/src/dashboard/components/test_report.rs
+@@ -558,11 +558,11 @@ mod tests {
+         assert_eq!(r["settings"]["profile"], beta::RECOMMENDED_PROFILE);
+         assert_eq!(r["settings"]["codec"], "PyroWave");
+         assert_eq!(r["settings"]["chroma"], "4:4:4");
+-        assert_eq!(r["settings"]["bitrate_mbps"], 700);
++        assert_eq!(r["settings"]["bitrate_mbps"], 1300);
+         assert_eq!(r["settings"]["refresh_hz"], 90.0);
+-        assert_eq!(r["settings"]["render_per_eye"], json!([2048, 2048]));
++        assert_eq!(r["settings"]["render_per_eye"], json!([5600, 5176]));
+         assert!(r["settings"]["render_scale_percent"].is_null());
+-        assert_eq!(r["settings"]["game_render_per_eye"], json!([3096, 3312]));
++        assert_eq!(r["settings"]["game_render_per_eye"], json!([3840, 3840]));
+         assert_eq!(r["settings"]["render_downsample_filter"], "Lanczos");
+         assert_eq!(r["settings"]["pyrowave"]["transport"], "UDP");
+         assert_eq!(r["settings"]["advanced_changes"], json!([]));
+diff --git a/alvr/dashboard/src/dashboard/zh_cn.rs b/alvr/dashboard/src/dashboard/zh_cn.rs
+index 722029a..928cecc 100644
+--- a/alvr/dashboard/src/dashboard/zh_cn.rs
++++ b/alvr/dashboard/src/dashboard/zh_cn.rs
+@@ -615,26 +615,26 @@ pub(super) fn description(id: &str, key: &str, original: &str) -> Option<&'stati
+         ("framerate_reset_threshold_multiplier", "help") => "游戏帧率低于刷新率时，单帧大小最多可达满帧时的多少倍。",
+         ("history_size", "help") => "用于平滑计算结果的历史样本数。",
+         ("image_corruption_fix", "help") => "每次改变码率后请求一帧 IDR 关键帧。仅对 AMD 显卡有效。",
+-        ("preferred_codec", "help") => "PyroWave 采用帧内小波编码，由头显 GPU 解码。H.264 使用针对头显调校的 ALVR 硬件编解码。",
+-        ("pyrowave", "notice") => "默认使用 4:2:0，开启全色度采样可切换到 4:4:4。两者均保留完整亮度分辨率，画面各处采样均匀。码率需单独设置。",
++        ("preferred_codec", "help") => "PICO Space Pro 推荐使用 PyroWave 帧内小波编码（头显 GPU 解码）。H.264 / HEVC 仅作硬件编码备用。",
++        ("pyrowave", "notice") => "PICO Space Pro 默认使用 4:4:4 全色度与 CDF 5/3 小波，码率在上方单独调节。",
+         ("pico_dfe", "help") => "PWS2 在私有局域网内获 Android 眼动权限后会自动共享视线。需使用 90 Hz、4:4:4、轻度周边压缩和固定码率（含抗丢包开销的 IP 总上限为 100–4000 Mbps）。修改上限会重新连接。",
+-        ("pico_inset", "help") => "开启后使用 90 Hz、4:4:4 双投影，单眼 5120×5120 或 5600×5176。获 Android 眼动权限后在私有局域网内自动共享视线。关闭后回到单层，同时关闭眼动、DFE 和 FFR，超出安全范围的分辨率会还原为 3840×3840。在头显端应用关闭设置会立即停止共享。此操作可能重启 SteamVR。",
+-        ("light_foveated_encoding", "help") => "压缩单眼画面边缘，双眼重叠的中心区域保持原分辨率。减少编码像素，重建画面大小不变。Quest 3 需配套客户端，请对比画质和帧间隔。关闭时全帧编码。修改后重启 SteamVR。",
+-        ("foveation_profile", "help") => "仅周边压缩开启时生效。PICO DFE 的中心随视线水平和垂直移动。轻度（默认）、均衡、强分别保留 80%、68%、60% 的中心区域，单眼 3840 时约节省 13%、25%、36% 的编码像素。Quest 固定模式使用独立双眼参数。均衡和强尚未完成头显内画质验证。修改后重启 SteamVR。",
++        ("pico_inset", "help") => "开启后使用 90 Hz、4:4:4 双投影，单眼 5600×5176 或 5120×5120。获 Android 眼动权限后在私有局域网内自动共享视线。关闭后回到单层，同时关闭眼动、DFE 和 FFR，超出安全范围的分辨率会还原为 3840×3840。在头显端应用关闭设置会立即停止共享。此操作可能重启 SteamVR。",
++        ("light_foveated_encoding", "help") => "压缩单眼画面边缘，保持中心区域为原分辨率。减少编码像素，重建画面大小不变。关闭时全帧编码。修改后重启 SteamVR。",
++        ("foveation_profile", "help") => "仅周边压缩开启时生效。PICO DFE 的中心随视线水平和垂直移动。轻度（默认）、均衡、强分别保留 80%、68%、60% 的中心区域，单眼 3840 时约节省 13%、25%、36% 的编码像素。修改后重启 SteamVR。",
+         ("chroma_444", "help") => "关闭时使用 4:2:0，色度宽高减半，亮度保持原分辨率。开启时使用 4:4:4。修改后重启 SteamVR。",
+-        ("transport", "help") => "仅影响 Wi-Fi，USB 始终使用有线连接。UDP 丢包时跳过该帧。TCP 会重传，超出链路承载能力时会排队并增加延迟。Wi-Fi 6E、1500 Mbps 测试中，TCP 估算延迟达 112 ms，UDP 为 42 ms。1000–1250 Mbps 下 UDP 表现相当或更好。",
+-        ("wavelet", "help") => "CDF 9/7 用作画质基准。CDF 5/3 和实验性 Haar 需要计算着色器。Haar 的逆变换更短，请对比画质与持续帧率后再选择。",
+-        ("decode_path", "help") => "自动模式在 Quest 3 上使用计算着色器。可手动对比计算与片元着色器。CDF 5/3 和 Haar 必须用计算着色器。",
+-        ("render_downsample_filter", "help") => "控制电脑如何将游戏画面缩小到串流分辨率，对所有编码格式生效。自适应双三次会综合每个串流像素覆盖的游戏像素。提高游戏分辨率可改善清晰度，不增加带宽或头显解码负载。尺寸相同时直接输出。三叶 Lanczos 保留更多细节，边缘光晕稍强，本步骤的 GPU 开销约为双三次的 1.8 倍。单次采样供旧版对比。修改后重启 SteamVR。",
+-        ("quest3_240hz_display_scaling", "help") => "Quest 3 通过 USB 选择超过 120 Hz 的刷新率后，电脑会唤醒头显、设置面板并重启客户端确认。最高 207 Hz 保持 4128×2208，更高时切换到 3104×1664 缩放模式，建议单眼串流 1280×1376 至 1552×1664。选择 120 Hz 或更低，或退出 SteamVR 后恢复原值。在此之前 Virtual Desktop 等其他 VR 应用也受影响。",
+-        ("quest3_max_gpu_clock", "help") => "USB 串流时将 Quest 3 的 GPU 锁定在 7 级（690 MHz，通常约 640 MHz），结束后恢复。超采样、207 或 240 Hz 下受 GPU 解码限制时，实测每秒多显示 4–9 个新帧，原生 120 Hz 无变化。发热增加，持续温度未测。修改后客户端会重启。",
+-        ("quest_color_space", "help") => "开启后使用头显广色域，与 Virtual Desktop 及多数 Quest 应用一致，色彩更鲜艳、白色偏冷。关闭后使用 Rec. 709，电脑游戏颜色更准确，但在 Quest 3 上略淡。所有编码格式均在开始串流时生效。",
+-        ("wired_video_connections", "help") => "仅限 USB。每帧分散到多条专用连接（通过 adb 转发端口 9950–9953）。单条连接上限约 2 Gbps。207 Hz 下，两条连接在 1000 和 1500 Mbps 时分别减少约 0.7 和 1.8 ms 网络耗时。四条连接在 1000 和 2000 Mbps 下进一步降低 p99 约 2.6–2.7 ms，帧率不变。设为 0 或客户端无响应时使用原 ALVR 串流连接。修改后重启 SteamVR。",
+-        ("sharpening", "help") => "仅对 PyroWave 的亮度通道锐化，0 为关闭。可补偿降采样和镜头校正造成的模糊，也会放大噪点。串流分辨率 100% 时建议从 50 开始，125% 时可试 30。执行位置由“锐化位置”决定。修改后重启 SteamVR。",
+-        ("sharpening_location", "help") => "电脑端在编码前锐化整幅画面，不占头显算力。120 Hz、1500 Mbps 离线测试中画质不低于头显端。头显端只锐化单眼中心宽高各 60% 的区域。USB、强度 50 时，207 Hz 下约少 5 FPS，120 Hz、125% 串流分辨率下约少 8 FPS。轻度周边压缩时不执行头显锐化。修改后重启 SteamVR。",
+-        ("game_frames_only", "help") => "游戏帧率较低时，SteamVR 通常会按新头部朝向重复显示旧帧。开启后只发送游戏新帧，由头显重复显示并校正旋转。配合按实际帧率分配码率，USB、207 Hz、1000 Mbps 下，120 FPS 游戏每帧从 604 KB 增至 1025 KB。满帧游戏不受影响，未收到游戏帧时仍逐帧发送。不会发送 SteamVR 运动平滑合成帧。修改后重启 SteamVR。",
+-        ("skip_invisible_detail", "help") => "开启后，当剩余细节低于头显可分辨的程度时停止编码。简单场景可节省带宽并加快解码，复杂场景仍可用满码率。单眼 3072×3216、每帧 2.78 MB 下，照片降至 0.66–0.83 MB，文字密集画面降至 2.4–2.5 MB。关闭后每帧用满码率。修改后重启 SteamVR。",
+-        ("latency_stamp", "help") => "在双眼中心下方显示电脑计时器（ms）和两个帧奇偶标记。将运行 tools/quest3/latency_clock.py 的显示器与头显镜片同框拍摄，可测合成到发光的延迟。游玩时请关闭。修改后重启 SteamVR。",
++        ("transport", "help") => "UDP 丢包时跳过该帧以保持低延迟（推荐，双层注视点与 DFE 固定使用 UDP）。TCP 会重传，在 Wi-Fi 拥塞时可能排队并增加延迟。",
++        ("wavelet", "help") => "PICO Space Pro 推荐使用 CDF 5/3（双层注视点与 DFE 固定使用 CDF 5/3）。CDF 9/7 用作画质基准，Haar 为实验性快速逆变换。",
++        ("decode_path", "help") => "PICO Space Pro 上 CDF 5/3 与 Haar 必须使用计算着色器解码。",
++        ("render_downsample_filter", "help") => "控制电脑如何将游戏画面缩放到串流分辨率。自适应 Lanczos 保留更多细节（默认）；自适应双三次 GPU 开销略低；单次采样供旧版对比。修改后重启 SteamVR。",
++        ("quest3_240hz_display_scaling", "help") => "已隐藏（不适用于 PICO Space Pro）。",
++        ("quest3_max_gpu_clock", "help") => "已隐藏（不适用于 PICO Space Pro）。",
++        ("quest_color_space", "help") => "已隐藏（不适用于 PICO Space Pro）。",
++        ("wired_video_connections", "help") => "已隐藏（不适用于 PICO Space Pro）。",
++        ("sharpening", "help") => "仅对 PyroWave 的亮度通道锐化，0 为关闭。可补偿降采样和镜头校正造成的模糊，默认 30 为均衡值。修改后重启 SteamVR。",
++        ("sharpening_location", "help") => "电脑端在编码前锐化整幅画面，不占头显算力（默认推荐）。头显端只锐化单眼中心区域并增加头显解码负担。修改后重启 SteamVR。",
++        ("game_frames_only", "help") => "游戏帧率低于刷新率时，仅发送游戏新帧，由头显重投影补帧。满帧游戏不受影响，不会发送 SteamVR 运动平滑合成帧。修改后重启 SteamVR。",
++        ("skip_invisible_detail", "help") => "开启后，当剩余细节低于人眼可分辨程度时停止编码，简单场景发送更小的数据包并加快解码；复杂场景仍使用完整码率。关闭后每帧用满码率。修改后重启 SteamVR。",
++        ("latency_stamp", "help") => "在双眼中心下方显示电脑计时器与帧奇偶标记，仅用于光学延迟诊断。游玩时请保持关闭。修改后重启 SteamVR。",
+         ("force_enable", "help") => "在手机客户端上强制启用。",
+         ("follow_gaze", "help") => "根据头显眼动追踪结果，分别移动双眼画面的高清区域。关闭时固定在视野中央。",
+         ("max_buffering_frames", "help") => "增大缓冲可减少卡顿，也会增加延迟。",
+@@ -663,7 +663,7 @@ pub(super) fn description(id: &str, key: &str, original: &str) -> Option<&'stati
+         ("force_software_decoder", "help") => "尝试在头显上使用较慢的软件解码器，以绕过硬件解码器故障。",
+         ("transcoding_view_resolution", "help") => "PyroWave 编码和头显解码的单眼尺寸，决定头显 GPU 负载。带宽由码率决定，游戏渲染分辨率可单独设置。",
+         ("emulated_headset_view_resolution", "help") => "SteamVR 向游戏建议的单眼渲染尺寸。电脑会将其缩小到串流分辨率，调高只增加电脑 GPU 负载。请将 SteamVR 渲染分辨率设为自定义 100%。",
+-        ("preferred_fps", "help") => "请选用头显支持的刷新率。Quest 3 在 144–207 Hz 下使用完整面板，208–240 Hz 下使用缩放模式。72、80、90、120、144、207 Hz 可直接请求，其他频率需通过 USB 设置面板。修改后重启 SteamVR。",
++        ("preferred_fps", "help") => "PICO Space Pro 推荐使用 90 Hz（若系统提供 72 Hz 也可切换）。修改后重启 SteamVR。",
+         ("adapter_index", "help") => "一般无需修改显卡索引。",
+         ("upscaling", "help") => "在头显端使用骁龙游戏超分辨率技术放大画面。",
+         ("edge_direction", "help") => "按边缘方向放大可改善画质，略微增加性能开销。",
+@@ -696,10 +696,10 @@ pub(super) fn description(id: &str, key: &str, original: &str) -> Option<&'stati
+         ("publish", "help") => "关闭可暂时停止发送数据。",
+         ("max_prediction_ms", "help") => "限制头部和手柄的最大预测时间，避免加载时过度抖动。",
+         ("extrapolate_late_head_poses", "help") => "若一帧内未收到头部追踪数据（例如 Wi-Fi 繁忙导致延迟），电脑会根据最新姿态与速度推算这一帧的位置并渲染。头显按相同方式重投影。关闭后重复使用上一姿态。",
+-        ("stream_protocol", "help") => "仅影响 Wi-Fi 上的追踪、统计和音频，USB 始终使用 TCP。UDP 的迟到包不阻塞后续数据。Wi-Fi 6E、120 Hz、1250 Mbps 下，UDP 与 TCP 复用旧姿态的帧分别占 2.9% 和 4.2%。TCP 按序重传，UDP 音频卡顿时可试用。",
++        ("stream_protocol", "help") => "Wi-Fi 下的追踪、统计和音频协议。UDP 迟到包不阻塞后续数据（推荐）；TCP 按序重传，若 UDP 音频卡顿可切换尝试。",
+         ("auto_trust_clients", "help") => "允许未经确认的客户端直接连接。出于安全考虑，建议关闭。",
+-        ("wired_client_type", "help") => "建立有线连接时要查找的客户端发行版本。",
+-        ("wired_client_autolaunch", "help") => "建立有线连接时尝试自动启动客户端。",
++        ("wired_client_type", "help") => "已隐藏（不适用于 PICO Space Pro）。",
++        ("wired_client_autolaunch", "help") => "已隐藏（不适用于 PICO Space Pro）。",
+         ("enable_on_connect_script", "help") => "头显连接时运行 session.json 同目录下的 on_connect.bat（如有），环境变量 ACTION 设为 connect。",
+         ("enable_on_disconnect_script", "help") => "头显断开时运行 session.json 同目录下的 on_disconnect.bat（如有），环境变量 ACTION 设为 disconnect。",
+         ("allow_untrusted_http", "help") => "允许浏览器通过跨域请求远程控制 ALVR 设置。",
+@@ -721,27 +721,14 @@ pub(super) fn description(id: &str, key: &str, original: &str) -> Option<&'stati
+ pub(super) fn preset_option(group: &str, id: &str) -> String {
+     if group == "streaming_profile" {
+         return id
+-            .replace("Dual-Projection Inset", "双层注视点渲染")
+-            .replace("Balanced", "均衡")
+-            .replace("Strong", "强")
+-            .replace("Quality", "高画质")
+-            .replace("Godlike", "极致")
+-            .replace("Colour", "全色度")
+-            .replace("Competitive", "竞技")
+-            .replace("Starter", "入门")
+-            .replace("comparison", "对比")
+-            .replace("scaled panel", "缩放面板")
+-            .replace("native", "原生")
+-            .replace("(measured)", "（实测）");
++            .replace("Dual-Projection Inset", "双层注视点")
++            .replace("Single-Layer", "纯单层")
++            .replace("DFE", "眼动 DFE");
+     }
+     if matches!(group, "stream_resolution" | "game_render_resolution") {
+         return id
+-            .replace("Wi-Fi baseline", "Wi-Fi 基准")
+-            .replace("Max", "最高")
+             .replace("Inset", "双层")
+-            .replace("per eye", "每眼")
+-            .replace(", panel", "，原生面板")
+-            .replace(", below 120 Hz", "，低于 120 Hz");
++            .replace("per eye", "每眼");
+     }
+     match (group, id) {
+         (_, "Enabled") => "启用",
+@@ -751,8 +738,6 @@ pub(super) fn preset_option(group: &str, id: &str) -> String {
+         ("Hand tracking interaction", "SteamVR Input 2.0") => "SteamVR 输入 2.0",
+         ("Hand tracking interaction", "ALVR bindings") => "ALVR 按键绑定",
+         ("Eye and face tracking", "VRChat Eye OSC") => "VRChat 眼动 OSC",
+-        ("quest_colour", "Vivid (Quest)") => "鲜艳（Quest）",
+-        ("quest_colour", "Accurate (Rec. 709)") => "准确（Rec. 709）",
+         // Includes user-defined audio device names.
+         _ => id,
+     }
+@@ -762,24 +747,10 @@ pub(super) fn preset_option(group: &str, id: &str) -> String {
+ pub(super) fn profile_description<'a>(id: &str, fallback: &'a str) -> &'a str {
+     use alvr_session::beta::*;
+     match id {
+-        PICO_WIFI_444 | PICO_WIFI_420 => "基准配置。Wi-Fi UDP、CDF 5/3、全范围 BT.709，单眼固定 2048×2048，不启用眼动或注视点渲染。预设刷新率为请求值。",
+-        PICO_WIFI_4K => "单眼固定 3840×3840，全范围 BT.709、4:4:4、CDF 5/3。目标为 90 Hz、800 Mbps，请单独设置游戏渲染分辨率。",
+-        PICO_WIFI_4K_DFE => "单眼展开至 3840×3840，CDF 5/3、4:4:4、轻度 DFE。目标 90 Hz，IP 上限 800 Mbps，修改上限后重新连接。获得 Android 眼动权限后在私有局域网内自动共享视线。",
+-        PICO_4K_DFE_BALANCED | PICO_4K_DFE_STRONG => "单层 DFE、单眼 3840×3840、4:4:4，IP 上限 800 Mbps，目标 90 Hz。获得 Android 眼动权限后在私有局域网内自动共享视线。",
+-        PICO_WIFI_INSET => "目标 90 Hz，IP 上限 900 Mbps，4:4:4。单眼虚拟分辨率 5120×5120，高清区域 2304×2304。请将游戏渲染设为相同尺寸（SteamVR 100%）。获得 Android 眼动权限后在私有局域网内自动共享视线。在头显端关闭即停止共享。",
+-        id if DFE_PROFILES.contains(&id) => "获得 Android 眼动权限后在私有局域网内自动共享视线。传输未加密，请仅使用可信 Wi-Fi。更改固定 IP 上限会重新连接。刷新率为请求值。",
+-        QUALITY_PROFILE => "推荐 USB。120 Hz、单眼 110%（2272×2432）、CDF 5/3、1500 Mbps、Lanczos 降采样、电脑锐化 30，使用最高 GPU 频率。建议游戏渲染分辨率至少为 150%。",
+-        GODLIKE_PROFILE => "USB、120 Hz、单眼 3072×3216、Haar、1500 Mbps、最高 GPU 频率。实测 115–118 FPS，渐变处可能有轻微色块。游戏渲染建议设为 150%。",
+-        GODLIKE_90_PROFILE => "USB、90 Hz、单眼 3072×3216、CDF 5/3、1500 Mbps、最高 GPU 频率。每帧比 120 Hz 多三分之一数据，实测 89–90 FPS。游戏渲染建议设为 150%。",
+-        COLOUR_PROFILE => "USB、120 Hz、Haar、1500 Mbps、4:4:4 全色度。彩色文字与边缘更清晰，实测 118–120 FPS。游戏渲染建议至少为 150%。",
+-        WIFI_QUALITY_PROFILE => "Wi-Fi 6E、120 Hz、单眼 110%、CDF 5/3、UDP 1000 Mbps、Lanczos 降采样、电脑锐化 30。电脑需接网线，头显靠近 6 GHz 接入点。游戏渲染建议至少为 150%。",
+-        WIFI_90_PROFILE => "Wi-Fi 6 或 6E、90 Hz、完整面板分辨率、CDF 5/3、UDP 700 Mbps。适合无法承载 1000 Mbps 的链路。游戏渲染建议至少为 150%。",
+-        COMPETITIVE_PROFILE => "USB、207 Hz、单眼 2080×2208、CDF 5/3、1000 Mbps、最高 GPU 频率、电脑锐化 60。Horizon OS 构建 209 可能限制在 120 Hz，可改用高画质 120 Hz。",
+-        STARTER_PROFILE => "通用兼容模式。72 Hz、400 Mbps、完整面板、CDF 9/7、4:2:0，Wi-Fi 使用 UDP。无法开始串流或频繁卡顿时可尝试。",
+-        id if id == MEASURED_PROFILES[0].0 => "实测参考。Haar、4:2:0、1000 Mbps、完整面板。现推荐高画质 120 Hz。",
+-        id if id == MEASURED_PROFILES[1].0 => "USB 短时实测约 195 个新帧/秒。单眼 2080×2208、Haar、4:2:0、1000 Mbps、最高 GPU 频率。现推荐竞技 207 Hz。",
+-        id if id == MEASURED_PROFILES[2].0 => "实验模式。USB 缩放面板 240 Hz、单眼 1440×1536、最高 GPU 频率。短测约 223–228 个新帧/秒。Horizon OS 构建 209 可能已限制该模式。",
+-        H264_PROFILE | "HEVC comparison" | "AV1 comparison" => "硬件编码对比基准。200 Mbps、120 Hz、完整面板分辨率。可与 PyroWave 对比清晰度。",
++        PICO_WIFI_INSET => "默认推荐。90 Hz、1300 Mbps、4:4:4，单眼虚拟 5600×5176（原生 1.08:1 视野比例）+ 2304×2304 高清注视点。游戏渲染可按显卡设为 4K / 5K / 5.6K（SteamVR 保持 100%），获眼动权限后在私有局域网自动跟随视线。",
++        PICO_WIFI_INSET_5K => "90 Hz、1300 Mbps、4:4:4，单眼虚拟 5120×5120 + 2304×2304 高清注视点。获眼动权限后在私有局域网自动跟随视线，在头显端关闭即停止共享。",
++        PICO_WIFI_4K_DFE => "单层眼动注视点渲染，单眼展开至 3840×3840，90 Hz、1300 Mbps、4:4:4、CDF 5/3。获眼动权限后在私有局域网自动跟随视线。",
++        PICO_WIFI_4K => "纯单层固定画面，单眼 3840×3840，90 Hz、1300 Mbps、4:4:4、CDF 5/3。不启用眼动追踪与注视点压缩，适合纯静态对比或关闭眼动时使用。",
+         _ => fallback,
+     }
+ }
+@@ -828,8 +799,8 @@ mod tests {
+             "My USB Device"
+         );
+         assert_eq!(
+-            preset_option("stream_resolution", "PICO Max (5500x5500 per eye)"),
+-            "PICO 最高 (5500x5500 每眼)"
++            preset_option("stream_resolution", "PICO 5.6K Inset (5600x5176 per eye)"),
++            "PICO 5.6K 双层 (5600x5176 每眼)"
+         );
+     }
+ 
+diff --git a/alvr/server_core/src/connection.rs b/alvr/server_core/src/connection.rs
+index 9455e0c..e8e56f9 100644
+--- a/alvr/server_core/src/connection.rs
++++ b/alvr/server_core/src/connection.rs
+@@ -2401,6 +2401,7 @@ mod beta_tests {
+     #[test]
+     fn openvr_settings_use_symmetric_dfe_profiles_without_changing_legacy_profiles() {
+         let mut session = SessionConfig::default();
++        session.session_settings.video.pyrowave.pico_inset = false;
+         session.session_settings.video.pyrowave.light_foveated_encoding = true;
+         for (name, center, edge) in [
+             (alvr_session::PyroWaveFoveationProfileDefaultVariant::Light, 0.80, 1.50),
+@@ -2468,7 +2469,8 @@ mod beta_tests {
+ 
+     #[test]
+     fn stream_start_settings_name_restart_changes_only() {
+-        let session = SessionConfig::default();
++        let mut session = SessionConfig::default();
++        session.session_settings.video.pyrowave.pico_inset = false;
+         let baseline = stream_start_settings(&session);
+ 
+         let mut live = session.clone();
+@@ -2488,7 +2490,7 @@ mod beta_tests {
+     fn inset_wire_toggle_reconnects_both_directions_and_leaves_static_udp_unwarped() {
+         use alvr_session::headset_settings::HeadsetSettingsRequest;
+         let mut manager = alvr_server_io::ServerSessionManager::new(None);
+-        for (id, on, eye) in [(1, true, 5120), (2, false, 3840)] {
++        for (id, on, eye) in [(1, false, (3840, 3840)), (2, true, (5600, 5176))] {
+             let before = stream_start_settings(manager.session());
+             let packet = ReservedClientControlPacket::HeadsetSettings(HeadsetSettingsRequest {
+                 request_id: id, pico_inset: Some(on), ..Default::default()
+@@ -2507,7 +2509,10 @@ mod beta_tests {
+             assert_eq!(effective.follow_gaze, on);
+             assert_eq!(video.pyrowave.uses_pws2(), on);
+             assert!(!VideoChoice::for_client(manager.settings(), None).enable_foveated_encoding);
+-            assert_eq!(get_view_res(&video.transcoding_view_resolution, UVec2::ZERO), Some(UVec2::splat(eye)));
++            assert!(matches!(
++                video.transcoding_view_resolution,
++                FrameSize::Absolute { width, height: Some(height) } if (width, height) == eye
++            ));
+         }
+     }
+ 
+diff --git a/alvr/server_io/src/lib.rs b/alvr/server_io/src/lib.rs
+index 3e51c06..e3bbf0f 100644
+--- a/alvr/server_io/src/lib.rs
++++ b/alvr/server_io/src/lib.rs
+@@ -484,7 +484,7 @@ mod initialization_tests {
+         assert!(manager.commit_openvr(next, None).is_err());
+         assert_eq!(manager.session().openvr_config, prior);
+         let before = json::to_value(manager.session()).unwrap();
+-        let toggle = alvr_session::beta::pico_inset_assignments(manager.settings(), true)
++        let toggle = alvr_session::beta::pico_inset_assignments(manager.settings(), false)
+             .into_iter()
+             .map(|(key, value)| PathValuePair {
+                 path: alvr_packets::parse_path(&format!("session_settings.{key}")),
+@@ -493,7 +493,7 @@ mod initialization_tests {
+             .collect();
+         assert!(manager.set_values(toggle).is_err());
+         assert_eq!(json::to_value(manager.session()).unwrap(), before);
+-        assert!(!manager.settings().video.pyrowave.pico_inset);
++        assert!(manager.settings().video.pyrowave.pico_inset);
+         fs::remove_dir(path).unwrap();
+         fs::remove_dir(dir).unwrap();
+     }
+diff --git a/alvr/server_io/src/openvr_config.rs b/alvr/server_io/src/openvr_config.rs
+index 9ff6fd1..94198ac 100644
+--- a/alvr/server_io/src/openvr_config.rs
++++ b/alvr/server_io/src/openvr_config.rs
+@@ -406,8 +406,7 @@ mod tests {
+     use crate::ServerSessionManager;
+     use alvr_packets::{parse_path, PathValuePair};
+     use alvr_session::beta::{
+-        self, PICO_4K_DFE_BALANCED, PICO_4K_DFE_STRONG, PICO_WIFI_4K, PICO_WIFI_4K_DFE,
+-        PICO_WIFI_INSET,
++        self, PICO_WIFI_4K, PICO_WIFI_4K_DFE, PICO_WIFI_INSET, PICO_WIFI_INSET_5K,
+     };
+     use serde_json::{json, Value};
+ 
+@@ -490,9 +489,7 @@ mod tests {
+         for (profile, size, ffr) in [
+             (PICO_WIFI_4K, (3840, 3840), None),
+             (PICO_WIFI_4K_DFE, (3840, 3840), Some(0.8)),
+-            (PICO_4K_DFE_BALANCED, (3840, 3840), Some(0.68)),
+-            (PICO_4K_DFE_STRONG, (3840, 3840), Some(0.60)),
+-            (PICO_WIFI_INSET, (5120, 5120), None),
++            (PICO_WIFI_INSET_5K, (5120, 5120), None),
+             (PICO_WIFI_INSET, (5600, 5176), None),
+         ] {
+             for separate_hands in [false, true] {
+@@ -533,7 +530,10 @@ mod tests {
+                     profile.name
+                 );
+                 assert_eq!(fresh.use_separate_hand_trackers, separate_hands);
+-                assert_eq!(fresh.pico_inset, profile.name == PICO_WIFI_INSET);
++                assert_eq!(
++                    fresh.pico_inset,
++                    matches!(profile.name, PICO_WIFI_INSET | PICO_WIFI_INSET_5K)
++                );
+                 assert_eq!(fresh.enable_foveated_encoding, ffr.is_some());
+                 assert_eq!(fresh.foveation_center_size_x, ffr.unwrap_or(0.0));
+                 assert!(fresh.pyrowave_enabled && fresh.pyrowave_chroma_444);
+diff --git a/alvr/session/src/beta.rs b/alvr/session/src/beta.rs
+index 2d24296..7d0a310 100644
+--- a/alvr/session/src/beta.rs
++++ b/alvr/session/src/beta.rs
+@@ -11,38 +11,39 @@ use serde_json as json;
+ use settings_schema::{SchemaEntry, SchemaNode};
+ use std::fmt;
+ 
+-pub const PICO_WIFI_444: &str = "PICO Space Pro Wi-Fi 90 Hz (4:4:4 · 700 Mbps)";
+-pub const PICO_WIFI_420: &str = "PICO Space Pro Wi-Fi 90 Hz (4:2:0 · 600 Mbps)";
+-pub const RECOMMENDED_PROFILE: &str = PICO_WIFI_444;
++pub const PICO_DEFAULT_BITRATE_MBPS: u64 = 1300;
++pub const PICO_WIFI_INSET: &str = "PICO Space Pro 5.6K Dual-Projection Inset (1300 Mbps 4:4:4)";
++pub const PICO_WIFI_INSET_5K: &str = "PICO Space Pro 5K Dual-Projection Inset (1300 Mbps 4:4:4)";
++pub const PICO_WIFI_4K_DFE: &str = "PICO Space Pro 4K DFE (1300 Mbps 4:4:4)";
++pub const PICO_WIFI_4K: &str = "PICO Space Pro 4K Single-Layer (1300 Mbps 4:4:4)";
++pub const RECOMMENDED_PROFILE: &str = PICO_WIFI_INSET;
+ // An explicit comparison size, not a claim about the Swan panel or its optical resolution.
+ pub const PICO_BASELINE_EYE: (u32, u32) = (2048, 2048);
+ pub const PICO_4K_EYE: (u32, u32) = (3840, 3840);
+-const PICO_INSET_EYE: (u32, u32) = (5120, 5120);
+-const PICO_INSET_DP_EYE: (u32, u32) = (5600, 5176);
++pub const PICO_INSET_EYE: (u32, u32) = (5120, 5120);
++pub const PICO_INSET_DP_EYE: (u32, u32) = (5600, 5176);
+ pub const PICO_INSET_TILE: u32 = 2304;
+ pub const PICO_MAX_PRESET_EYE: (u32, u32) = (5500, 5500);
+ /// 8192 per eye is also the D3D11 / PyroWave SBS width ceiling (16384 pixels).
+ pub const MAX_ABSOLUTE_EYE: u32 = 8192;
+-pub const PICO_WIFI_4K: &str = "PICO Space Pro Wi-Fi 90 Hz · 4K 4:4:4 (800 Mbps)";
+-pub const PICO_WIFI_INSET: &str = "PICO 5K Dual-Projection Inset (900 Mbps 4:4:4)";
+-pub const PICO_4K_DFE_BALANCED: &str = "PICO 4K DFE Balanced (800 Mbps 4:4:4)";
+-pub const PICO_4K_DFE_STRONG: &str = "PICO 4K DFE Strong (800 Mbps 4:4:4)";
+-pub const PICO_WIFI_4K_DFE: &str = "PICO Space Pro Wi-Fi 90 Hz · 4K 4:4:4 DFE (800 Mbps)";
+-
+-/// Shared by the dashboard and headset controls. Sizes here are the saved values, before
+-/// the server aligns them. These are requested resolutions, not measured refresh rates.
+-pub const PICO_EYE_PRESETS: [(&str, (u32, u32)); 9] = [
+-    ("Wi-Fi baseline", PICO_BASELINE_EYE),
++
++/// Shared by the dashboard and headset controls. Pure PICO Space Pro per-eye sizes.
++pub const PICO_EYE_PRESETS: [(&str, (u32, u32)); 5] = [
+     ("3K", (3072, 3072)),
+-    ("4K", (3552, 3840)),
+     ("4K", PICO_4K_EYE),
+-    ("4K+", (4096, 4096)),
+     ("4.5K", (4608, 4608)),
+     ("5K", PICO_INSET_EYE),
+-    ("Max", PICO_MAX_PRESET_EYE),
+     ("5.6K Inset", PICO_INSET_DP_EYE),
+ ];
+ 
++/// Legacy PICO eye sizes still accepted from older headset APKs.
++pub const PICO_LEGACY_EYE_PRESETS: [(u32, u32); 4] = [
++    PICO_BASELINE_EYE,
++    (3552, 3840),
++    (4096, 4096),
++    PICO_MAX_PRESET_EYE,
++];
++
+ /// Resolve a saved setting before wire/texture alignment. An unset Absolute height
+ /// inherits the headset's recommended aspect ratio, not the Quest panel aspect ratio.
+ pub fn requested_eye_size(size: &crate::FrameSize, recommended: UVec2) -> Vec2 {
+@@ -227,26 +228,16 @@ pub const STREAM_SCALE_120HZ_MAX: u32 = 110;
+ /// raising it costs PC GPU time only, never bandwidth or headset decode work.
+ pub const GAME_RENDER_SCALES: [u32; 5] = [100, 125, 150, 175, 200];
+ 
+-/// Profiles pin the stream only. The game render resolution is the tester's quality/PC-load
+-/// choice, so picking a profile never throws away a supersampling setting.
+-fn stream_size(percent: u32) -> Vec<(String, json::Value)> {
+-    panel_size_assignments("transcoding_view_resolution", percent)
+-}
+-
+-/// The settings both profiles pin: uniform rendering, buffering, pacing, encoder and
+-/// socket values, so switching profiles never leaves one of them at a tester's experiment.
+-pub const DFE_PROFILES:[&str;3]=[
+-    "PICO Space Pro Wi-Fi 90 Hz · 4:4:4 DFE (500 Mbps)",
+-    "PICO Space Pro Wi-Fi 90 Hz · 4:4:4 DFE (650 Mbps)",
+-    "PICO Space Pro Wi-Fi 90 Hz · 4:4:4 DFE (800 Mbps)",
+-];
+-fn shared(codec: &str, mbps: u64, fps: f32, percent: u32) -> Vec<(String, json::Value)> {
++/// Profiles pin the stream only. The game render resolution is the user's PC GPU choice,
++/// so picking a profile never overwrites it.
++fn shared(codec: &str, mbps: u64, fps: f32, eye: (u32, u32)) -> Vec<(String, json::Value)> {
+     let mut list = vec![
+         assign("video.preferred_codec.variant", codec.into()),
+         assign("video.bitrate.mode.variant", "ConstantMbps".into()),
+         assign("video.bitrate.mode.ConstantMbps", mbps.into()),
+         assign("video.preferred_fps", json::json!(fps)),
+         assign("video.pyrowave.light_foveated_encoding", false.into()),
++        assign("video.pyrowave.foveation_profile.variant", "Light".into()),
+         assign("video.foveated_encoding.enabled", false.into()),
+         assign("video.clientside_foveation.enabled", false.into()),
+         assign(
+@@ -296,37 +287,13 @@ fn shared(codec: &str, mbps: u64, fps: f32, percent: u32) -> Vec<(String, json::
+         assign("connection.packet_size", 65000.into()),
+         assign("connection.max_queued_server_video_frames", 2.into()),
+     ];
+-    list.extend(stream_size(percent));
++    list.extend(absolute_stream(eye));
+     list
+ }
+ 
+-/// The product modes (docs/PROFILES.md). Detail, colour and refresh rate trade against each other
+-/// on the headset GPU, so each profile picks one. All are 4:2:0 unless named Colour, CDF 5/3
+-/// (smooth, no block edges), and sharpen on the PC before encoding, which costs the headset
+-/// nothing (October 8, docs/SHARPENING.md).
+-pub const QUALITY_PROFILE: &str = "Quest 3 Quality 120 Hz";
+-pub const GODLIKE_PROFILE: &str = "Quest 3 Godlike 120 Hz";
+-pub const GODLIKE_90_PROFILE: &str = "Quest 3 Godlike 90 Hz";
+-pub const COLOUR_PROFILE: &str = "Quest 3 Colour 4:4:4 120 Hz";
+-pub const WIFI_QUALITY_PROFILE: &str = "Quest 3 Wi-Fi Quality 120 Hz";
+-pub const WIFI_90_PROFILE: &str = "Quest 3 Wi-Fi 90 Hz";
+-pub const COMPETITIVE_PROFILE: &str = "Quest 3 Competitive 207 Hz";
+-
+-/// Virtual Desktop's Godlike size, streamed with no downsample. Since `.117`-`.118` (direct eye
+-/// copy, two chroma pixels per texel) it holds 115-118 fresh FPS at 120 Hz and 89-90 at 90 Hz in
+-/// SteamVR Home (October 9, docs/HANDOFF.md).
+-pub const GODLIKE_STREAM: (u32, u32) = (3072, 3216);
+-
+-/// Godlike's wavelets. CDF 5/3 has no block edges; Haar's 8-32 pixel steps were what the owner saw
+-/// as blockiness at this size (docs/ENCODER-CSF.md section 5). At 120 Hz, 5/3 cost 4 fresh FPS
+-/// (112 against 116-117) and 5 ms of ALVR's latency estimate, with frames queueing for the decoder
+-/// (`.131`, October 9), so Godlike 120 keeps Haar and Godlike 90, with 11 ms a frame, uses 5/3.
+-pub const GODLIKE_120_WAVELET: &str = "Haar";
+-pub const GODLIKE_90_WAVELET: &str = "Cdf53";
+-
+-fn clarity(wavelet: &str, filter: &str, sharpening: u32, gpu_clock: bool) -> Vec<(String, json::Value)> {
++fn clarity(wavelet: &str, filter: &str, sharpening: u32) -> Vec<(String, json::Value)> {
+     vec![
+-        assign("video.pyrowave.chroma_444", false.into()),
++        assign("video.pyrowave.chroma_444", true.into()),
+         assign("video.pyrowave.transport.variant", "Udp".into()),
+         assign("video.pyrowave.wavelet.variant", wavelet.into()),
+         assign("video.pyrowave.decode_path.variant", "Compute".into()),
+@@ -335,7 +302,7 @@ fn clarity(wavelet: &str, filter: &str, sharpening: u32, gpu_clock: bool) -> Vec
+         assign("video.pyrowave.sharpening_location.variant", "Pc".into()),
+         assign("video.pyrowave.wired_video_connections", 4.into()),
+         assign("video.pyrowave.quest3_240hz_display_scaling", false.into()),
+-        assign("video.pyrowave.quest3_max_gpu_clock", gpu_clock.into()),
++        assign("video.pyrowave.quest3_max_gpu_clock", false.into()),
+     ]
+ }
+ 
+@@ -348,165 +315,12 @@ fn set(list: &mut Vec<(String, json::Value)>, path: &str, value: json::Value) {
+     list.push(assign(path, value));
+ }
+ 
+-fn godlike(fps: f32, wavelet: &str) -> Vec<(String, json::Value)> {
+-    let mut list = shared("PyroWave", 1500, fps, 100);
+-    list.retain(|(path, _)| !path.starts_with("video.transcoding_view_resolution."));
+-    list.extend(absolute_stream(GODLIKE_STREAM));
+-    list.extend(clarity(wavelet, "Lanczos", 30, true));
+-    list
+-}
+-
+-/// Listed first in the dashboard and the headset menu, Quality first.
+-fn product_profiles() -> Vec<StreamingProfile> {
+-    // 110 %: the largest stream that holds 120 Hz in SteamVR Home (STREAM_SCALES). Offline at
+-    // 120 Hz / 1500 Mbps, Lanczos-3 with light sharpening scored best.
+-    let mut quality = shared("PyroWave", 1500, 120.0, STREAM_SCALE_120HZ_MAX);
+-    quality.extend(clarity("Cdf53", "Lanczos", 30, true));
+-    // 4:4:4 at 110 % held 118-120 fresh FPS with the fast Haar path (`.124`-`.126`).
+-    let mut colour = quality.clone();
+-    set(&mut colour, "video.pyrowave.chroma_444", true.into());
+-    set(&mut colour, "video.pyrowave.wavelet.variant", "Haar".into());
+-    // Wi-Fi holds 1000 Mbps at 120 Hz on 6 GHz (docs/WIRELESS.md). The GPU clock and panel
+-    // helpers need USB adb, so the Wi-Fi profiles leave them off.
+-    let mut wifi_quality = shared("PyroWave", 1000, 120.0, STREAM_SCALE_120HZ_MAX);
+-    wifi_quality.extend(clarity("Cdf53", "Lanczos", 30, false));
+-    // About 7.8 Mbit per frame, close to Wi-Fi Quality's 8.3, on a link that carries 700 Mbps.
+-    let mut wifi_90 = shared("PyroWave", 700, 90.0, 100);
+-    wifi_90.extend(clarity("Cdf53", "Lanczos", 30, false));
+-    // Offline at 207 Hz / 1000 Mbps: bicubic + 0.18-0.20 per neighbour scored best.
+-    let mut competitive = shared("PyroWave", 1000, 207.0, 100);
+-    competitive.retain(|(path, _)| !path.starts_with("video.transcoding_view_resolution."));
+-    competitive.extend(absolute_stream((2080, 2208)));
+-    competitive.extend(clarity("Cdf53", "Adaptive", 60, true));
+-    vec![
+-        StreamingProfile {
+-            name: QUALITY_PROFILE,
+-            subtitle: "Recommended for USB. 120 Hz, stream 110 % (2272x2432 per eye), CDF 5/3 at 1500 Mbps, Lanczos downsample, PC sharpening 30, maximum GPU clock: the best balance of detail, smoothness and latency. Set Game render resolution to 150 % or more",
+-            menu: Some(MenuProfile {
+-                label: "Quality 120 (best)",
+-                help: "Recommended over USB: sharp, smooth 120 Hz, 1500 Mbps.\nStream 110 % (2272 x 2432 per eye). Holds 111-120 FPS.",
+-                usb_only: true,
+-            }),
+-            assignments: quality,
+-        },
+-        StreamingProfile {
+-            name: GODLIKE_PROFILE,
+-            subtitle: "USB. 120 Hz, full 3072x3216 per eye streamed with no downsample (Virtual Desktop's Godlike size), Haar at 1500 Mbps for the fastest decode, maximum GPU clock: the most detail at 120 Hz, 115-118 FPS of 120. Haar can show faint blocks in gradients; Godlike 90 has none. Set Game render resolution to 150 %",
+-            menu: Some(MenuProfile {
+-                label: "Godlike 120",
+-                help: "Most detail at 120 Hz: full 3072 x 3216 per eye, Haar, USB.\n115-118 FPS. Faint blocks in gradients; Godlike 90 has none.",
+-                usb_only: true,
+-            }),
+-            assignments: godlike(120.0, GODLIKE_120_WAVELET),
+-        },
+-        StreamingProfile {
+-            name: GODLIKE_90_PROFILE,
+-            subtitle: "USB. 90 Hz, full 3072x3216 per eye, CDF 5/3 at 1500 Mbps (a third more bits per frame than Godlike 120), maximum GPU clock: the cleanest full-size image, at a steady 89-90 FPS. Set Game render resolution to 150 %",
+-            menu: Some(MenuProfile {
+-                label: "Godlike 90",
+-                help: "Cleanest full-size image: CDF 5/3, no blocks, more bits a frame.\nA steady 90 Hz over USB; best for sims, racing and slow games.",
+-                usb_only: true,
+-            }),
+-            assignments: godlike(90.0, GODLIKE_90_WAVELET),
+-        },
+-        StreamingProfile {
+-            name: COLOUR_PROFILE,
+-            subtitle: "USB. Quality 120 Hz with full 4:4:4 colour (no chroma subsampling): sharper coloured text and edges, Haar at 1500 Mbps, 118-120 FPS of 120. Set Game render resolution to 150 % or more",
+-            menu: Some(MenuProfile {
+-                label: "Colour 4:4:4 120",
+-                help: "Full colour detail (4:4:4) at 120 Hz, USB, 1500 Mbps.\nCrisper red and blue text; slightly blockier than Quality 120.",
+-                usb_only: true,
+-            }),
+-            assignments: colour,
+-        },
+-        StreamingProfile {
+-            name: WIFI_QUALITY_PROFILE,
+-            subtitle: "Wi-Fi 6E. 120 Hz, stream 110 % per eye, CDF 5/3 at 1000 Mbps over UDP, Lanczos downsample, PC sharpening 30. Needs the PC on Ethernet and a 6 GHz access point near the headset. Set Game render resolution to 150 % or more",
+-            menu: Some(MenuProfile {
+-                label: "Wi-Fi Quality 120",
+-                help: "Best on Wi-Fi 6E (6 GHz, PC on Ethernet): 120 Hz, 1000 Mbps.\nIf the image stutters, pick Wi-Fi 90.",
+-                usb_only: false,
+-            }),
+-            assignments: wifi_quality,
+-        },
+-        StreamingProfile {
+-            name: WIFI_90_PROFILE,
+-            subtitle: "Wi-Fi 6 or 6E. 90 Hz, full panel resolution, CDF 5/3 at 700 Mbps over UDP: for links that cannot carry 1000 Mbps. Set Game render resolution to 150 % or more",
+-            menu: Some(MenuProfile {
+-                label: "Wi-Fi 90",
+-                help: "For ordinary Wi-Fi 6 (5 GHz): 90 Hz at 700 Mbps.\nFull panel resolution; steadier than Wi-Fi Quality on weaker links.",
+-                usb_only: false,
+-            }),
+-            assignments: wifi_90,
+-        },
+-        StreamingProfile {
+-            name: COMPETITIVE_PROFILE,
+-            subtitle: "USB. 207 Hz, 2080x2208 per eye, CDF 5/3 at 1000 Mbps, maximum GPU clock, PC sharpening 60: lowest latency and smoothest motion. Horizon OS build 209 (October 2026) is reported to block rates above 120 Hz: use Quality 120 Hz until Meta fixes it",
+-            menu: Some(MenuProfile {
+-                label: "Competitive 207",
+-                help: "Lowest latency: 207 Hz at panel resolution, USB, 1000 Mbps.\nHorizon OS v2.9 may hold the headset at 120 Hz; then use Quality.",
+-                usb_only: true,
+-            }),
+-            assignments: competitive,
+-        },
+-    ]
+-}
+-
+-/// Profiles measured on Quest 3 (October 6, 2026 for 120 and 240 Hz, October 7 for 207 Hz with the
+-/// multilevel Haar decoder; short screens, see docs/HIGH-REFRESH.md and docs/FRAME-TRACE.md).
+-/// Haar/Compute, 4:2:0, 1000 Mbps; the stream size is explicit because 2080x2208 and 1440x1536
+-/// are not panel percentages. Kept for comparisons with those measurements.
+-pub const MEASURED_PROFILES: [(&str, f32, (u32, u32), bool, bool, &str); 3] = [
+-    (
+-        "Quest 3 PyroWave native 120 Hz (measured)",
+-        120.0,
+-        (2064, 2208),
+-        false,
+-        false,
+-        "Reference: Haar, 4:2:0, 1000 Mbps, full panel; the October 6 measurement. Quality 120 Hz replaces it",
+-    ),
+-    (
+-        "Quest 3 PyroWave 207 Hz (measured)",
+-        207.0,
+-        (2080, 2208),
+-        false,
+-        true,
+-        "Reference: Haar, 4:2:0, 1000 Mbps, 2080x2208 per eye, maximum GPU clock over USB; about 195 fresh FPS in the October 7 screens. Competitive 207 Hz replaces it",
+-    ),
+-    (
+-        "Quest 3 PyroWave 240 Hz scaled panel (measured)",
+-        240.0,
+-        (1440, 1536),
+-        true,
+-        true,
+-        "Experimental: panel switched to its 240 Hz scaled mode over USB, 1440x1536 per eye, maximum GPU clock; about 223-228 fresh FPS in short screens. Horizon OS build 209 is reported to block it",
+-    ),
+-];
+-
+-fn measured_profile(fps: f32, size: (u32, u32), scaled: bool, gpu: bool) -> Vec<(String, json::Value)> {
+-    let mut assignments = shared("PyroWave", 1000, fps, 100);
+-    assignments.retain(|(path, _)| !path.starts_with("video.transcoding_view_resolution."));
+-    assignments.extend(absolute_stream(size));
+-    assignments.extend([
+-        assign("video.pyrowave.chroma_444", false.into()),
+-        assign("video.pyrowave.transport.variant", "Udp".into()),
+-        assign("video.pyrowave.wavelet.variant", "Haar".into()),
+-        assign("video.pyrowave.decode_path.variant", "Compute".into()),
+-        assign("video.pyrowave.quest3_240hz_display_scaling", scaled.into()),
+-        assign("video.pyrowave.quest3_max_gpu_clock", gpu.into()),
+-    ]);
+-    assignments
+-}
+-
+-/// Every profile the dashboard offers: the product modes, the starter fallback, the reference
+-/// measurements and the hardware-codec comparisons.
+-fn pico_wifi(full_chroma: bool) -> StreamingProfile {
+-    let mut assignments = shared("PyroWave", if full_chroma { 700 } else { 600 }, 90.0, 100);
+-    assignments.retain(|(p, _)| !p.starts_with("video.transcoding_view_resolution."));
+-    assignments.extend(absolute_stream(PICO_BASELINE_EYE));
+-    assignments.extend(clarity("Cdf53", "Lanczos", 30, false));
+-    set(&mut assignments, "video.pyrowave.chroma_444", full_chroma.into());
++fn pico_base_assignments(eye: (u32, u32), mbps: u64) -> Vec<(String, json::Value)> {
++    let mut assignments = shared("PyroWave", mbps, 90.0, eye);
++    assignments.extend(clarity("Cdf53", "Lanczos", 30));
+     assignments.extend([
++        assign("video.encoder_config.server_overrides_use_10bit", true.into()),
++        assign("video.encoder_config.use_10bit", false.into()),
+         assign("video.encoder_config.use_full_range", true.into()),
+         assign("video.encoder_config.server_overrides_use_full_range", true.into()),
+         assign("video.encoder_config.server_overrides_enable_hdr", true.into()),
+@@ -516,73 +330,45 @@ fn pico_wifi(full_chroma: bool) -> StreamingProfile {
+         assign("connection.wired_client_type.Custom", alvr_system_info::PACKAGE_NAME_PICO.into()),
+         assign("connection.wired_client_autolaunch", false.into()),
+     ]);
+-    StreamingProfile {
+-        name: if full_chroma { PICO_WIFI_444 } else { PICO_WIFI_420 },
+-        subtitle: "Phase A reference, not a measured rate. Wi-Fi UDP, CDF 5/3, full-range BT.709, fixed 2048x2048 per eye, no gaze or foveation.",
+-        menu: Some(MenuProfile {
+-            label: if full_chroma { "PICO Wi-Fi 444" } else { "PICO Wi-Fi 420" },
+-            help: if full_chroma { "Full chroma at 700 Mbps; request 90 Hz over Wi-Fi." }
+-                  else { "4:2:0 at 600 Mbps for comparison and troubleshooting." },
+-            usb_only: false,
+-        }),
+-        assignments,
+-    }
++    assignments
+ }
+ 
+ pub fn is_pico_dfe_profile(name: &str) -> bool {
+-    DFE_PROFILES.contains(&name) || matches!(name,
+-        PICO_WIFI_4K_DFE | PICO_WIFI_INSET | PICO_4K_DFE_BALANCED | PICO_4K_DFE_STRONG)
+-}
+-
+-fn dfe_profile(mut profile: StreamingProfile, cap: u32) -> StreamingProfile {
+-    for (key, value) in [
+-        ("video.pyrowave.pico_dfe", true.into()),
+-        ("video.pyrowave.light_foveated_encoding", true.into()),
+-        ("video.pyrowave.foveation_profile.variant", "Light".into()),
+-        ("video.bitrate.mode.ConstantMbps", cap.into()),
+-    ] {
+-        set(&mut profile.assignments, key, value);
+-    }
+-    profile
++    matches!(name, PICO_WIFI_INSET | PICO_WIFI_INSET_5K | PICO_WIFI_4K_DFE)
+ }
+ 
+ fn pico_wifi_4k(dfe: bool) -> StreamingProfile {
+-    let mut p = pico_wifi(true);
+-    p.assignments.retain(|(path, _)| !path.starts_with("video.transcoding_view_resolution."));
+-    p.assignments.extend(absolute_stream(PICO_4K_EYE));
+-    set(&mut p.assignments, "video.bitrate.mode.ConstantMbps", 800.into());
+-    p.name = PICO_WIFI_4K;
+-    p.subtitle = "Static 3840x3840 per eye, full-range BT.709 4:4:4, CDF 5/3. 90 Hz and 800 Mbps are configuration targets, not measured FPS. Set Game render resolution separately.";
+-    p.menu = Some(MenuProfile {
+-        label: "PICO 4K 444",
+-        help: "3840x3840/eye, 800 Mbps, 90 Hz requested (not measured FPS).\nSet game render size separately. No gaze or foveation.",
+-        usb_only: false,
+-    });
++    let mut assignments = pico_base_assignments(PICO_4K_EYE, PICO_DEFAULT_BITRATE_MBPS);
+     if dfe {
+-        p = dfe_profile(p, 800);
+-        p.name = PICO_WIFI_4K_DFE;
+-        p.subtitle = "3840x3840 expanded per eye, CDF 5/3 4:4:4 Light DFE. 800 Mbps IP cap; 90 Hz requested, not measured FPS. Cap changes reconnect. Automatic gaze on private LANs with Android eye permission.";
+-        p.menu = Some(MenuProfile {
+-            label: "PICO 4K DFE",
+-            help: "3840x3840/eye; 800 Mbps IP cap. 90 Hz target, not measured.\nAuto gaze on private LAN with Android eye permission.",
+-            usb_only: false,
+-        });
++        for (key, value) in [
++            ("video.pyrowave.pico_dfe", true.into()),
++            ("video.pyrowave.light_foveated_encoding", true.into()),
++            ("video.pyrowave.foveation_profile.variant", "Light".into()),
++        ] {
++            set(&mut assignments, key, value);
++        }
++        StreamingProfile {
++            name: PICO_WIFI_4K_DFE,
++            subtitle: "3840x3840 expanded per eye, CDF 5/3 4:4:4 Light DFE. 1300 Mbps IP cap, 90 Hz requested. Cap changes reconnect. Automatic gaze on private LANs with Android eye permission.",
++            menu: Some(MenuProfile {
++                label: "PICO 4K DFE",
++                help: "3840x3840 single-layer DFE, 1300 Mbps, 90 Hz, 4:4:4.\nAuto gaze on private LAN with Android eye permission.",
++                usb_only: false,
++            }),
++            assignments,
++        }
++    } else {
++        StreamingProfile {
++            name: PICO_WIFI_4K,
++            subtitle: "Pure single-layer 3840x3840 per eye, full-range BT.709 4:4:4, CDF 5/3, 90 Hz, 1300 Mbps. No eye tracking or foveation; set Game render resolution separately.",
++            menu: Some(MenuProfile {
++                label: "PICO 4K Single",
++                help: "3840x3840 pure single layer, 1300 Mbps, 90 Hz, 4:4:4.\nNo eye tracking or foveation; set game render separately.",
++                usb_only: false,
++            }),
++            assignments,
++        }
+     }
+-    p
+-}
+-
+-fn pico_wifi_dfe_strength(strong: bool) -> StreamingProfile {
+-    let mut profile = pico_wifi_4k(true);
+-    let strength = if strong { "Strong" } else { "Balanced" };
+-    set(&mut profile.assignments, "video.pyrowave.foveation_profile.variant", strength.into());
+-    profile.name = if strong { PICO_4K_DFE_STRONG } else { PICO_4K_DFE_BALANCED };
+-    profile.subtitle = "Single-layer 3840x3840 DFE, 800 Mbps IP cap, 4:4:4. 90 Hz requested, not measured. Automatic gaze on private LANs with Android eye permission.";
+-    profile.menu = Some(MenuProfile {
+-        label: if strong { "4K DFE Strong" } else { "4K DFE Balanced" },
+-        help: "Single-layer DFE with a smaller native-density centre.\nAuto gaze on private LAN with Android eye permission.",
+-        usb_only: false,
+-    });
+-    profile
+ }
+ 
+ /// One transaction for both Dashboard switches and the headset. Do not apply
+@@ -627,12 +413,14 @@ fn projection_edits(
+         return edits;
+     }
+ 
+-    // PDF2 virtual axes are not SBS axes: keep the exact 5176 height.
++    // PDF2 virtual axes default to PICO Space Pro's 5600x5176 aspect; keep 5120x5120 if chosen.
+     let virtual_eye = match eye {
+-        Some(PICO_INSET_DP_EYE) => PICO_INSET_DP_EYE,
+-        _ => PICO_INSET_EYE,
++        Some(PICO_INSET_EYE) => PICO_INSET_EYE,
++        _ => PICO_INSET_DP_EYE,
+     };
+-    let mbps = cap.filter(|v| (MIN_BITRATE_MBPS..=MAX_BITRATE_MBPS).contains(v)).unwrap_or(900);
++    let mbps = cap
++        .filter(|v| (MIN_BITRATE_MBPS..=MAX_BITRATE_MBPS).contains(v))
++        .unwrap_or(PICO_DEFAULT_BITRATE_MBPS);
+     edits.extend(absolute_stream(virtual_eye));
+     edits.extend([
+         assign("video.preferred_codec.variant", "PyroWave".into()),
+@@ -653,77 +441,44 @@ fn projection_edits(
+     edits
+ }
+ 
+-fn pico_wifi_inset() -> StreamingProfile {
+-    let mut p = pico_wifi(true);
+-    for (path, value) in projection_edits(true, None, None) {
+-        set(&mut p.assignments, &path, value);
++fn pico_wifi_inset(eye: (u32, u32)) -> StreamingProfile {
++    let mut assignments = pico_base_assignments(eye, PICO_DEFAULT_BITRATE_MBPS);
++    for (path, value) in projection_edits(true, Some(eye), Some(PICO_DEFAULT_BITRATE_MBPS)) {
++        set(&mut assignments, &path, value);
++    }
++    if eye == PICO_INSET_DP_EYE {
++        StreamingProfile {
++            name: PICO_WIFI_INSET,
++            subtitle: "90 Hz, 1300 Mbps IP cap, 4:4:4. 5600x5176 virtual eye with a 2304x2304 native crop. Set Game render to 4K or higher (SteamVR 100%). Automatic gaze on private LANs with Android eye permission.",
++            menu: Some(MenuProfile {
++                label: "PICO 5.6K Inset",
++                help: "5600x5176 dual projection, 1300 Mbps, 90 Hz, 4:4:4.\nAuto gaze on private LAN with Android eye permission.",
++                usb_only: false,
++            }),
++            assignments,
++        }
++    } else {
++        StreamingProfile {
++            name: PICO_WIFI_INSET_5K,
++            subtitle: "90 Hz, 1300 Mbps IP cap, 4:4:4. 5120x5120 virtual eye with a 2304x2304 native crop. Set Game render to 4K or 5K (SteamVR 100%). Automatic gaze on private LANs with Android eye permission.",
++            menu: Some(MenuProfile {
++                label: "PICO 5K Inset",
++                help: "5120x5120 dual projection, 1300 Mbps, 90 Hz, 4:4:4.\nAuto gaze on private LAN with Android eye permission.",
++                usb_only: false,
++            }),
++            assignments,
++        }
+     }
+-    p.name = PICO_WIFI_INSET;
+-    p.subtitle = "90 Hz requested, 900 Mbps IP cap, 4:4:4. 5120x5120 virtual eye with a 2304x2304 native crop. Set Game render to match (SteamVR 100%). Automatic gaze on private LANs with Android eye permission. Headset Off stops sharing immediately.";
+-    p.menu = Some(MenuProfile {
+-        label: "PICO 5K Inset",
+-        help: "Dual projections; 900 Mbps / 4:4:4. Set Game render to 5K or higher.\nAuto gaze on private LAN with Android eye permission.",
+-        usb_only: false,
+-    });
+-    p
+ }
+ 
++/// Pure PICO Space Pro streaming profiles offered by the dashboard and headset menu.
+ pub fn streaming_profiles() -> Vec<StreamingProfile> {
+-    let mut profiles = vec![pico_wifi(true), pico_wifi(false)];
+-    for (i, cap) in [500, 650, 800].into_iter().enumerate() {
+-        let mut p = dfe_profile(pico_wifi(true), cap);
+-        p.name = DFE_PROFILES[i];
+-        p.subtitle = "Automatic gaze on private LANs with Android eye permission. Use trusted Wi-Fi only (not encrypted). Changing the fixed IP cap reconnects. No measured FPS claim.";
+-        p.menu = Some(MenuProfile {
+-            label: ["DFE 500", "DFE 650", "DFE 800"][i],
+-            help: "Auto gaze on private LAN with Android eye permission.\nSwitch to Static to stop. Refusing permission keeps video on.",
+-            usb_only: false,
+-        });
+-        profiles.push(p);
+-    }
+-    profiles.extend([
+-        pico_wifi_4k(false), pico_wifi_4k(true),
+-        pico_wifi_dfe_strength(false), pico_wifi_dfe_strength(true), pico_wifi_inset(),
+-    ]);
+-    profiles.extend(product_profiles());
+-    let mut starter = shared("PyroWave", 400, 72.0, 100);
+-    starter.extend([
+-        assign("video.pyrowave.chroma_444", false.into()),
+-        assign("video.pyrowave.transport.variant", "Udp".into()),
+-        assign("video.pyrowave.wavelet.variant", "Cdf97".into()),
+-        assign("video.pyrowave.decode_path.variant", "Auto".into()),
+-    ]);
+-    profiles.push(StreamingProfile {
+-        name: STARTER_PROFILE,
+-        subtitle: STARTER_SUBTITLE,
+-        menu: Some(MenuProfile {
+-            label: "Starter 72",
+-            help: "Fallback for any connection: 72 Hz at 400 Mbps, panel size.\nUse it if nothing else streams, then go back to Quality 120.",
+-            usb_only: false,
+-        }),
+-        assignments: starter,
+-    });
+-    for (name, fps, size, scaled, gpu, subtitle) in MEASURED_PROFILES {
+-        profiles.push(StreamingProfile {
+-            name,
+-            subtitle,
+-            menu: None,
+-            assignments: measured_profile(fps, size, scaled, gpu),
+-        });
+-    }
+-    for (name, codec) in [
+-        (H264_PROFILE, "H264"),
+-        ("HEVC comparison", "Hevc"),
+-        ("AV1 comparison", "AV1"),
+-    ] {
+-        profiles.push(StreamingProfile {
+-            name,
+-            subtitle: "Hardware codec baseline for comparisons: 200 Mbps, 120 Hz, full panel resolution. PyroWave profiles are sharper",
+-            menu: None,
+-            assignments: shared(codec, 200, 120.0, 100),
+-        });
+-    }
+-    profiles
++    vec![
++        pico_wifi_inset(PICO_INSET_DP_EYE),
++        pico_wifi_inset(PICO_INSET_EYE),
++        pico_wifi_4k(true),
++        pico_wifi_4k(false),
++    ]
+ }
+ 
+ /// The profiles the headset menu offers, in menu order.
+diff --git a/alvr/session/src/beta_tests.rs b/alvr/session/src/beta_tests.rs
+index 0530872..53327c2 100644
+--- a/alvr/session/src/beta_tests.rs
++++ b/alvr/session/src/beta_tests.rs
+@@ -31,11 +31,13 @@ fn video_shows_only_codec_experiment_controls() {
+     let entries = visible_children(&schema(), &["video"]).unwrap();
+     assert_eq!(
+         names(entries.clone(), Visibility::Experiment),
+-        sorted(&["passthrough", "bitrate", "preferred_codec", "preferred_fps", "pyrowave"])
++        sorted(&["bitrate", "preferred_fps", "pyrowave"])
+     );
+     assert_eq!(
+         names(entries, Visibility::Advanced),
+         sorted(&[
++            "passthrough",
++            "preferred_codec",
+             "max_buffering_frames",
+             "buffering_history_weight",
+             "enforce_server_frame_pacing",
+@@ -48,31 +50,36 @@ fn video_shows_only_codec_experiment_controls() {
+ }
+ 
+ #[test]
+-fn codec_picker_offers_pyrowave_and_h264_only() {
++fn codec_picker_hides_unsupported_av1() {
+     assert_eq!(
+         visible_variants(&schema(), &["video", "preferred_codec"]).unwrap(),
+-        sorted(&["H264", "Hevc", "AV1", "PyroWave"])
++        sorted(&["H264", "Hevc", "PyroWave"])
+     );
+ }
+ 
+ #[test]
+-fn pyrowave_section_exposes_codec_and_explicit_light_controls() {
++fn pyrowave_section_hides_quest_and_usb_controls_and_folds_rare_knobs() {
+     let entries = visible_children(&schema(), &["video", "pyrowave"]).unwrap();
+     assert_eq!(
+-        names(entries, Visibility::Experiment),
++        names(entries.clone(), Visibility::Experiment),
++        sorted(&[
++            "chroma_444",
++            "pico_dfe",
++            "pico_inset",
++            "ll_protection",
++            "sharpening",
++        ])
++    );
++    assert_eq!(
++        names(entries, Visibility::Advanced),
+         sorted(&[
+-            "chroma_444","pico_dfe","pico_inset","ll_protection","chroma_roi",
++            "chroma_roi",
+             "transport",
+             "wavelet",
+             "decode_path",
+             "light_foveated_encoding",
+             "render_downsample_filter",
+             "foveation_profile",
+-            "quest3_240hz_display_scaling",
+-            "quest3_max_gpu_clock",
+-            "quest_color_space",
+-            "wired_video_connections",
+-            "sharpening",
+             "sharpening_location",
+             "latency_stamp",
+             "game_frames_only",
+@@ -87,6 +94,21 @@ fn pyrowave_section_exposes_codec_and_explicit_light_controls() {
+         visible_variants(&schema(), &["video", "pyrowave", "decode_path"]).unwrap(),
+         sorted(&["Auto", "Compute", "Fragment"])
+     );
++    let connection = visible_children(&schema(), &["connection"]).unwrap();
++    assert_eq!(
++        names(connection, Visibility::Experiment),
++        sorted(&["stream_protocol", "client_discovery"])
++    );
++    let face_sources = visible_children(&schema(), &["headset", "face_tracking", "sources"]).unwrap();
++    assert_eq!(
++        names(face_sources, Visibility::Experiment),
++        sorted(&["face_tracking_pico"])
++    );
++    let body_sources = visible_children(&schema(), &["headset", "body_tracking", "sources"]).unwrap();
++    assert_eq!(
++        names(body_sources, Visibility::Experiment),
++        sorted(&["body_tracking_bd"])
++    );
+ }
+ 
+ #[test]
+@@ -146,27 +168,28 @@ fn default_settings() -> Settings {
+ fn fresh_install_streams_the_recommended_profile() {
+     let s = default_settings();
+     assert_eq!(s.video.preferred_codec, CodecType::PyroWave);
+-    // Both comparison arms have the same explicit stream geometry.
+-    assert_eq!(RECOMMENDED_PROFILE, PICO_WIFI_444);
++    assert_eq!(RECOMMENDED_PROFILE, PICO_WIFI_INSET);
+     assert!(matches!(
+         s.video.bitrate.mode,
+-        BitrateMode::ConstantMbps(700)
++        BitrateMode::ConstantMbps(1300)
+     ));
+     assert_eq!(s.video.preferred_fps, 90.0);
+     assert!(matches!(
+         s.video.transcoding_view_resolution,
+         FrameSize::Absolute {
+-            width: 2048,
+-            height: Some(2048)
++            width: 5600,
++            height: Some(5176)
+         }
+     ));
+-    // The game renders at 150 % and the PC downsamples it to the 110 % stream.
+-    let (render_w, render_h) = render_scale_size(150);
+     assert!(matches!(
+         s.video.emulated_headset_view_resolution,
+-        FrameSize::Absolute { width, height: Some(height) } if width == render_w && height == render_h
++        FrameSize::Absolute {
++            width: 3840,
++            height: Some(3840)
++        }
+     ));
+     assert!(!s.video.foveated_encoding.enabled());
++    assert!(s.video.pyrowave.pico_inset && !s.video.pyrowave.pico_dfe);
+     assert_eq!(s.video.pyrowave.transport, PyroWaveTransport::Udp);
+     assert_eq!(s.video.pyrowave.wavelet, PyroWaveWavelet::Cdf53);
+     assert_eq!(s.video.pyrowave.decode_path, PyroWaveDecodePath::Compute);
+@@ -175,10 +198,6 @@ fn fresh_install_streams_the_recommended_profile() {
+     assert!(!s.video.pyrowave.quest3_max_gpu_clock && !s.video.pyrowave.quest_color_space);
+     assert!(s.video.pyrowave.chroma_444 && s.video.encoder_config.use_full_range);
+     assert!(s.connection.wired_client_type.pico_wifi_only() && !s.connection.wired_client_autolaunch);
+-    let control = apply(&profile(PICO_WIFI_420));
+-    assert!(matches!(control.video.bitrate.mode, BitrateMode::ConstantMbps(600)));
+-    assert!(!control.video.pyrowave.chroma_444 && control.video.encoder_config.use_full_range);
+-    assert_eq!(control.video.preferred_fps, 90.0);
+     assert_eq!(s.video.max_buffering_frames, 1.5);
+     assert!(s.video.enforce_server_frame_pacing);
+     assert!(!s.video.color_correction.enabled());
+@@ -186,7 +205,6 @@ fn fresh_install_streams_the_recommended_profile() {
+     assert!(!s.video.clientside_foveation.enabled());
+     assert_eq!(s.connection.packet_size, 65000);
+     assert_eq!(s.connection.max_queued_server_video_frames, 2);
+-    // No pairing step: a headset running the beta client connects as soon as it is discovered
+     let Switch::Enabled(discovery) = &s.connection.client_discovery else {
+         panic!("discovery off")
+     };
+@@ -218,132 +236,47 @@ fn profile(name: &str) -> StreamingProfile {
+ }
+ 
+ #[test]
+-fn profiles_are_named_for_testers() {
++fn profiles_are_pico_space_pro_only_at_1300_mbps() {
+     let profiles = streaming_profiles();
+     let names = profiles.iter().map(|p| p.name).collect::<Vec<_>>();
+     assert_eq!(
+-        names[..18],
++        names,
+         [
+-            PICO_WIFI_444,
+-            PICO_WIFI_420,
+-            DFE_PROFILES[0], DFE_PROFILES[1], DFE_PROFILES[2],
+-            PICO_WIFI_4K, PICO_WIFI_4K_DFE, PICO_4K_DFE_BALANCED, PICO_4K_DFE_STRONG,
+             PICO_WIFI_INSET,
+-            QUALITY_PROFILE,
+-            GODLIKE_PROFILE,
+-            GODLIKE_90_PROFILE,
+-            COLOUR_PROFILE,
+-            WIFI_QUALITY_PROFILE,
+-            WIFI_90_PROFILE,
+-            COMPETITIVE_PROFILE,
+-            STARTER_PROFILE,
++            PICO_WIFI_INSET_5K,
++            PICO_WIFI_4K_DFE,
++            PICO_WIFI_4K,
+         ]
+     );
+-    assert_eq!(profiles.len(), 24);
+-    assert_eq!(profiles[17].subtitle, STARTER_SUBTITLE);
+-    assert_eq!(profiles[18].name, MEASURED_PROFILES[0].0);
+-    assert_eq!(profiles[21].name, H264_PROFILE);
+-    // the headset menu offers the product modes and the starter, nothing else
+     let menu = headset_profiles().into_iter().map(|p| p.name).collect::<Vec<_>>();
+-    assert_eq!(menu, names[..18]);
++    assert_eq!(menu, names);
+     let mut seen = std::collections::HashSet::new();
+-    for profile in &profiles {
+-        assert!(seen.insert(profile.name), "{} listed twice", profile.name);
+-        if let Some(menu) = profile.menu {
+-            assert!(seen.insert(menu.label), "menu label {} reused", menu.label);
+-        }
+-    }
+-}
+-
+-#[test]
+-fn product_profiles_sharpen_on_the_pc() {
+-    let competitive = apply(&profile(COMPETITIVE_PROFILE));
+-    assert_eq!(competitive.video.preferred_fps, 207.0);
+-    assert_eq!(competitive.video.pyrowave.wavelet, PyroWaveWavelet::Cdf53);
+-    assert!(matches!(competitive.video.bitrate.mode, BitrateMode::ConstantMbps(1000)));
+-    assert!(matches!(
+-        competitive.video.transcoding_view_resolution,
+-        FrameSize::Absolute { width: 2080, height: Some(2208) }
+-    ));
+-    assert!(competitive.video.pyrowave.quest3_max_gpu_clock);
+-    assert_eq!(competitive.video.pyrowave.render_downsample_filter, RenderDownsampleFilter::Adaptive);
+-    assert_eq!(competitive.video.pyrowave.sharpening, 60);
+-
+-    let quality = apply(&profile(QUALITY_PROFILE));
+-    assert_eq!(quality.video.preferred_fps, 120.0);
+-    assert_eq!(quality.video.pyrowave.wavelet, PyroWaveWavelet::Cdf53);
+-    assert!(matches!(quality.video.bitrate.mode, BitrateMode::ConstantMbps(1500)));
+-    assert!(matches!(
+-        quality.video.transcoding_view_resolution,
+-        FrameSize::Absolute { width: 2270, height: Some(2429) }
+-    ));
+-    assert_eq!(quality.video.pyrowave.render_downsample_filter, RenderDownsampleFilter::Lanczos);
+-    assert_eq!(quality.video.pyrowave.sharpening, 30);
+-
+-    let wifi = apply(&profile(WIFI_QUALITY_PROFILE));
+-    assert_eq!(wifi.video.preferred_fps, 120.0);
+-    assert!(matches!(wifi.video.bitrate.mode, BitrateMode::ConstantMbps(1000)));
+-    assert!(matches!(
+-        wifi.video.transcoding_view_resolution,
+-        FrameSize::Absolute { width: 2270, height: Some(2429) }
+-    ));
+-    assert!(!wifi.video.pyrowave.quest3_max_gpu_clock);
+-    assert_eq!(wifi.video.pyrowave.render_downsample_filter, RenderDownsampleFilter::Lanczos);
+-
+-    let godlike = apply(&profile(GODLIKE_PROFILE));
+-    assert_eq!(godlike.video.preferred_fps, 120.0);
+-    assert_eq!(godlike.video.pyrowave.wavelet, PyroWaveWavelet::Haar);
+-    assert!(matches!(godlike.video.bitrate.mode, BitrateMode::ConstantMbps(1500)));
+-    assert!(matches!(
+-        godlike.video.transcoding_view_resolution,
+-        FrameSize::Absolute { width: 3072, height: Some(3216) }
+-    ));
+-    assert!(godlike.video.pyrowave.quest3_max_gpu_clock);
+-    assert_eq!(godlike.video.pyrowave.sharpening, 30);
+-    let godlike_90 = apply(&profile(GODLIKE_90_PROFILE));
+-    assert_eq!(godlike_90.video.preferred_fps, 90.0);
+-    assert_eq!(godlike_90.video.pyrowave.wavelet, PyroWaveWavelet::Cdf53);
+-    assert_eq!(
+-        json::to_value(&godlike_90.video.transcoding_view_resolution).unwrap(),
+-        json::to_value(&godlike.video.transcoding_view_resolution).unwrap()
+-    );
+-
+-    let colour = apply(&profile(COLOUR_PROFILE));
+-    assert!(colour.video.pyrowave.chroma_444);
+-    assert_eq!(colour.video.pyrowave.wavelet, PyroWaveWavelet::Haar);
+-    assert_eq!(colour.video.preferred_fps, 120.0);
+-    assert!(matches!(colour.video.bitrate.mode, BitrateMode::ConstantMbps(1500)));
+-    assert!(matches!(
+-        colour.video.transcoding_view_resolution,
+-        FrameSize::Absolute { width: 2270, height: Some(2429) }
+-    ));
+-
+-    let wifi_90 = apply(&profile(WIFI_90_PROFILE));
+-    assert_eq!(wifi_90.video.preferred_fps, 90.0);
+-    assert!(matches!(wifi_90.video.bitrate.mode, BitrateMode::ConstantMbps(700)));
+-    assert!(!wifi_90.video.pyrowave.quest3_max_gpu_clock);
+-
+-    for s in [&competitive, &quality, &wifi, &godlike, &godlike_90, &wifi_90, &colour] {
++    for p in &profiles {
++        assert!(!p.name.contains("Quest"), "{}", p.name);
++        assert!(seen.insert(p.name), "{} listed twice", p.name);
++        let m = p.menu.unwrap();
++        assert!(!m.usb_only);
++        assert!(seen.insert(m.label), "menu label {} reused", m.label);
++        let s = apply(p);
++        assert_eq!(s.video.preferred_codec, CodecType::PyroWave);
++        assert_eq!(s.video.preferred_fps, 90.0);
++        assert!(matches!(s.video.bitrate.mode, BitrateMode::ConstantMbps(1300)));
++        assert!(s.video.pyrowave.chroma_444);
++        assert_eq!(s.video.pyrowave.wavelet, PyroWaveWavelet::Cdf53);
++        assert_eq!(s.video.pyrowave.decode_path, PyroWaveDecodePath::Compute);
+         assert_eq!(s.video.pyrowave.sharpening_location, SharpeningLocation::Pc);
+         assert!(!s.video.pyrowave.quest3_240hz_display_scaling);
+-        assert_eq!(s.video.pyrowave.decode_path, PyroWaveDecodePath::Compute);
+-    }
+-    for s in [&competitive, &quality, &wifi, &godlike, &godlike_90, &wifi_90] {
+-        assert!(!s.video.pyrowave.chroma_444);
+-        assert!(!s.video.pyrowave.light_foveated_encoding);
+-        assert_eq!(s.video.pyrowave.wired_video_connections, 4);
+-    }
+-    for profile in headset_profiles() {
+-        let name = profile.name;
++        assert!(!s.video.pyrowave.quest3_max_gpu_clock);
++        assert!(!s.video.pyrowave.quest_color_space);
+         let mut root = json::to_value(SessionConfig::default().session_settings).unwrap();
+-        for (path, value) in profile.assignments {
++        for (path, value) in &p.assignments {
+             let mut node = &mut root;
+             for segment in path.split('.') {
+                 node = &mut node[segment];
+             }
+-            *node = value;
++            *node = value.clone();
+         }
+-        assert_eq!(matching_profile(&root), Some(name));
++        assert_eq!(matching_profile(&root), Some(p.name));
+     }
+ }
+ 
+@@ -361,40 +294,6 @@ fn sharpening_runs_on_the_pc_unless_the_headset_is_chosen() {
+     assert_eq!(session.to_settings().video.pyrowave.sharpening_location, SharpeningLocation::Pc);
+ }
+ 
+-#[test]
+-fn measured_profiles_pin_what_the_october_6_screens_ran() {
+-    let native = apply(&profile(MEASURED_PROFILES[0].0));
+-    assert_eq!(native.video.preferred_fps, 120.0);
+-    assert_eq!(native.video.pyrowave.wavelet, PyroWaveWavelet::Haar);
+-    assert!(!native.video.pyrowave.chroma_444);
+-    assert!(!native.video.pyrowave.quest3_240hz_display_scaling && !native.video.pyrowave.quest3_max_gpu_clock);
+-    assert!(matches!(native.video.bitrate.mode, BitrateMode::ConstantMbps(1000)));
+-
+-    let scaled = apply(&profile(MEASURED_PROFILES[2].0));
+-    assert_eq!(scaled.video.preferred_fps, 240.0);
+-    assert!(scaled.video.pyrowave.quest3_240hz_display_scaling && scaled.video.pyrowave.quest3_max_gpu_clock);
+-    assert!(matches!(
+-        scaled.video.transcoding_view_resolution,
+-        FrameSize::Absolute { width: 1440, height: Some(1536) }
+-    ));
+-    let high = apply(&profile(MEASURED_PROFILES[1].0));
+-    assert_eq!(high.video.preferred_fps, 207.0);
+-    assert!(!high.video.pyrowave.quest3_240hz_display_scaling && high.video.pyrowave.quest3_max_gpu_clock);
+-    assert!(matches!(
+-        high.video.transcoding_view_resolution,
+-        FrameSize::Absolute { width: 2080, height: Some(2208) }
+-    ));
+-    let mut root = json::to_value(SessionConfig::default().session_settings).unwrap();
+-    for (path, value) in profile(MEASURED_PROFILES[1].0).assignments {
+-        let mut node = &mut root;
+-        for segment in path.split('.') {
+-            node = &mut node[segment];
+-        }
+-        *node = value;
+-    }
+-    assert_eq!(matching_profile(&root), Some(MEASURED_PROFILES[1].0));
+-}
+-
+ #[test]
+ fn recommended_profile_is_the_fresh_install() {
+     let applied = json::to_value(apply(&profile(RECOMMENDED_PROFILE))).unwrap();
+@@ -402,37 +301,6 @@ fn recommended_profile_is_the_fresh_install() {
+     assert_eq!(applied, fresh);
+ }
+ 
+-#[test]
+-fn h264_profile_is_the_measured_b15_cell() {
+-    let s = apply(&profile(H264_PROFILE));
+-    assert_eq!(s.video.preferred_codec, CodecType::H264);
+-    assert!(matches!(
+-        s.video.bitrate.mode,
+-        BitrateMode::ConstantMbps(200)
+-    ));
+-    assert_eq!(s.video.preferred_fps, 120.0);
+-    assert!(matches!(
+-        s.video.transcoding_view_resolution,
+-        FrameSize::Absolute {
+-            width: 2064,
+-            height: Some(2208)
+-        }
+-    ));
+-    assert_eq!(s.video.max_buffering_frames, 1.5);
+-    assert_eq!(
+-        s.video.encoder_config.nvenc.quality_preset,
+-        EncoderQualityPresetNvidia::P1
+-    );
+-    assert_eq!(s.video.encoder_config.entropy_coding, EntropyCoding::Cavlc);
+-    assert_eq!(
+-        s.video.encoder_config.rate_control_mode,
+-        RateControlMode::Cbr
+-    );
+-    assert_eq!(s.connection.packet_size, 65000);
+-    assert!(!s.video.foveated_encoding.enabled());
+-    assert!(!s.video.clientside_foveation.enabled());
+-}
+-
+ #[test]
+ fn fresh_and_legacy_sessions_downsample_with_lanczos() {
+     assert_eq!(
+@@ -503,7 +371,7 @@ fn effective_config_follows_settings_without_env() {
+     assert!(e.udp);
+     assert!(e.wavelet_53);
+     assert_eq!(e.decode_path, PyroWaveDecodePath::Compute);
+-    assert!(!e.follow_gaze);
++    assert!(e.follow_gaze);
+     assert!(e.overrides.is_empty());
+ }
+ 
+@@ -560,7 +428,7 @@ fn effective_config_log_line_names_chroma_and_every_knob() {
+     assert_eq!(
+         line,
+         "PyroWave effective config: chroma=4:4:4 transport=UDP wavelet=CDF 5/3 \
+-         decode_path=compute follow_gaze=off overrides=none"
++         decode_path=compute follow_gaze=on overrides=none"
+     );
+ }
+ 
+@@ -586,8 +454,8 @@ fn matching_profile_names_the_applied_profile_or_none() {
+         Some(RECOMMENDED_PROFILE)
+     );
+     assert_eq!(
+-        matching_profile(&session_json_after(Some(H264_PROFILE), |_| ())),
+-        Some(H264_PROFILE)
++        matching_profile(&session_json_after(Some(PICO_WIFI_4K), |_| ())),
++        Some(PICO_WIFI_4K)
+     );
+     let tweaked = session_json_after(None, |root| {
+         root["video"]["bitrate"]["mode"]["ConstantMbps"] = 300.into();
+@@ -599,9 +467,9 @@ fn matching_profile_names_the_applied_profile_or_none() {
+ fn advanced_changes_lists_only_advanced_controls_moved_off_their_defaults() {
+     assert!(advanced_changes(&session_json_after(None, |_| ())).is_empty());
+     assert_eq!(
+-        advanced_changes(&session_json_after(Some(H264_PROFILE), |_| ())),
++        advanced_changes(&session_json_after(Some(PICO_WIFI_4K), |_| ())),
+         ["video.transcoding_view_resolution.Absolute.height.content", "video.transcoding_view_resolution.Absolute.width"],
+-        "the profile changes only the newly visible advanced stream size"
++        "the profile changes only the advanced stream size"
+     );
+     let tweaked = session_json_after(None, |root| {
+         root["video"]["max_buffering_frames"] = json::json!(3.0);
+@@ -679,31 +547,31 @@ fn sharpening_is_quality_120s_by_default() {
+ }
+ 
+ #[test]
+-fn pico_4k_profiles_request_444_cdf53_and_keep_the_static_default() {
++fn pico_4k_profiles_request_444_cdf53_at_1300_mbps() {
+     for (name, dfe) in [(PICO_WIFI_4K, false), (PICO_WIFI_4K_DFE, true)] {
+         let p = profile(name);
+         let s = apply(&p);
+         assert!(matches!(s.video.transcoding_view_resolution,
+             FrameSize::Absolute { width: 3840, height: Some(3840) }));
+         assert_eq!(s.video.preferred_fps, 90.);
+-        assert!(matches!(s.video.bitrate.mode, BitrateMode::ConstantMbps(800)));
++        assert!(matches!(s.video.bitrate.mode, BitrateMode::ConstantMbps(1300)));
+         assert!(s.video.pyrowave.chroma_444);
+         assert_eq!(s.video.pyrowave.wavelet, PyroWaveWavelet::Cdf53);
+         assert_eq!(s.video.pyrowave.pico_dfe, dfe);
+         assert_eq!(is_pico_dfe_profile(name), dfe);
+         assert_eq!(s.video.pyrowave.light_foveated_encoding, dfe);
+-        assert!(p.subtitle.contains("not measured FPS"));
+     }
+-    assert_eq!(RECOMMENDED_PROFILE, PICO_WIFI_444);
++    assert_eq!(RECOMMENDED_PROFILE, PICO_WIFI_INSET);
+     for field in ["transcoding_view_resolution", "emulated_headset_view_resolution"] {
+         assert_eq!(visible_variants(&schema(), &["video", field]).unwrap(), ["Absolute", "Scale"]);
+     }
+ }
+ 
+ #[test]
+-fn pico_inset_is_opt_in_and_legacy_session_json_loads_without_it() {
++fn pico_inset_legacy_session_json_loads_without_it() {
+     let mut old = crate::SessionConfig::default();
+     old.session_settings.video.pyrowave.pico_dfe = true;
++    old.session_settings.video.pyrowave.pico_inset = false;
+     let mut saved = serde_json::to_value(&old).unwrap();
+     saved["openvr_config"].as_object_mut().unwrap().remove("pico_inset");
+     let pyro = saved["session_settings"]["video"]["pyrowave"].as_object_mut().unwrap();
+@@ -716,20 +584,13 @@ fn pico_inset_is_opt_in_and_legacy_session_json_loads_without_it() {
+     assert!(loaded.to_settings().video.pyrowave.pico_dfe);
+     assert!(!loaded.to_settings().video.pyrowave.pico_inset);
+     let options = streaming_profiles();
+-    let inset = options.iter().find(|p| p.name == PICO_WIFI_INSET).unwrap();
+-    assert!(!inset.menu.as_ref().unwrap().usb_only);
+-    assert!(is_pico_dfe_profile(inset.name));
+-    assert!(inset.assignments.contains(&("video.pyrowave.pico_inset".into(), true.into())));
+-    for (name, strength) in [
+-        (PICO_4K_DFE_BALANCED, PyroWaveFoveationProfile::Balanced),
+-        (PICO_4K_DFE_STRONG, PyroWaveFoveationProfile::Strong),
+-    ] {
+-        let p = options.iter().find(|p| p.name == name).unwrap();
+-        assert!(is_pico_dfe_profile(name));
+-        assert!(apply(p).video.pyrowave.pico_dfe);
+-        assert_eq!(apply(p).video.pyrowave.foveation_profile, strength);
++    for name in [PICO_WIFI_INSET, PICO_WIFI_INSET_5K] {
++        let inset = options.iter().find(|p| p.name == name).unwrap();
++        assert!(!inset.menu.as_ref().unwrap().usb_only);
++        assert!(is_pico_dfe_profile(inset.name));
++        assert!(inset.assignments.contains(&("video.pyrowave.pico_inset".into(), true.into())));
+     }
+-    for profile in options.iter().filter(|p| p.name != PICO_WIFI_INSET) {
++    for profile in options.iter().filter(|p| !matches!(p.name, PICO_WIFI_INSET | PICO_WIFI_INSET_5K)) {
+         assert!(profile.assignments.contains(&("video.pyrowave.pico_inset".into(), false.into())), "{}", profile.name);
+     }
+ }
+diff --git a/alvr/session/src/headset_settings.rs b/alvr/session/src/headset_settings.rs
+index 42088ba..71dbbf3 100644
+--- a/alvr/session/src/headset_settings.rs
++++ b/alvr/session/src/headset_settings.rs
+@@ -3,7 +3,7 @@
+ //! here reach `set_values`, after each value is checked against a fixed range.
+ 
+ use crate::{
+-    beta::{eye_size_assignments, PICO_EYE_PRESETS},
++    beta::{eye_size_assignments, PICO_EYE_PRESETS, PICO_LEGACY_EYE_PRESETS},
+     settings::{BitrateMode, CodecType, FrameSize, Settings},
+ };
+ use serde::{Deserialize, Serialize};
+@@ -83,19 +83,20 @@ fn pico_resolutions() -> impl Iterator<Item = ResolutionChoice> {
+     })
+ }
+ 
++fn all_pico_resolutions() -> impl Iterator<Item = (u32, (u32, u32))> {
++    PICO_EYE_PRESETS
++        .into_iter()
++        .map(|(_, eye)| eye)
++        .chain(PICO_LEGACY_EYE_PRESETS)
++        .map(|eye| (pico_resolution_value(eye), eye))
++}
++
+ pub fn resolution_key((w, h): (u32, u32)) -> (u64, u32, u32) {
+     (u64::from(w) * u64::from(h), w, h)
+ }
+ 
+-pub fn resolution_choices(stream: bool) -> Vec<ResolutionChoice> {
+-    let (min, max, step) = if stream { STREAM_PERCENT } else { RENDER_PERCENT };
+-    let mut choices = pico_resolutions().chain((min..=max).step_by(step as usize).map(|percent| {
+-        ResolutionChoice {
+-            eye: panel_percent_size(percent),
+-            request_value: percent,
+-            label: None,
+-        }
+-    })).collect::<Vec<_>>();
++pub fn resolution_choices(_stream: bool) -> Vec<ResolutionChoice> {
++    let mut choices = pico_resolutions().collect::<Vec<_>>();
+     choices.sort_by_key(|c| resolution_key(c.eye));
+     choices
+ }
+@@ -241,10 +242,10 @@ pub fn plan(
+     ] {
+         let Some(value) = value else { continue };
+         let eye = if value & (1 << 31) != 0 {
+-            pico_resolutions()
+-                .find(|choice| choice.request_value == value)
++            all_pico_resolutions()
++                .find(|(code, _)| *code == value)
+                 .ok_or_else(|| format!("Unknown PICO {label} resolution preset"))?
+-                .eye
++                .1
+         } else {
+             check_step(
+                 &format!("{label} size"),
+@@ -309,14 +310,14 @@ mod tests {
+     #[test]
+     fn inset_cap_keeps_valid_fixed_integers_only() {
+         let mut s = settings();
+-        for (input, expected) in [(99, 900), (100, 100), (1234, 1234), (4000, 4000), (4001, 900)] {
++        for (input, expected) in [(99, 1300), (100, 100), (1234, 1234), (4000, 4000), (4001, 1300)] {
+             s.video.bitrate.mode = BitrateMode::ConstantMbps(input);
+             let edits = crate::beta::pico_inset_assignments(&s, true);
+             assert!(matches!(apply(&edits).video.bitrate.mode, BitrateMode::ConstantMbps(n) if n == expected));
+         }
+         let adaptive = apply(&[("video.bitrate.mode.variant".into(), "Adaptive".into())]);
+         let edits = crate::beta::pico_inset_assignments(&adaptive, true);
+-        assert!(matches!(apply(&edits).video.bitrate.mode, BitrateMode::ConstantMbps(900)));
++        assert!(matches!(apply(&edits).video.bitrate.mode, BitrateMode::ConstantMbps(1300)));
+     }
+ 
+     #[test]
+@@ -324,10 +325,10 @@ mod tests {
+         let mut s = settings();
+         let size = |w, h| FrameSize::Absolute { width: w, height: h };
+         let fallback = crate::beta::PICO_4K_EYE;
+-        let normal = (5120, 5120);
++        let normal = (5600, 5176);
+         for (saved, on, off) in [
+-            (size(5600, Some(5176)), (5600, 5176), fallback),
+-            (size(5120, Some(5120)), normal, fallback),
++            (size(5600, Some(5176)), normal, fallback),
++            (size(5120, Some(5120)), (5120, 5120), fallback),
+             (size(4096, Some(4096)), normal, (4096, 4096)),
+             (size(3552, Some(3840)), normal, (3552, 3840)),
+             (size(32, Some(2048)), normal, (32, 2048)),
+@@ -357,6 +358,10 @@ mod tests {
+     fn inset_menu_rejects_unstreamable_edits_but_allows_dp_size_and_profile_switch() {
+         let mut current = settings();
+         current.video.pyrowave.pico_inset = true;
++        current.video.transcoding_view_resolution = FrameSize::Absolute {
++            width: 5120,
++            height: Some(5120),
++        };
+         let validate = |request| plan(&request, &current, &[72., 90.], false);
+         for request in [
+             HeadsetSettingsRequest { chroma_444: Some(false), ..Default::default() },
+@@ -371,12 +376,12 @@ mod tests {
+         }).unwrap();
+         assert!(dp_size.reconnect);
+         assert!(dp_size.assignments.iter().any(|(path, value)| path.ends_with("height.content") && value == 5176));
+-        let legacy = validate(HeadsetSettingsRequest {
+-            profile: Some(crate::beta::PICO_4K_DFE_STRONG.into()),
++        let single_layer = validate(HeadsetSettingsRequest {
++            profile: Some(crate::beta::PICO_WIFI_4K_DFE.into()),
+             ..Default::default()
+         }).unwrap();
+-        assert!(legacy.reconnect);
+-        assert!(legacy.assignments.contains(&("video.pyrowave.pico_inset".into(), false.into())));
++        assert!(single_layer.reconnect);
++        assert!(single_layer.assignments.contains(&("video.pyrowave.pico_inset".into(), false.into())));
+     }
+ 
+     #[test]
+@@ -406,6 +411,8 @@ mod tests {
+             ("video.bitrate.mode.variant".into(), "ConstantMbps".into()),
+             ("video.bitrate.mode.ConstantMbps".into(), 1000.into()),
+             ("video.preferred_fps".into(), json::json!(120.0)),
++            ("video.pyrowave.pico_inset".into(), false.into()),
++            ("video.pyrowave.pico_dfe".into(), false.into()),
+         ])
+     }
+ 
+@@ -422,7 +429,8 @@ mod tests {
+             pico_inset: None,
+         };
+         let p = plan(&request, &settings(), &[90.0, 120.0], true).unwrap();
+-        let s = apply(&p.assignments);
++        let mut s = apply(&p.assignments);
++        s.video.pyrowave.pico_inset = false;
+         assert!(matches!(s.video.bitrate.mode, BitrateMode::ConstantMbps(600)));
+         assert_eq!(s.video.preferred_fps, 90.0);
+         assert!(s.video.pyrowave.chroma_444);
+@@ -585,9 +593,8 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn profiles_apply_whole_and_usb_profiles_need_the_cable() {
++    fn profiles_apply_whole_and_reject_unsupported_rates_or_unknown_names() {
+         let s = settings();
+-        let rates = [72.0, 90.0, 120.0];
+         let request = |name: &str| HeadsetSettingsRequest {
+             request_id: 7,
+             // other fields are ignored when a profile is named
+@@ -597,17 +604,14 @@ mod tests {
+         };
+         for profile in crate::beta::headset_profiles() {
+             let menu = profile.menu.unwrap();
+-            let p = plan(&request(profile.name), &s, &[72.0, 90.0, 120.0, 207.0], true).unwrap();
++            assert!(!menu.usb_only);
++            let p = plan(&request(profile.name), &s, &[72.0, 90.0], false).unwrap();
+             assert!(p.reconnect && p.changes == [menu.label]);
+             assert_eq!(p.assignments, profile.assignments);
+             apply(&p.assignments);
+-            assert_eq!(plan(&request(profile.name), &s, &[72.0, 90.0, 120.0, 207.0], false).is_ok(), !menu.usb_only);
++            assert!(plan(&request(profile.name), &s, &[72.0], false).is_err());
+         }
+-        let err = plan(&request(crate::beta::GODLIKE_PROFILE), &s, &rates, false).unwrap_err();
+-        assert!(err.contains("USB"), "{err}");
+-        // the refresh rate must be one the headset offered
+-        assert!(plan(&request(crate::beta::COMPETITIVE_PROFILE), &s, &rates, true).is_err());
+-        assert!(plan(&request("Quest 3 Godlike 80 Hz"), &s, &rates, true).is_err());
++        assert!(plan(&request("Quest 3 Godlike 120 Hz"), &s, &[72.0, 90.0, 120.0], true).is_err());
+         // a request from an older client without the field still parses
+         let old: HeadsetSettingsRequest = json::from_str(r#"{"request_id":3,"refresh_hz":null,"bitrate_mbps":800,"chroma_444":null,"stream_percent":null,"render_percent":null}"#).unwrap();
+         assert_eq!(old.profile, None);
+diff --git a/alvr/session/src/settings.rs b/alvr/session/src/settings.rs
+index 5ca7f84..05c4f27 100644
+--- a/alvr/session/src/settings.rs
++++ b/alvr/session/src/settings.rs
+@@ -584,6 +584,7 @@ pub enum CodecType {
+     #[schema(strings(display_name = "HEVC"))]
+     Hevc = 1,
+     #[schema(strings(display_name = "AV1"))]
++    #[schema(flag = "hidden")]
+     AV1 = 2,
+     // Intra-only wavelet codec on Vulkan compute; see patches/README.md. Frames go through our
+     // own decoder on the client, not MediaCodec.
+@@ -693,15 +694,18 @@ pub struct PyroWaveConfig {
+     pub ll_protection: LlProtection,
+     #[serde(default)]
+     #[schema(flag = "steamvr-restart")]
++    #[schema(flag = "advanced")]
+     pub chroma_roi: bool,
+     #[serde(default)]
+-    #[schema(strings(display_name = "Light peripheral encoding (experimental)", help = "Compresses the outer edges of each eye's image and keeps the middle, which both eyes see, at full resolution. Reduces encoded pixels; reconstructed view stays full size. Quest 3 matched client required. Compare quality and pacing; restart SteamVR. Off preserves full-frame encoding."))]
++    #[schema(strings(display_name = "Light peripheral encoding (experimental)", help = "Compresses the outer edges of each eye's image and keeps the center at full resolution. Reduces encoded pixels; reconstructed view stays full size. Off preserves full-frame encoding. Restart SteamVR."))]
+     #[schema(flag = "steamvr-restart")]
++    #[schema(flag = "advanced")]
+     pub light_foveated_encoding: bool,
+ 
+     #[serde(default)]
+-    #[schema(strings(display_name = "Peripheral encoding profile (experimental)", help = "Used only when peripheral encoding is on. PICO DFE follows gaze in both axes: Light keeps 80% centre (default), Balanced 68%, Strong 60%. At 3840 per eye these save about 13%, 25%, and 36% of coded pixels. Quest fixed peripheral encoding uses its own binocular profiles. Balanced and Strong lack in-headset quality acceptance. Restart SteamVR."))]
++    #[schema(strings(display_name = "Peripheral encoding profile (experimental)", help = "Used only when peripheral encoding is on. PICO DFE follows gaze in both axes: Light keeps 80% centre (default), Balanced 68%, Strong 60%. Restart SteamVR."))]
+     #[schema(flag = "steamvr-restart")]
++    #[schema(flag = "advanced")]
+     pub foveation_profile: PyroWaveFoveationProfile,
+ 
+     #[serde(default)]
+@@ -710,74 +714,86 @@ pub struct PyroWaveConfig {
+     pub chroma_444: bool,
+ 
+     #[schema(strings(
+-        help = "Wi-Fi only; USB always uses the wired connections. UDP sends each frame as datagrams and skips a frame that loses one. TCP retransmits, so above what the link carries it queues frames and lag builds up. On Wi-Fi 6E at 1500 Mbps, TCP queued to a 112 ms latency estimate and UDP stayed at 42 ms; at 1000-1250 Mbps UDP was as good or better."
++        help = "UDP sends each frame as datagrams and skips a frame that loses one, keeping latency low. TCP retransmits and can queue frames under Wi-Fi load."
+     ))]
+     #[schema(flag = "steamvr-restart")]
++    #[schema(flag = "advanced")]
+     pub transport: PyroWaveTransport,
+ 
+     #[schema(strings(
+-        help = "CDF 9/7 is the quality baseline. CDF 5/3 and experimental Haar require Compute. Haar uses a shorter inverse transform; compare quality and sustained FPS before selecting it."
++        help = "CDF 5/3 is recommended for PICO Space Pro (used by dual-layer inset and DFE). CDF 9/7 is the quality baseline and Haar is experimental."
+     ))]
+     #[schema(flag = "steamvr-restart")]
++    #[schema(flag = "advanced")]
+     pub wavelet: PyroWaveWavelet,
+ 
+     #[schema(strings(
+         display_name = "Headset decode path",
+-        help = "Auto uses Compute on Quest 3. Compute and Fragment remain available for manual comparison; CDF 5/3 and Haar require Compute."
++        help = "Compute shader decoding is required for CDF 5/3 and Haar on PICO Space Pro."
+     ))]
+     #[schema(flag = "steamvr-restart")]
++    #[schema(flag = "advanced")]
+     pub decode_path: PyroWaveDecodePath,
+ 
+     #[serde(default)]
+     #[schema(strings(
+         display_name = "Game render downsample filter",
+-        help = "How the PC scales the game's render down to the stream resolution, for every codec. Adaptive bicubic averages every game pixel under each stream pixel, so rendering above the stream size sharpens the image without adding bandwidth or headset decode work; it is the identity when both sizes match. Adaptive Lanczos uses a 3-lobe Lanczos kernel instead of bicubic: finer detail survives the downscale, with slightly stronger edge halos and about 1.8x the PC GPU work of bicubic in this pass. Single tap is the previous one-sample filter, kept for A/B comparison. Restart SteamVR after changing this."
++        help = "How the PC scales the game's render down to the stream resolution. Adaptive Lanczos preserves finer detail; Adaptive bicubic uses less PC GPU time; Single tap is legacy. Restart SteamVR after changing this."
+     ))]
+     #[schema(flag = "steamvr-restart")]
++    #[schema(flag = "advanced")]
+     pub render_downsample_filter: RenderDownsampleFilter,
+ 
+     #[serde(default)]
+-    #[schema(strings(display_name = "Quest 3: set the panel refresh rate over USB", help = "With the headset on USB and a rate above 120 Hz selected, the PC wakes the headset, sets its panel to exactly that rate and restarts the client so it confirms the rate. Up to 207 Hz the panel keeps its full 4128x2208 resolution; above 207 Hz it uses the developer display-scaling mode (3104x1664, 1552x1664 per eye), where streams of about 1280x1376 to 1552x1664 per eye suit the panel. The previous headset values are restored when 120 Hz or less is selected or SteamVR closes; until then other VR apps, Virtual Desktop included, also run at that rate. (The setting key keeps its original name, quest3_240hz_display_scaling, so saved sessions still load.)"))]
++    #[schema(strings(display_name = "Quest 3: set the panel refresh rate over USB", help = "Quest 3 USB display scaling helper (unused on PICO Space Pro)."))]
++    #[schema(flag = "hidden")]
+     pub quest3_240hz_display_scaling: bool,
+ 
+     #[serde(default)]
+-    #[schema(strings(display_name = "Quest 3: maximum GPU clock over USB", help = "Pins the headset GPU at level 7 (690 MHz instead of about 640) while this PC streams over USB, and restores the previous value afterwards. Measured +4 to +9 fresh frames/s where decoding is GPU-bound (above-native sizes, 207 and 240 Hz); no change at native 120 Hz. More heat; sustained thermals are not measured. The client restarts when this changes."))]
++    #[schema(strings(display_name = "Quest 3: maximum GPU clock over USB", help = "Quest 3 USB GPU clock helper (unused on PICO Space Pro)."))]
++    #[schema(flag = "hidden")]
+     pub quest3_max_gpu_clock: bool,
+ 
+     #[serde(default = "default_true")]
+-    #[schema(strings(display_name = "Quest colour", help = "On: the headset shows the stream in its own wide colour space, as Virtual Desktop and most Quest apps do: more saturated, with a cooler white. Off: Rec. 709, which is colour-accurate for PC games but looks muted on the Quest 3 panel. Every codec. Applies when the stream starts."))]
++    #[schema(strings(display_name = "Quest colour", help = "Quest runtime colour space setting (unused on PICO Space Pro)."))]
++    #[schema(flag = "hidden")]
+     pub quest_color_space: bool,
+ 
+     #[serde(default = "default_wired_video_connections")]
+-    #[schema(strings(display_name = "Wired video connections", help = "USB only. Each frame is split across this many dedicated connections (ports 9950 to 9953, forwarded over adb), which deliver large frames sooner: one adb-forwarded connection tops out at about 2 Gbit/s. Two cut ALVR's network time by about 0.7 ms at 1000 Mbit/s and 1.8 ms at 1500 at 207 Hz; four cut its p99 by a further 2.6-2.7 ms at 1000 and 2000 Mbit/s, with the same frame rate. 0 sends video on ALVR's stream connection, as before. A client that does not answer falls back to 0. Restart SteamVR."))]
++    #[schema(strings(display_name = "Wired video connections", help = "USB-only wired video socket count (unused on PICO Space Pro Wi-Fi)."))]
+     #[schema(gui(slider(min = 0, max = 4)))]
+     #[schema(flag = "steamvr-restart")]
++    #[schema(flag = "hidden")]
+     pub wired_video_connections: u32,
+ 
+     #[serde(default)]
+-    #[schema(strings(display_name = "Sharpening", help = "Sharpening of brightness (PyroWave only); 0 is off. It offsets the blur of the downscale and of the headset's lens correction, which rescales the image; 50 is a good start at Stream resolution 100 % and about 30 at 125 %. Fine detail and text look crisper; noise is sharpened too. Where it runs is set by Sharpening location. Restart SteamVR."))]
++    #[schema(strings(display_name = "Sharpening", help = "Sharpening of brightness (PyroWave only); 0 is off. Offsets lens and downsample blur; 30 is a balanced default. Restart SteamVR."))]
+     #[schema(gui(slider(min = 0, max = 100, step = 10)))]
+     #[schema(flag = "steamvr-restart")]
+     pub sharpening: u32,
+ 
+     #[serde(default)]
+-    #[schema(strings(display_name = "Sharpening location", help = "PC: the streamer sharpens the whole image before encoding, so the headset spends nothing and the frame rate is unchanged at any refresh rate or stream resolution. Offline at 120 Hz, 1500 Mbps it scored at least as well as headset sharpening (docs/SHARPENING.md). Headset: the headset sharpens the centre of each eye (60 % of its width and height) as it draws each frame; at 50 over USB it costs about 5 frames per second at 207 Hz and about 8 at 120 Hz with Stream resolution 125 %, and it is not applied with light foveated encoding. Restart SteamVR."))]
++    #[schema(strings(display_name = "Sharpening location", help = "PC sharpens on the desktop GPU before encoding with zero headset decode overhead. Headset sharpens only the eye centre on-device. Restart SteamVR."))]
+     #[schema(flag = "steamvr-restart")]
++    #[schema(flag = "advanced")]
+     pub sharpening_location: SharpeningLocation,
+ 
+     #[serde(default)]
+-    #[schema(strings(display_name = "Stream only the game's frames (experimental)", help = "When the game renders fewer frames than the headset shows (for example 120 fps on a 207 Hz panel), SteamVR fills the gaps by re-showing the last game frame with the newer head rotation, and every one of those frames is encoded and sent. With this on, only the game's new frames are streamed and the headset re-shows them itself, with the same rotation correction. With Adapt bitrate to frame rate on, each frame then gets the bitrate divided by the game's frame rate: measured over USB at 207 Hz, 1000 Mbit/s, a game at 120 fps got 1025 KB per frame instead of 604 KB (1.7x), with the same 120 new frames a second. A game at full rate is unaffected, and every frame is streamed while no game frames arrive. SteamVR Motion Smoothing's synthesized frames are not streamed. Restart SteamVR."))]
++    #[schema(strings(display_name = "Stream only the game's frames (experimental)", help = "Only stream new game frames when the game renders below refresh rate; the headset reprojects repeated frames. Restart SteamVR."))]
+     #[schema(flag = "steamvr-restart")]
++    #[schema(flag = "advanced")]
+     pub game_frames_only: bool,
+ 
+     #[serde(default = "default_true")]
+-    #[schema(strings(display_name = "Skip invisible detail", help = "On: the encoder stops spending bytes once the remaining detail is below what the headset can show, instead of always filling the bitrate. Smooth, easy content then sends far smaller frames, which decode faster and leave more room on Wi-Fi; detailed content still uses the full bitrate. Measured at 3072x3216 and 2.78 MB per frame: a photo went from 2.78 MB (59-62 dB) to 0.66-0.83 MB (55 dB), a text-heavy dashboard from 2.78 to 2.4-2.5 MB (52.5-53.3 to 51.6 dB). Off: every frame fills the bitrate, as before. Restart SteamVR."))]
++    #[schema(strings(display_name = "Skip invisible detail", help = "On: stops encoding sub-visible detail so simple scenes send smaller frames and decode faster. Off: always fills the full frame bitrate budget. Restart SteamVR."))]
+     #[schema(flag = "steamvr-restart")]
++    #[schema(flag = "advanced")]
+     pub skip_invisible_detail: bool,
+ 
+     #[serde(default)]
+-    #[schema(strings(display_name = "Optical latency stamp (diagnostic)", help = "Draws the PC performance-counter clock (ms) and two frame-parity squares just below the center of each eye. Film a monitor running tools/quest3/latency_clock.py next to a headset lens to measure composition-to-photon latency. Leave off for play. Restart SteamVR."))]
++    #[schema(strings(display_name = "Optical latency stamp (diagnostic)", help = "Draws a PC clock and frame-parity markers for optical latency measurement. Leave off for play. Restart SteamVR."))]
+     #[schema(flag = "steamvr-restart")]
++    #[schema(flag = "advanced")]
+     pub latency_stamp: bool,
+ }
+ 
+@@ -1003,14 +1019,16 @@ pub struct UpscalingConfig {
+ #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
+ pub struct VideoConfig {
+     #[schema(flag = "real-time")]
++    #[schema(flag = "advanced")]
+     pub passthrough: Switch<PassthroughMode>,
+ 
+     pub bitrate: BitrateConfig,
+ 
+     #[schema(strings(
+-        help = "PyroWave is an intra-only wavelet codec decoded on the headset GPU. H.264 is ALVR's hardware path, tuned for this headset."
++        help = "PyroWave is the recommended intra-only wavelet codec decoded on the PICO Space Pro GPU. H.264/HEVC remain available as hardware fallbacks."
+     ))]
+     #[schema(flag = "steamvr-restart")]
++    #[schema(flag = "advanced")]
+     pub preferred_codec: CodecType,
+ 
+     #[schema(strings(
+@@ -1081,9 +1099,9 @@ pub struct VideoConfig {
+ 
+     #[schema(strings(
+         display_name = "Preferred FPS",
+-        help = "Any whole rate works on Quest 3: the panel runs 144-207 Hz at full 4128x2208 and 208-240 Hz in the scaled 3104x1664 mode (measured October 6, 2026). 72/80/90/120/144/207 Hz can be requested directly; other rates need 'Quest 3: set the panel refresh rate over USB'. Restart SteamVR."
++        help = "PICO Space Pro runs at 90 Hz (72 Hz optional if advertised by the runtime). Restart SteamVR after changing this."
+     ))]
+-    #[schema(gui(slider(min = 60.0, max = 240.0, step = 1.0)), suffix = "Hz")]
++    #[schema(gui(slider(min = 72.0, max = 90.0, step = 1.0)), suffix = "Hz")]
+     #[schema(flag = "steamvr-restart")]
+     pub preferred_fps: f32,
+ 
+@@ -1198,9 +1216,13 @@ pub enum HeadsetEmulationMode {
+ 
+ #[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
+ pub struct FaceTrackingSourcesConfig {
++    #[schema(flag = "hidden")]
+     pub eye_tracking_fb: bool,
++    #[schema(flag = "hidden")]
+     pub face_tracking_fb: bool,
++    #[schema(flag = "hidden")]
+     pub eye_expressions_htc: bool,
++    #[schema(flag = "hidden")]
+     pub lip_expressions_htc: bool,
+     pub face_tracking_pico: bool,
+ }
+@@ -1222,6 +1244,7 @@ pub struct FaceTrackingConfig {
+ 
+ #[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
+ pub struct BodyTrackingSourcesConfig {
++    #[schema(flag = "hidden")]
+     pub body_tracking_fb: Switch<BodyTrackingFBConfig>,
+     #[schema(strings(
+         help = "It's recommended to set Tracking Mode to Full-Body Tracking in Motion Tracker app settings on your Pico headset."
+@@ -1289,12 +1312,15 @@ pub struct VMCConfig {
+ #[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq, Eq)]
+ pub enum ControllersEmulationMode {
+     #[schema(strings(display_name = "Rift S Touch"))]
++    #[schema(flag = "hidden")]
+     RiftSTouch,
+     #[schema(strings(display_name = "Quest 2 Touch"))]
+     Quest2Touch,
+     #[schema(strings(display_name = "Quest 3 Touch Plus"))]
++    #[schema(flag = "hidden")]
+     Quest3Plus,
+     #[schema(strings(display_name = "Quest Pro"))]
++    #[schema(flag = "hidden")]
+     QuestPro,
+     #[schema(strings(display_name = "Pico 4"))]
+     Pico4,
+@@ -1305,7 +1331,9 @@ pub enum ControllersEmulationMode {
+     #[schema(strings(display_name = "Vive Wand"))]
+     ViveWand,
+     #[schema(strings(display_name = "Vive Tracker"))]
++    #[schema(flag = "hidden")]
+     ViveTracker,
++    #[schema(flag = "hidden")]
+     Custom {
+         serial_number: String,
+         button_set: Vec<String>,
+@@ -1498,6 +1526,7 @@ Technically, this is the time (counted in frames) between pose submitted to Stea
+ Currently this cannot be reliably estimated automatically. The correct value should be 2 but 3 is default for smoother tracking at the cost of slight lag."
+     ))]
+     #[schema(gui(slider(min = 1.0, max = 10.0, logarithmic)), suffix = "frames")]
++    #[schema(flag = "advanced")]
+     pub steamvr_pipeline_frames: f32,
+ 
+     #[schema(flag = "real-time")]
+@@ -1507,39 +1536,48 @@ Currently this cannot be reliably estimated automatically. The correct value sho
+     pub emulation_mode: ControllersEmulationMode,
+ 
+     #[schema(flag = "steamvr-restart")]
++    #[schema(flag = "advanced")]
+     pub extra_openvr_props: Vec<OpenvrProperty>,
+ 
+     #[schema(flag = "real-time")]
++    #[schema(flag = "advanced")]
+     // note: logarithmic scale seems to be glitchy for this control
+     #[schema(gui(slider(min = 0.0, max = 1.0, step = 0.01)), suffix = "m/s")]
+     pub linear_velocity_cutoff: f32,
+ 
+     #[schema(flag = "real-time")]
++    #[schema(flag = "advanced")]
+     // note: logarithmic scale seems to be glitchy for this control
+     #[schema(gui(slider(min = 0.0, max = 100.0, step = 1.0)), suffix = "°/s")]
+     pub angular_velocity_cutoff: f32,
+ 
+     #[schema(flag = "real-time")]
++    #[schema(flag = "advanced")]
+     // note: logarithmic scale seems to be glitchy for this control
+     #[schema(gui(slider(min = -0.5, max = 0.5, step = 0.001)), suffix = "m")]
+     pub left_controller_position_offset: [f32; 3],
+ 
+     #[schema(flag = "real-time")]
++    #[schema(flag = "advanced")]
+     #[schema(gui(slider(min = -180.0, max = 180.0, step = 1.0)), suffix = "°")]
+     pub left_controller_rotation_offset: [f32; 3],
+ 
+     #[schema(flag = "real-time")]
++    #[schema(flag = "advanced")]
+     // note: logarithmic scale seems to be glitchy for this control
+     #[schema(gui(slider(min = -0.5, max = 0.5, step = 0.001)), suffix = "m")]
+     pub left_hand_tracking_position_offset: [f32; 3],
+ 
+     #[schema(flag = "real-time")]
++    #[schema(flag = "advanced")]
+     #[schema(gui(slider(min = -180.0, max = 180.0, step = 1.0)), suffix = "°")]
+     pub left_hand_tracking_rotation_offset: [f32; 3],
+ 
+     #[schema(strings(help = "List of OpenXR-syle paths"))]
++    #[schema(flag = "advanced")]
+     pub button_mappings: Option<Vec<(String, Vec<ButtonBindingTarget>)>>,
+ 
++    #[schema(flag = "advanced")]
+     pub button_mapping_config: AutomaticButtonMappingConfig,
+ }
+ 
+@@ -1582,15 +1620,19 @@ Tilted: the world gets tilted when long pressing the oculus button. This is usef
+     pub controllers: Switch<ControllersConfig>,
+ 
+     #[schema(flag = "steamvr-restart")]
++    #[schema(flag = "advanced")]
+     pub emulation_mode: HeadsetEmulationMode,
+ 
+     #[schema(flag = "steamvr-restart")]
++    #[schema(flag = "advanced")]
+     pub extra_openvr_props: Vec<OpenvrProperty>,
+ 
+     #[schema(flag = "steamvr-restart")]
++    #[schema(flag = "advanced")]
+     pub tracking_ref_only: bool,
+ 
+     #[schema(flag = "steamvr-restart")]
++    #[schema(flag = "advanced")]
+     pub enable_vive_tracker_proxy: bool,
+ 
+     pub face_tracking: Switch<FaceTrackingConfig>,
+@@ -1599,6 +1641,7 @@ Tilted: the world gets tilted when long pressing the oculus button. This is usef
+     pub body_tracking: Switch<BodyTrackingConfig>,
+ 
+     #[schema(flag = "steamvr-restart")]
++    #[schema(flag = "advanced")]
+     #[schema(strings(display_name = "VMC"))]
+     pub vmc: Switch<VMCConfig>,
+ 
+@@ -1606,6 +1649,7 @@ Tilted: the world gets tilted when long pressing the oculus button. This is usef
+         help = "Maximum prediction for head and controllers. Used to avoid too much jitter during loading."
+     ))]
+     #[schema(gui(slider(min = 0, max = 200, step = 5)), suffix = "ms")]
++    #[schema(flag = "advanced")]
+     pub max_prediction_ms: u64,
+ 
+     #[schema(strings(
+@@ -1614,6 +1658,7 @@ Tilted: the world gets tilted when long pressing the oculus button. This is usef
+     ))]
+     #[serde(default = "default_true")]
+     #[schema(flag = "steamvr-restart")]
++    #[schema(flag = "advanced")]
+     pub extrapolate_late_head_poses: bool,
+ }
+ 
+@@ -1645,8 +1690,8 @@ pub enum SocketBufferSize {
+ #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
+ pub struct ConnectionConfig {
+     #[schema(strings(
+-        help = r#"The socket for tracking, statistics and audio, Wi-Fi only: USB always uses TCP.
+-UDP: a late packet doesn't hold back the ones behind it. On Wi-Fi 6E at 120 Hz and 1250 Mbps the server reused the previous pose for 2.9% of frames with UDP and 4.2% with TCP.
++        help = r#"The socket for tracking, statistics and audio over Wi-Fi.
++UDP: a late packet doesn't hold back the ones behind it (recommended).
+ TCP: retransmits lost packets in order. Pick this if audio stutters with UDP."#
+     ))]
+     pub stream_protocol: SocketProtocol,
+@@ -1656,11 +1701,13 @@ TCP: retransmits lost packets in order. Pick this if audio stutters with UDP."#
+     #[schema(strings(
+         help = r#"Which release type of client should ALVR look for when establishing a wired connection."#
+     ))]
++    #[schema(flag = "hidden")]
+     pub wired_client_type: ClientFlavor,
+ 
+     #[schema(strings(
+         help = r#"Wether ALVR should try to automatically launch the client when establishing a wired connection."#
+     ))]
++    #[schema(flag = "hidden")]
+     pub wired_client_autolaunch: bool,
+ 
+     #[cfg_attr(
+@@ -1675,6 +1722,7 @@ TCP: retransmits lost packets in order. Pick this if audio stutters with UDP."#
+             help = "If on_connect.sh exists alongside session.json, it will be run on headset connect. Env var ACTION will be set to `connect`."
+         ))
+     )]
++    #[schema(flag = "advanced")]
+     pub enable_on_connect_script: bool,
+ 
+     #[cfg_attr(
+@@ -1690,53 +1738,68 @@ TCP: retransmits lost packets in order. Pick this if audio stutters with UDP."#
+         ))
+     )]
+     #[schema(flag = "real-time")]
++    #[schema(flag = "advanced")]
+     pub enable_on_disconnect_script: bool,
+ 
+     #[schema(strings(
+         help = "Allow cross-origin browser requests to control ALVR settings remotely."
+     ))]
+     #[schema(flag = "real-time")]
++    #[schema(flag = "advanced")]
+     pub allow_untrusted_http: bool,
+ 
+     #[schema(strings(
+         help = r#"If the client, server or the network discarded one packet, discard packets until a IDR packet is found.
+ For now works only on Windows+Nvidia"#
+     ))]
++    #[schema(flag = "advanced")]
+     pub avoid_video_glitching: bool,
+ 
+     #[schema(gui(slider(min = 1024, max = 65507, logarithmic)), suffix = "B")]
++    #[schema(flag = "advanced")]
+     pub packet_size: i32,
+ 
++    #[schema(flag = "advanced")]
+     pub stream_port: u16,
++    #[schema(flag = "advanced")]
+     pub web_server_port: u16,
++    #[schema(flag = "advanced")]
+     pub osc_local_port: u16,
+ 
+     #[schema(strings(display_name = "Streamer send buffer size"))]
++    #[schema(flag = "advanced")]
+     pub server_send_buffer_bytes: SocketBufferSize,
+ 
+     #[schema(strings(display_name = "Streamer receive buffer size"))]
++    #[schema(flag = "advanced")]
+     pub server_recv_buffer_bytes: SocketBufferSize,
+ 
+     #[schema(strings(display_name = "Client send buffer size"))]
++    #[schema(flag = "advanced")]
+     pub client_send_buffer_bytes: SocketBufferSize,
+ 
+     #[schema(strings(display_name = "Client receive buffer size"))]
++    #[schema(flag = "advanced")]
+     pub client_recv_buffer_bytes: SocketBufferSize,
+ 
+     #[schema(strings(
+         help = r#"The server discards video packets if it can't push them to the network.
+ This could happen on TCP. A IDR frame is requested in this case."#
+     ))]
++    #[schema(flag = "advanced")]
+     pub max_queued_server_video_frames: usize,
+ 
+     #[schema(suffix = " frames")]
++    #[schema(flag = "advanced")]
+     pub statistics_history_size: usize,
+ 
+     #[schema(strings(display_name = "Minimum IDR interval"))]
+     #[schema(flag = "steamvr-restart")]
+     #[schema(gui(slider(min = 5, max = 1000, step = 5)), suffix = "ms")]
++    #[schema(flag = "advanced")]
+     pub minimum_idr_interval_ms: u64,
+ 
++    #[schema(flag = "advanced")]
+     pub dscp: Option<DscpTos>,
+ }
+ 
+@@ -1777,6 +1840,7 @@ pub struct LoggingConfig {
+ 
+     #[schema(strings(help = "This applies only to certain error or warning messages."))]
+     #[schema(flag = "steamvr-restart")]
++    #[schema(flag = "advanced")]
+     pub prefer_backtrace: bool,
+ 
+     #[schema(flag = "real-time")]
+@@ -1785,18 +1849,22 @@ pub struct LoggingConfig {
+     pub client_log_report_level: Switch<LogSeverity>,
+ 
+     #[schema(flag = "real-time")]
++    #[schema(flag = "advanced")]
+     pub show_raw_events: Switch<RawEventsConfig>,
+ 
+     #[schema(strings(help = "Write logs into the session_log.txt file."))]
+     pub log_to_disk: bool,
+ 
+     #[schema(flag = "real-time")]
++    #[schema(flag = "advanced")]
+     pub log_tracking: bool,
+ 
+     #[schema(flag = "real-time")]
++    #[schema(flag = "advanced")]
+     pub log_button_presses: bool,
+ 
+     #[schema(flag = "real-time")]
++    #[schema(flag = "advanced")]
+     pub log_haptics: bool,
+ 
+     #[cfg_attr(not(debug_assertions), schema(flag = "hidden"))]
+@@ -1861,16 +1929,20 @@ pub struct Patches {
+ #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
+ pub struct ExtraConfig {
+     pub steamvr_launcher: SteamvrLauncher,
++    #[schema(flag = "advanced")]
+     pub capture: CaptureConfig,
+     pub logging: LoggingConfig,
++    #[cfg_attr(not(target_os = "linux"), schema(flag = "hidden"))]
+     pub patches: Patches,
+ 
+     #[schema(
+         strings(help = "Linear and angular velocity multiplier for debug purposes.
+ It does not update in real time.")
+     )]
++    #[schema(flag = "advanced")]
+     pub velocities_multiplier: f32,
+ 
++    #[schema(flag = "advanced")]
+     pub open_setup_wizard: bool,
+ }
+ 
+@@ -1961,8 +2033,14 @@ pub fn session_settings_default() -> SettingsDefault {
+                 },
+             },
+             adapter_index: 0,
+-            transcoding_view_resolution: view_resolution(crate::beta::PICO_BASELINE_EYE.0, crate::beta::PICO_BASELINE_EYE.1),
+-            emulated_headset_view_resolution: view_resolution(3096, 3312),
++            transcoding_view_resolution: view_resolution(
++                crate::beta::PICO_INSET_DP_EYE.0,
++                crate::beta::PICO_INSET_DP_EYE.1,
++            ),
++            emulated_headset_view_resolution: view_resolution(
++                crate::beta::PICO_4K_EYE.0,
++                crate::beta::PICO_4K_EYE.1,
++            ),
+             preferred_fps: 90.,
+             max_buffering_frames: 1.5,
+             buffering_history_weight: 0.90,
+@@ -1970,7 +2048,7 @@ pub fn session_settings_default() -> SettingsDefault {
+             bitrate: BitrateConfigDefault {
+                 gui_collapsed: false,
+                 mode: BitrateModeDefault {
+-                    ConstantMbps: 700,
++                    ConstantMbps: crate::beta::PICO_DEFAULT_BITRATE_MBPS,
+                     Adaptive: BitrateModeAdaptiveDefault {
+                         gui_collapsed: true,
+                         saturation_multiplier: 0.95,
+@@ -2019,7 +2097,7 @@ pub fn session_settings_default() -> SettingsDefault {
+             pyrowave: PyroWaveConfigDefault {
+                 light_foveated_encoding: false,
+                 pico_dfe: false,
+-                pico_inset: false,
++                pico_inset: true,
+                 ll_protection: LlProtectionDefault {variant: LlProtectionDefaultVariant::Off},
+                 chroma_roi: false,
+                 foveation_profile: PyroWaveFoveationProfileDefault {
