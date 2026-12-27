@@ -1,364 +1,185 @@
 <div align="center">
 
-# Quest3-Pyrowave
+# PICO-PyroWave
 
-**PCVR streaming for Meta Quest 3, with PyroWave wavelet decoding directly on the Adreno GPU.**
+**面向 PICO Space Pro（PSP）的纯免 Root、90 Hz、5.6K 4:4:4 注视点无线 PCVR 串流方案**
 
-An experimental ALVR fork for high-quality, low-latency streaming over USB and fast local networks.
-Vulkan handles wavelet decoding; ALVR supplies SteamVR integration, tracking, controllers and audio.
+基于 PyroWave 帧内小波编解码 + Vulkan GPU 编解码 + ALVR SteamVR 串流架构，<br/>
+支持跨显卡（AMD / NVIDIA / Intel）PC 快速编码、头显端 Adreno 免 Root 深度加速与完整简体中文界面。
 
-[![Build](https://github.com/JMS1717/Quest3-Pyrowave/actions/workflows/ci.yml/badge.svg)](https://github.com/JMS1717/Quest3-Pyrowave/actions/workflows/ci.yml)
-[![Preview release](https://img.shields.io/github/v/release/JMS1717/Quest3-Pyrowave?include_prereleases&label=preview&color=0070BA)](https://github.com/JMS1717/Quest3-Pyrowave/releases)
+[![Latest Release](https://img.shields.io/github/v/release/wliked69/PICO-PyroWave?label=Release&color=0070BA)](https://github.com/wliked69/PICO-PyroWave/releases/latest)
 [![License](https://img.shields.io/badge/license-MIT-3B8C6E)](LICENSE)
-[![Support development](https://img.shields.io/badge/Support_development-PayPal-0070BA?logo=paypal&logoColor=white)](https://www.paypal.com/paypalme/jasonselsley)
 
-[**Download**](#-download) ·
-[**Quick start**](#-quick-start) ·
-[**Profiles**](docs/PROFILES.md) ·
-[**Settings**](#-settings-and-quality) ·
-[**Performance**](#-measured-performance) ·
-[**Troubleshooting**](#-troubleshooting) ·
-[**Contribute**](#-build-benchmark-and-contribute)
+[**下载安装**](#-下载安装) ·
+[**内置预设**](#-内置串流预设与分辨率) ·
+[**PSP 实测数据**](#-pico-space-pro-实测数据) ·
+[**快速上手**](#-快速上手) ·
+[**常见问题**](#-常见问题与排障) ·
+[**从源码构建**](#-从源码构建)
 
 </div>
 
-**PICO Space Pro:** the [Phase B Wi-Fi build](docs/PICO-PHASE-B.md) adds 90 Hz 4:4:4 DFE
-profiles, 500/650/800 Mbps IP budgets and optional LL4 protection and chroma pruning.
-The [Phase A static references](docs/PICO-PHASE-A.md) remain available; 700 Mbps static is
-still the default. The optional [5K Dual-Projection Inset](docs/PICO-DUAL-INSET.md) adds a
-900 Mbps 4:4:4 Wi-Fi profile with a native-density moving crop and two standard OpenXR
-projections. With Android eye permission, Inset and DFE automatically share gaze with
-the connected private or link-local PC. Use a trusted LAN. Apply Off on the headset
-to stop sharing immediately. The RX host probe is not headset or Wi-Fi performance acceptance.
-The Quest measurements below do not apply to PICO.
+---
 
-> [!IMPORTANT]
-> **Preview.** SteamVR video, audio and tracking work in tested setups over USB and Wi-Fi 6E.
-> Over USB the recommended **Quality 120 Hz** profile holds about 111–120 fresh frames per second
-> of 120 in short screens. Sustained gameplay, optical motion-to-photon latency and an advantage
-> over Virtual Desktop are **not yet established**. A selected refresh rate or an FPS counter does
-> not prove that many distinct frames reach your eyes.
+## ✨ 核心特性（专为 PICO Space Pro 打造）
 
-## 📍 Current status
-
-|  |  |
+| 模块 | 核心能力 |
 | --- | --- |
-| **Latest release** | **beta.2 / `.136`**: a fresh install now streams **Quality 120 Hz**, the recommended profile, and the dashboard no longer shows stream measurements as red errors. beta.1 added seven tested [streaming profiles](docs/PROFILES.md) with a guide, chosen and explained in the headset (hold both thumbsticks), full-size Godlike streams, 4:4:4 colour at 120 Hz, Quest colour by default, sharper PC downsampling, and no more drops to 10 FPS after a reconnect. [Release notes →](docs/RELEASE-beta.2.md) |
-| **Recommended** | **Quality 120 Hz over USB**: 2272 × 2432 per eye (110 %), CDF 5/3, 1500 Mbps, Lanczos downsample, maximum GPU clock. 111–120 fresh FPS of 120. [All profiles →](docs/PROFILES.md) |
-| **Most detail** | **Godlike 90 Hz**: the full 3072 × 3216 per eye with CDF 5/3 at 89–90 fresh FPS of 90. **Godlike 120 Hz** streams the same size with Haar at 116–118 fresh FPS of 120. |
-| **Over Wi-Fi** | **Wi-Fi Quality 120 Hz** at 1000 Mbps on Wi-Fi 6E (6 GHz, PC on Ethernet); 1250 Mbps is the practical ceiling on the test link. **Wi-Fi 90 Hz** at 700 Mbps for ordinary Wi-Fi 6. [Wi-Fi →](docs/WIRELESS.md) |
-| **Above 120 Hz** | **Competitive 207 Hz** reached 194–197 fresh FPS before Horizon OS build 209 (v2.9, October 2026), which holds the headset at 120 Hz or less. Use Quality 120 on that build. [High refresh →](docs/HIGH-REFRESH.md) |
-| **Fresh-install defaults** | **Quality 120 Hz**, the recommended USB profile. On Wi-Fi, pick a Wi-Fi profile; if nothing streams, **Starter 72 Hz** (400 Mbps, panel resolution) works on any connection. |
+| 🥽 **5.6K 双投影注视点渲染（PDF2）** | 支持单眼虚拟 **5120×5120 / 5600×5176**，由中心 **2304×2304** 原生密度高清裁切区 + **1536×1536** 背景双投影组合，打包为 **4928×4160 4:4:4 全色域 CDF 5/3（mode 7）**，获眼动权限后在私有局域网自动跟随视线移动高清区。 |
+| 🚀 **头显端纯免 Root 深度加速** | 无需 Root、无需 KernelSU。Adreno 840 Vulkan 解码支持 PDF2 瓦片死区跳过 + 稀疏色度合成 + 批量反量化 + `LinkedDeviceHost` 单次直拷；GLES `P4PW_ATLAS_NATIVE` 原生特化渲染；默认免 Root 自动相位锁定（`-500 µs`）稳满 **90.0 FPS**。 |
+| 🖥️ **跨显卡通用 PC 端快速编码** | 无显卡型号白名单，面向 **AMD / NVIDIA / Intel** 全系显卡：通过标准 Vulkan 1.1 能力探测自动启用 D3D11→Vulkan 共享 Timeline 信号量异步重叠（不支持自动回退 `cpu_event`）；跳过 25.2% 空白死区 workgroup，GPU 原子直出单一密排整帧缓冲并借用视图直传发送，将 CPU `packetize` 降至 **`0.00 ms`**。 |
+| 📡 **高带宽低延迟传输（PWS2）** | UDP 帧级 pacing + Windows UDP 分段批量发送（GSO）+ O(1) `Protection::Off` 快速通道 + 4 槽接收端帧缓冲池；固定码率可调 **100–4000 Mbps**，实测在 Wi-Fi 7 6 GHz 320 MHz 下稳定跑满 **2200 Mbps**。 |
+| 🇨🇳 **完整简体中文与原生体验** | 电脑端控制台与头显端 VR 设置菜单/性能浮窗全简体中文；完整适配 PICO 无环手柄与眼动追踪（`EYE_TRACKING`）；延迟显示口径与主流串流软件对齐（仅 UI 隐藏 OpenXR 预测提前量，底层姿态预测保持不变）。 |
 
-## ✨ Why PyroWave?
-
-| Capability | What it enables |
-| --- | --- |
-| 🎮 **Quest GPU decode** | Custom Vulkan wavelet reconstruction on Adreno: Haar in about 2.6 ms and CDF 5/3 in about 3–4 ms per 2080 × 2208 stereo frame at 690 MHz, written straight into the buffer the eye pass reads. |
-| 🔌 **USB and Wi-Fi** | ALVR wired TCP forwarding or LAN streaming, both measured at 207 Hz. UDP is a separate experimental path. |
-| ⚡ **High refresh** | Any whole rate from 144 to 240 Hz; over USB the PC switches the Quest 3 panel and restores it afterwards. |
-| 📶 **Bitrate control** | A 5–4000 Mbps slider, a quality floor, measured profiles and latency-driven Auto bitrate. |
-| 🖼️ **Independent render and encode sizes** | Render a sharper PC source while keeping the Quest's decoded pixel count fixed. |
-| 🎨 **Chroma choices** | 4:2:0 by default; optional 4:4:4 for controlled quality comparisons. |
-| 📊 **Performance overlay** | A client-rendered 3D panel: clicking both thumbsticks cycles Compact / Full / Hidden; a hold opens settings. |
-| 🔬 **Reproducible research** | Pinned upstream sources, matching platform builds, regression checks and published measurements. |
-
-### How a frame travels
+### 端到端数据链路
 
 ```mermaid
 flowchart LR
-    subgraph PC["🖥️ Windows PC"]
-        A[SteamVR frame] --> B[YCbCr planes] --> C[PyroWave encode<br/>Vulkan]
+    subgraph PC["🖥️ Windows PC (AMD / NVIDIA / Intel)"]
+        A[SteamVR 渲染帧] --> B[D3D11 PDF2 Atlas<br/>3×R8 YCbCr 4:4:4] --> C[PyroWave Vulkan 快速编码<br/>Timeline 重叠 + 死区跳过 + 原子直出]
     end
-    subgraph Link["🔌 Link"]
-        D[USB: adb-forwarded TCP<br/>or Wi-Fi / LAN]
+    subgraph Link["📡 私有局域网 (Wi-Fi 6E / Wi-Fi 7)"]
+        D[PWS2 UDP 整帧 pacing<br/>100–4000 Mbps]
     end
-    subgraph Quest["🥽 Quest 3"]
-        E[Frame assembly] --> F[PyroWave decode<br/>Vulkan on Adreno] --> G[AHardwareBuffer] --> H[GLES eye pass<br/>YCbCr → RGB] --> I[OpenXR compositor]
+    subgraph PSP["🥽 PICO Space Pro (免 Root)"]
+        E[4 槽 FramePool 组帧] --> F[Adreno Vulkan 稀疏解码<br/>mode 7 · LinkedDeviceHost] --> G[AHardwareBuffer] --> H[GLES 原生特化合成<br/>P4PW_ATLAS_NATIVE] --> I[OpenXR 双投影上屏]
     end
     C --> D --> E
 ```
 
-Decoded frames cross an AHardwareBuffer bridge from Vulkan into the GLES/OpenXR eye images.
-[Pipeline and ownership details →](docs/ARCHITECTURE.md)
+---
 
-PyroWave uses a custom wavelet codec and GPU reconstruction. H.264, HEVC and AV1 PCVR paths use
-conventional codecs and the headset's hardware video decoder. High bitrate and full chroma are useful
-research options, but spare bandwidth does not make PyroWave decoding free. This project has **not**
-established a matched quality or latency advantage over those codecs or Virtual Desktop.
+## 📦 下载安装
 
-## 📦 Download
+请始终从同一次 [Release](https://github.com/wliked69/PICO-PyroWave/releases/latest) 配对下载电脑端与头显端，避免混用不同版本：
 
-The current release is **[v0.1.0-beta.2](https://github.com/JMS1717/Quest3-Pyrowave/releases/tag/v0.1.0-beta.2)**.
-The links below always fetch the latest release.
-
-| Download | Purpose |
+| 文件 | 说明 |
 | --- | --- |
-| 🥽 [**Quest APK**](https://github.com/JMS1717/Quest3-Pyrowave/releases/latest/download/Quest3-Pyrowave-dev.apk) | Install on the Quest 3. |
-| 🖥️ [**Windows server ZIP**](https://github.com/JMS1717/Quest3-Pyrowave/releases/latest/download/Quest3-Pyrowave-Windows.zip) | Dashboard, SteamVR driver and required bundled files. |
-| 🔐 [**SHA-256 checksums**](https://github.com/JMS1717/Quest3-Pyrowave/releases/latest/download/SHA256SUMS.txt) | Verify the downloads. |
+| 🖥️ [**PICO-PyroWave-Windows.zip**](https://github.com/wliked69/PICO-PyroWave/releases/latest/download/PICO-PyroWave-Windows.zip) | Windows 服务端控制台（`ALVR Dashboard.exe`）、SteamVR 驱动与 PyroWave 编码库 |
+| 🥽 [**PICO-PyroWave.apk**](https://github.com/wliked69/PICO-PyroWave/releases/latest/download/PICO-PyroWave.apk) | PICO Space Pro 头显端（`io.github.jms1717.p4pw`，`arm64-v8a`，16 KiB 页对齐） |
+| 🔐 [**SHA256SUMS.txt**](https://github.com/wliked69/PICO-PyroWave/releases/latest/download/SHA256SUMS.txt) | 发行包 SHA-256 校验值 |
+| 📄 [**PROVENANCE.json**](https://github.com/wliked69/PICO-PyroWave/releases/latest/download/PROVENANCE.json) | 对应源码 commit、工具链与 `.so` 16 KiB 对齐记录 |
 
-Read the [beta.2 release notes](docs/RELEASE-beta.2.md) for what changed; [beta.1's](docs/RELEASE-beta.1.md)
-cover the profiles and the known issues. The previous release,
-[beta.1](https://github.com/JMS1717/Quest3-Pyrowave/releases/tag/v0.1.0-beta.1), stays available for
-rollback. The APK is signed with the same key, so it installs over it.
+---
 
-> [!WARNING]
-> **Never mix an APK and server from different releases or runs.** Pull-request APKs use temporary
-> signing keys, and main/release signing can differ. See
-> [APK signing and updates](docs/BUILD.md#android-apk) before switching builds, and keep your
-> previous matching pair for rollback.
+## 🎛️ 内置串流预设与分辨率
 
-<details>
-<summary><b>Development builds from GitHub Actions</b></summary>
+以下预设直接对应客户端与电脑端控制台（**设置 → 预设 → 串流预设** / 头显内长按双摇杆打开设置菜单）中的内置配置：
 
-<br>
+| 串流预设（中文控制台） | 头显菜单简称 | 单眼分辨率 | 刷新率 / 编码 / 色度 | 预设码率（可调 100–4000 Mbps） | 说明 |
+| --- | --- | --- | --- | ---: | --- |
+| **PICO 5K 双层注视点渲染 (900 Mbps 4:4:4)**（推荐） | `PICO 5K Inset` | 虚拟 **5120×5120**（可切 **5600×5176**），中心高清区 **2304×2304** + 背景 **1536×1536** | 90 Hz · CDF 5/3 · 4:4:4 · 全范围 BT.709 | 900 Mbps IP 上限（Wi-Fi 7 可拉至 **2200 Mbps**） | 双投影 PDF2 方案，获眼动权限后在私有局域网自动跟随视线；游戏渲染建议设同尺寸或按显卡能力调整（4K / 5K / 5.6K） |
+| **PICO Space Pro Wi-Fi 90 Hz · 4K 4:4:4 DFE (800 Mbps)** | `PICO 4K DFE` | 展开 **3840×3840**（轻度周边压缩） | 90 Hz · CDF 5/3 · 4:4:4 · UDP | 800 Mbps IP 上限 | 单层眼动注视点渲染，较静态 4K 省约 13% 编码像素 |
+| **PICO 4K DFE 均衡 (800 Mbps 4:4:4)** | `4K DFE Balanced` | 展开 **3840×3840**（68% 中心区） | 90 Hz · CDF 5/3 · 4:4:4 · UDP | 800 Mbps IP 上限 | 单层眼动注视点渲染，约省 25% 编码像素 |
+| **PICO 4K DFE 强 (800 Mbps 4:4:4)** | `4K DFE Strong` | 展开 **3840×3840**（60% 中心区） | 90 Hz · CDF 5/3 · 4:4:4 · UDP | 800 Mbps IP 上限 | 单层眼动注视点渲染，约省 36% 编码像素 |
+| **PICO Space Pro Wi-Fi 90 Hz · 4K 4:4:4 (800 Mbps)** | `PICO 4K 444` | 固定 **3840×3840**（纯单层） | 90 Hz · CDF 5/3 · 4:4:4 · UDP | 800 Mbps | 不开启眼动与注视点压缩的纯单层 4K 基准 |
+| **PICO Space Pro Wi-Fi 90 Hz · 4:4:4 DFE (500 / 650 / 800 Mbps)** | `DFE 500` / `650` / `800` | 展开 **2048×2048**（轻度 DFE） | 90 Hz · CDF 5/3 · 4:4:4 · UDP | 500 / 650 / 800 Mbps | 常规 Wi-Fi 6 / 5 GHz 链路下的眼动注视点低带宽档位 |
+| **PICO Space Pro Wi-Fi 90 Hz (4:4:4 · 700 Mbps)** | `PICO Wi-Fi 444` | 固定 **2048×2048** | 90 Hz · CDF 5/3 · 4:4:4 · UDP | 700 Mbps | 初次安装默认基准配置，无眼动与注视点压缩 |
+| **PICO Space Pro Wi-Fi 90 Hz (4:2:0 · 600 Mbps)** | `PICO Wi-Fi 420` | 固定 **2048×2048** | 90 Hz · CDF 5/3 · 4:2:0 · UDP | 600 Mbps | 4:2:0 排障与对比基准 |
 
-Choose a **successful full run** in
-[GitHub Actions](https://github.com/JMS1717/Quest3-Pyrowave/actions/workflows/ci.yml) and download
-both the `Quest3-Pyrowave-Android` and `Quest3-Pyrowave-Windows` artifacts from that same run.
-Tests-only runs produce no installable pair.
+### 内置单眼分辨率档位
 
-</details>
+控制台与头显菜单同步提供 9 档单眼分辨率（可按显卡性能独立设定“串流分辨率”与“游戏渲染分辨率”）：
 
-## 🚀 Quick start
-
-### What you need
-
-- **Meta Quest 3** with Developer Mode and USB debugging enabled for sideloading.
-- **Windows PC** with SteamVR and a Vulkan GPU/driver that supports the required Vulkan–D3D11
-  interop. SteamVR and the encoder must use the same GPU.
-- **USB data cable**, preferably on a USB 3 port, or a fast LAN with the PC on Ethernet.
-
-### Launch on PC and Quest
-
-1. **Stop SteamVR** before changing server installations. Extract the Windows ZIP into a new
-   folder so the previous installation stays available.
-2. Run **`ALVR Dashboard.exe`** from the extracted folder. In **Installation**, click
-   **Register ALVR driver**; remove other ALVR drivers listed there. Virtual Desktop can stay
-   registered.
-3. Install **`Quest3-Pyrowave-dev.apk`** with SideQuest or ADB. The app has its own package,
-   `io.github.jms1717.quest3pyrowave`.
-4. Start SteamVR. Then connect the headset:
-   - **USB:** plug in the cable and turn on **Devices → Wired Connection**. The dashboard downloads
-     ADB once and opens the app on the headset (accept the USB debugging prompt in the headset).
-   - **Wi-Fi:** open **Quest3 PyroWave** from **Unknown Sources** on the Quest, then click
-     **Trust** next to it under **Devices → New Wireless Devices**.
-
-   On the first connection SteamVR restarts once, about 10 s, to take the headset's display
-   settings. That is expected.
-5. The fresh install streams **Quality 120 Hz**, the recommended profile for USB. To change it,
-   **hold both thumbsticks** in the headset for about 0.7 s, choose **Profile**, then **Apply**; or
-   on the PC, **Settings → Presets → Streaming profile**. On Wi-Fi, pick **Wi-Fi Quality 120 Hz**
-   or **Wi-Fi 90 Hz**. If the stream does not start or stutters, **Starter 72 Hz** works on any
-   connection.
-
-   | Profile | Per-eye stream | Pick it for |
-   | --- | --- | --- |
-   | **Quest 3 Quality 120 Hz** (recommended) | 2272 × 2432 (110 %), CDF 5/3, 1500 Mbps | USB: the best balance of detail, smoothness and latency |
-   | **Quest 3 Godlike 90 Hz** | 3072 × 3216 (full size), CDF 5/3, 1500 Mbps | USB: the cleanest full-size image; sims, racing, slow games |
-   | **Quest 3 Godlike 120 Hz** | 3072 × 3216, Haar, 1500 Mbps | USB: the most detail at 120 Hz, a few FPS short of 120; faint blocks in gradients |
-   | **Quest 3 Colour 4:4:4 120 Hz** | 110 %, Haar, full colour, 1500 Mbps | USB: crisp coloured text, menus and cockpits |
-   | **Quest 3 Wi-Fi Quality 120 Hz** | 110 %, 1000 Mbps | Wi-Fi 6E (6 GHz) with the PC on Ethernet |
-   | **Quest 3 Wi-Fi 90 Hz** | panel size, 700 Mbps | Ordinary Wi-Fi 6 (5 GHz) |
-   | **Quest 3 Competitive 207 Hz** | 2080 × 2208, 1000 Mbps | USB: lowest latency, where Horizon OS allows 207 Hz |
-
-   Then set **Game render resolution** to 150 % or more if your PC holds the frame rate. The
-   [profile guide](docs/PROFILES.md) explains what each profile and setting does and which is
-   better for what.
-
-These are tested starting points, not guaranteed performance levels: a heavy game or a weaker PC
-or link gives less. The full [installation and rollback guide](docs/BUILD.md#install-and-rollback)
-covers prerequisites, controller emulation and restoring another driver.
-
-### Choose your connection
-
-| Connection | Setup | How to confirm it |
-| --- | --- | --- |
-| 🔌 **USB / TCP** | Plug in a data cable and enable **Devices → Wired Connection**. Use **PyroWave TCP** and the custom client package above. | The wired client is Streaming, the server peer is `127.0.0.1`, and ADB forwards include ports 9943/9944. [USB guide →](docs/USB.md) |
-| 📡 **Wi-Fi / LAN** | PC on Ethernet, headset on a nearby 6 GHz (Wi-Fi 6E) access point. Trust the headset in **Devices**, or add its IP address. Use a constant **1000 Mbps** (1250 at most), or Auto with a maximum. | The client is Streaming from the headset's LAN address. Watch the overlay's network latency. [Wi-Fi measurements →](docs/WIRELESS.md) |
-
-> [!NOTE]
-> A connected cable alone does not prove the stream uses USB, and USB link speed or Wi-Fi PHY speed
-> is not usable payload throughput. USB avoids the radio hop but still includes ADB forwarding, GPU
-> decode and compositor work.
-
-## 🔧 Settings and quality
-
-| Setting | Where and what to start with |
-| --- | --- |
-| **Bitrate** | **Settings → Presets.** The slider sets a fixed payload cap; with Auto it sets a maximum. PyroWave keeps a quality floor of 0.25 bits per stream pixel (about 500 Mbps at 207 Hz with 2080 × 2208 per eye) and raises lower settings to it. [Details](docs/BITRATE.md) |
-| **Auto bitrate** | Lowers the requested rate from network/encoder latency feedback. The quality floor raises its estimate, but the network-latency and maximum limits win, so on a congested link it goes lower instead of queuing frames. On Wi-Fi 6E it settled at about 550 Mbps with an 8 ms limit, which is conservative. It cannot guarantee FPS or remove a GPU bottleneck. |
-| **Profiles** | **Settings → Presets → Streaming profile**, or **Profile** in the headset menu. Each sets refresh, stream size, wavelet, chroma, bitrate, filter, sharpening and GPU clock together and keeps the game's render resolution. The headset menu explains the selected profile in two lines. [Profile guide](docs/PROFILES.md) |
-| **Refresh** | 72–120 Hz, or any whole rate from 144 to 240 Hz with **Preferred FPS**. Over USB the PC switches the panel: 144–207 Hz natively, above 207 Hz in the scaled panel mode (1552 × 1664 per eye). [Capability detection](docs/REFRESH-RATES.md) |
-| **Wavelet** | **CDF 5/3** (the product profiles) uses Decoder V2 and gives smooth gradients without Haar's 8-pixel block edges; pair it with the maximum GPU clock. **Haar** decodes fastest (the Colour profile uses it to fit 4:4:4). **CDF 9/7** (the Starter fallback) is smoothest and slowest. [Decoder V2](docs/DECODER-V2.md) · [decoder findings](docs/DECODE-PIPELINE.md) |
-| **GPU clock** | **Quest 3: maximum GPU clock** (690 MHz) helps whenever decoding limits the frame rate. Every USB profile turns it on. The PC applies it, and the panel switch, over USB adb only. [Details](docs/HIGH-REFRESH.md) |
-| **Wired video connections** | Four in the USB profiles (two by default): each frame is split across parallel adb-forwarded connections, which shortens network time at 1000 Mbps and above. **0** restores the single stream socket. [Details](docs/BITRATE.md) |
-| **Direct eye copy** | On by default since `.117`: decoded frames are drawn straight into the headset's eye images, which saves 3 ms of GPU time a frame against ALVR's staging renderer. `adb shell setprop debug.q3pw.direct_eye_copy 0`, then force-stop and reopen the app, restores staging for comparisons. [Frame trace](docs/FRAME-TRACE.md) |
-| **Chroma** | **4:2:0** in every profile but Colour. **4:4:4** keeps coloured text and thin coloured lines crisp; at 110 % and 120 Hz it holds 118–120 fresh FPS with Haar. [Chroma comparison](docs/CHROMA.md) |
-| **Foveation** | Off by default. [Light peripheral encoding](docs/LIGHT-FOVEATION.md) is optional development work; sustained and in-headset acceptance are pending. |
-| **Overlay** | On by default, in Compact mode. **Click both thumbsticks together** and release to cycle Compact → Full → Hidden. **Hold both** for about 0.7 s to open the headset settings menu: profile, refresh, bitrate, stream and render size, chroma and overlay, each with a short explanation. [Metrics and overrides](docs/OVERLAY.md) |
-| **Controllers** | **Settings → Headset → Controllers → Emulation mode → Quest 3 Touch Plus.** SteamVR restarts to apply it. |
-
-### Settings that restart SteamVR
-
-Settings marked ⚠ (refresh, resolution, codec, wavelet, chroma, foveation, downsample filter,
-controllers and the other SteamVR driver options) are read when a stream starts. If you change them
-while streaming, they apply by themselves: 2 s after the last edit the headset reconnects, and SteamVR
-restarts when the driver needs it. The stream returns about 25 s after the edit, so **save game
-progress first**. Bitrate changes apply live without a reconnect. [Details](docs/SETTINGS-APPLY.md)
-
-<details>
-<summary><b>Bitrate budgets</b></summary>
-
-<br>
-
-| Refresh | Payload ceiling per stereo frame at 1000 Mbps |
-| --- | --- |
-| 90 Hz | about **1.39 MB** |
-| 120 Hz | about **1.04 MB** |
-| 207 Hz | about **0.60 MB** |
-
-These are payload ceilings, not guaranteed utilization or quality. More bitrate improves quality but
-costs decode time, most of all with CDF 5/3: at 207 Hz, 5/3 measured 185 fresh FPS at 700 Mbps, 179
-at 1000 and 164 at 1500. [Every profile's frame budget](docs/BITRATE.md)
-
-Refresh rates above 120 Hz are runtime-gated, and an accepted refresh does not imply an equal
-fresh-frame rate. Rates above 120 Hz rely on the panel switch the PC applies over USB (or
-`tools/quest3/refresh_scaling.py` by hand); do not assume every OS/runtime exposes the same modes.
-
-</details>
-
-<details>
-<summary><b>Sharper PC source without a larger Quest decode</b></summary>
-
-<br>
-
-The two resolutions are independent:
-
-| Per-eye size | Role |
-| --- | --- |
-| **SteamVR render recommendation** | Game source quality, subject to SteamVR percentages and game settings. |
-| **PyroWave encoded resolution** | Stream dimensions and Quest decode workload. |
-
-From the source checkout, with the matching server running:
-
-```powershell
-python -m tools.quest3.control resolution --profile supersampled3072
-```
-
-This requests **3072 × 3216** for the PC source while keeping encode/decode at **2080 × 2208 per
-eye**. ALVR aligns the source recommendation to 3072 × 3232. Restart SteamVR afterwards; games may
-need restarting too. Record the game's actual render size rather than assuming it equals the
-recommendation.
-
-Restore native geometry with `--profile native2080`. These controls keep bitrate, refresh, chroma
-and decoder settings. Apply overall dashboard presets first, then independent geometry, since those
-presets can set both sizes together.
-[Resolution semantics and A/B procedure](docs/RENDER-ENCODE-RESOLUTION.md)
-
-</details>
-
-## 📊 Measured performance
-
-Short live screens on Quest 3 over USB (Wi-Fi where noted), October 6–7, 2026. Unless noted, each
-used 2080 × 2208 per eye encoded from a 3072 × 3216 render, 4:2:0, no foveation, the maximum GPU clock (690 MHz), the
-direct eye copy (`debug.q3pw.direct_eye_copy=1`, see [Settings](#-settings-and-quality)), a 60°/s pan in ABBA order, and 10–12 s windows after a 3–5 s settle. Blocks whose headset memory clock
-changed mid-window were rejected.
-
-| Setting | Fresh FPS | Notes |
-| --- | ---: | --- |
-| **207 Hz · Haar · 1000 Mbps** | **194–197** | GPU decode p50 2.67 ms, eye copy 1.05–1.10 ms, frame age at display 30.4 ms p50. [Frame trace](docs/FRAME-TRACE.md) |
-| 207 Hz · Haar · 1000 Mbps · **Wi-Fi 6E** | 189–195 | Network stage 6.1 ms p50 (USB: about 2.7). 1250 Mbps: 190–192 with worse tails; 1500 Mbps overloads the link. [Wi-Fi](docs/WIRELESS.md) |
-| 207 Hz · CDF 5/3 · 700 Mbps | 185–193 | Two runs; about 2 FPS below Haar in the matched comparison. Visibly smoother gradients. [Decoder V2](docs/DECODER-V2.md) |
-| 207 Hz · CDF 5/3 · 1000 / 1500 Mbps | 179 / 164 | Quality rises about 1.8 dB PSNR-HVS-M from 700 to 1000 Mbps. [Bitrate](docs/BITRATE.md) |
-| 240 Hz scaled panel · 1440 × 1536 · Haar | 223–230 | October 6, before the faster decoder. [High refresh](docs/HIGH-REFRESH.md) |
-| 120 Hz · 2064 × 2208 · Haar | about 119 | October 6, before the faster decoder. |
-| 207 Hz · 4:4:4 | 68 | 4:2:0 stays the default. [Chroma](docs/CHROMA.md) |
-
-**What the trace shows at 207 Hz.** Decode keeps up: 203 of 206 frames per second are decoded and
-published. The rest are lost after publication. The render loop occasionally misses a display
-period, about 5 % of display intervals receive two frames (so one is superseded), and a few receive
-none. Opt-in experiments trade latency for a few frames. A release fence keeps every display period,
-and a short frame hold shows both frames of a burst. Neither is a default.
-
-> [!CAUTION]
-> These are short screening measurements, not sustained gameplay or optical motion-to-photon tests.
-> ALVR's estimated pipeline latency (about 30–33 ms at these settings) is not a measured
-> motion-to-photon result. The headset's memory clock (2092 / 2736 / 3196 MHz) is not under app
-> control and moves results by several FPS between sessions. See the
-> [engineering handoff](docs/HANDOFF.md) and the [reviewed results](results/).
-
-## 🧰 Troubleshooting
-
-| Symptom | First action |
-| --- | --- |
-| **Dashboard will not open** | Launch it from the extracted server folder with its bundled files. Avoid mixing installations. |
-| **Audio works, but video is black or corrupt** | Check APK/server provenance, the selected codec and foveation settings. Keep the logs and report the exact settings. |
-| **Wi-Fi stream lags more and more** | The bitrate is above what the link delivers, and TCP queues the excess. Lower it to 1000 Mbps or use Auto with a maximum. [Wi-Fi](docs/WIRELESS.md) |
-| **USB is plugged in, but video uses Wi-Fi** | Check the wired peer and ADB forwards with the [USB verification steps](docs/USB.md). |
-| **Video stops after unplugging or replugging USB** | Replugging with two wired video connections has not been checked yet. Stop SteamVR, reconnect the cable and confirm `adb devices` lists the headset before restarting. If it recurs, set **Wired video connections** to **0** and [report it](https://github.com/JMS1717/Quest3-Pyrowave/issues). |
-| **Game never appears in the headset** | Check SteamVR's active headset and the game's OpenXR runtime. [OpenXR setup and VD rollback](docs/OPENXR.md) |
-| **Stream drops to about 10 FPS** a few seconds after connecting or applying a profile | Fixed in `.134`: a reconnect no longer tells SteamVR the headset was taken off. Update both the APK and the server. |
-| **FPS is below the selected refresh** | Use a USB profile (they turn on the maximum GPU clock); Godlike 120 runs a few FPS below 120 by design. Compare fresh-frame delivery, GPU decode and completion timing; more bitrate or CDF 5/3 costs decode time. |
-| **Overlay will not hide** | A benchmark's forced-visible override can take precedence over the controller chord. [Clear the override](docs/OVERLAY.md) |
-| **Wrong controller model** | Select Quest 3 Touch Plus. Older saved sessions or game-specific meshes can differ. |
-| **APK update fails** | Compare signing certificates; PR builds can use different keys. Follow the [signing guide](docs/BUILD.md#android-apk). |
+`Wi-Fi 基准 (2048×2048)` · `3K (3072×3072)` · `4K (3552×3840)` · `4K (3840×3840)` · `4K+ (4096×4096)` · `4.5K (4608×4608)` · `5K (5120×5120)` · `最高 (5500×5500)` · `5.6K 双层 (5600×5176)`
 
 > [!TIP]
-> **Returning to Virtual Desktop:** stop SteamVR, disable ALVR in SteamVR's **Manage Add-ons**, and
-> leave Virtual Desktop's installation and registration as they are. If you changed the OpenXR
-> runtime, follow the [runtime rollback guide](docs/OPENXR.md). Keep the previous matching APK/server
-> pair when changing project installations.
+> 更改串流分辨率请直接在控制台（或头显菜单）中调整，保持 SteamVR 渲染比例为 **100%**；修改双层注视点、刷新率、小波或抗丢包模式后约 2 秒会自动应用并按需重连/重启 SteamVR。
 
-## 🧪 Build, benchmark and contribute
+---
 
-| I want to… | Start here |
+## 📊 PICO Space Pro 实测数据
+
+以下全部数据均在 **PICO Space Pro（B3110 / Adreno 840，PICO OS 6，100% 免 Root）** 与 **Windows 11 独显主机** 上，以 **90 Hz · 5600×5176 虚拟单眼（PDF2 4928×4160 4:4:4 CDF 5/3 mode 7）· 2200 Mbps（单帧 2.64 MB）** 实测获得。
+
+### 1. 头显端免 Root 解码与合成性能（Adreno 840）
+
+独立编解码库 ABBA 实测（每组 350 帧预热 + 900 帧测量，单帧 2,643,620 字节 / 10,391 块；非 Root 普通 Shell）：
+
+| 指标 | 优化前基线（完整解码） | 优化后（免 Root PDF2 稀疏解码） | 提升 |
+| --- | ---: | ---: | --- |
+| **Vulkan 解码 GPU 耗时（中位数）** | `6.45 ms` | **`4.20 ms`** | **−34.85%**（同进程配对 `6.23 → 4.14 ms`，无统计 `6.16 → 4.07 ms`） |
+| **解码总墙钟耗时（Push + Record + GPU + Fence）** | `10.79 ms` | **`7.29 ms`** | **−32.39%**（Push `2.14 → 1.25 ms`，Record `1.44 → 0.93 ms`） |
+| **GLES 眼图合成 GPU 耗时（实机串流）** | `~2.33 ms` | **`1.89 ms` p50**（max `1.97 ms`） | **−19%**（`P4PW_ATLAS_NATIVE` 原生特化着色器） |
+| **实机串流帧率（90 Hz · 2200 Mbps · Wi-Fi 7 6 GHz）** | 存在 77–82 FPS 波动 | **稳满 90.0 FPS** | `selected = 90–91 /s`，`superseded = 0–1 /s`（默认免 Root 锁相 `-500 µs`） |
+| **有效像素一致性（完整 vs 稀疏解码）** | 参考基准 | **0 差异 / 0 LSB** | 全部 **15,335,424 有效像素（46,006,272 样本）**，**PSNR +∞** |
+
+### 2. PC 端跨显卡通用编码性能（90 Hz ABBA 240 帧）
+
+基于标准 Vulkan 能力探测，对所有 AMD / NVIDIA / Intel 显卡自动生效；在独立旧/新编码库 90 Hz ABBA 对比中（每组后 180 帧计入，满载 `2,643,624` 字节/帧，双组均已开启 Timeline 同步）：
+
+| 指标（p50 均值） | 优化前（仅开 Timeline） | 优化后（跨显卡 PDF2 快速编码） | 变化 |
+| --- | ---: | ---: | --- |
+| **Vulkan 编码 GPU 耗时** | `1.136 ms` | **`1.072 ms`** | **−5.6%**（Analyze `−14.7%`，Packing `−28.2%`） |
+| **CPU `packetize` 打包拷贝** | `0.21–0.34 ms` | **`0.000 ms`** | **完全消除**（GPU 原子直出单一密排整帧 + 借用视图直传） |
+| **Atlas 渲染 → 整帧出包** | `2.624 ms` | **`2.226 ms`** | **−15.2%（−0.40 ms）** |
+| **含传输层拷贝总耗时** | `2.721 ms` | **`2.346 ms`** | **−13.8%（−0.38 ms）** |
+| **双同步路径像素零差异门禁** | Timeline & `cpu_event` | **8/8 PASS + 4/4 ABBA** | 全部 **46,006,272 样本 0 LSB 差异，PSNR +∞** |
+
+> 完整实验记录与复现命令见 [docs/HANDOFF.md](docs/HANDOFF.md)、[docs/PICO-DUAL-INSET.md](docs/PICO-DUAL-INSET.md) 与 [docs/PICO-PHASE-B.md](docs/PICO-PHASE-B.md)。
+
+---
+
+## 🚀 快速上手
+
+### 环境要求
+- **头显**：PICO Space Pro（PICO OS 6），无需 Root。
+- **电脑**：Windows 10/11，支持 D3D11–Vulkan 互操作的独立显卡（AMD / NVIDIA / Intel 均可，SteamVR 与编码器需在同一张显卡上），已安装 SteamVR。
+- **网络**：建议电脑使用 2.5 Gbps / 千兆有线连接路由器，头显连接近距离 **Wi-Fi 7（6 GHz 320 MHz）** 或 **Wi-Fi 6E（6 GHz）** 私有局域网。
+
+### 安装与连接步骤
+1. **关闭 SteamVR**，将 `PICO-PyroWave-Windows.zip` 解压到独立目录（不要覆盖旧版目录以便回退）。
+2. 运行目录中的 **`ALVR Dashboard.exe`**，进入 **安装** 页点击 **注册 ALVR 驱动**（如有冲突的旧 ALVR 驱动请先移除）。
+3. 通过 ADB 或头显文件管理器安装 **`PICO-PyroWave.apk`**（包名 `io.github.jms1717.p4pw`）。
+4. 在头显中打开 **PICO PyroWave**，首次启动请授予 **眼动追踪** 权限；在电脑端控制台 **设备** 页面点击 **信任** 头显。
+5. 在控制台 **设置 → 预设 → 串流预设** 中按网络带宽选择预设（有 6 GHz 高带宽推荐直接选 **PICO 5K 双层注视点渲染** 并按路由带宽调高固定码率；Wi-Fi 6 可从 `PICO 4K DFE` 或 `DFE 650/800` 起步）。
+6. **头显内快捷操作**：
+   - **同时轻按左右摇杆**：切换性能浮窗（精简 → 完整 → 隐藏）。
+   - **同时长按左右摇杆约 0.7 秒**：打开头显内设置菜单，可直接切换预设、双层注视点开关、刷新率、码率、分辨率与浮窗模式。
+
+### 可选环境变量（排障开关）
+
+| 环境变量（Windows 服务端） | 作用 |
 | --- | --- |
-| **Build an APK and Windows server** | The [pinned build recipe](docs/BUILD.md). On a set-up Windows PC, [local fast builds](docs/LOCAL-BUILD.md) take 1–3 minutes against about 20 on CI; releases are built this way. **Actions → Quest3-Pyrowave → Run workflow** in your fork also produces a matching pair with hashes and license notices. |
-| **Benchmark a change** | The [benchmarking guide](docs/BENCHMARKING.md): short controlled screens first, then sustained and image acceptance for promising candidates. |
-| **Understand the pipeline** | [Architecture](docs/ARCHITECTURE.md) · [decode pipeline](docs/DECODE-PIPELINE.md) · [presentation research](docs/VULKAN-PRESENTATION.md) |
-| **Continue development** | [Engineering handoff](docs/HANDOFF.md) · [whole-stack scorecard](docs/WHOLE-STACK-SCORECARD.md) · [agent guide](AGENTS.md) |
-| **Report a bug** | [Open an issue](https://github.com/JMS1717/Quest3-Pyrowave/issues) with the build/run identity, GPU and driver, connection, per-eye sizes, refresh, bitrate and the visible symptom. Remove secrets and private identifiers from logs. |
+| `ALVR_P4PW_GPU_SYNC=0` | 强制关闭 D3D11→Vulkan Timeline 异步重叠，回退至 `cpu_event` 同步 |
+| `ALVR_P4PW_PC_FAST=0` | 强制关闭 PC 端 PDF2 死区跳过与 GPU 原子直出零拷贝路径，回退至标准编码打包 |
 
-<details>
-<summary><b>Repository layout</b></summary>
+---
 
-<br>
+## 🧰 常见问题与排障
 
-| Path | Contents |
+| 现象 | 排查方式 |
 | --- | --- |
-| [`sources.lock.json`](sources.lock.json) | Pinned upstream inputs (ALVR, PyroWave, Granite) |
-| `patches/` | All modifications to the upstream trees |
-| `tools/pyroclient/` | Native Vulkan decode bridge for the Quest client |
-| `tools/quest3/` | Quest controls, trace analyzers and probes |
-| `tests/` | Regression checks run in CI |
-| `docs/` | Design notes, measurements and release notes |
+| **高码率下画面卡顿或延迟累积** | 说明固定码率超过当前无线链路有效吞吐。将固定码率下调至实际测速的 70–85%，或开启抗丢包（如 `XOR 冗余（每 8 包）`）。 |
+| **显卡跑不动 5.6K 渲染** | 在控制台将 **游戏渲染分辨率** 调至 `4K (3840×3840)` 或 `3K`，同时可保留双层注视点串流以保持清晰锐度。 |
+| **眼动注视点未随视线移动** | 确认头显已授予 `com.picovr.permission.EYE_TRACKING` 权限，且电脑与头显位于同一私有局域网内。 |
+| **覆盖安装 APK 失败** | 仅同一签名证书构建的 APK 可直接覆盖安装；请核对 `APK-CERTIFICATE.txt` 中的 SHA-256 指纹，或先备份设置后卸载重装。 |
+| **切回其他串流软件** | 关闭 SteamVR，在 SteamVR **管理加载项** 中停用 ALVR 即可，不会修改 `steamvr.vrsettings` 以外的其他串流驱动。 |
 
-Upstream trees are reconstructed from these pinned inputs during builds.
+---
 
-</details>
+## 🧪 从源码构建
 
-Documentation-only changes do not produce new APK/server artifacts. Build success, on-device
-correctness, sustained performance and in-headset quality are separate gates, and contributions
-should say which of them were actually checked.
+本仓库采用锁定上游 commit（[`sources.lock.json`](sources.lock.json)）+ 补丁链（`patches/`）构建，完整重建纯 PICO 产物：
 
-## 🙏 Credits and support
+```powershell
+# 1. 校验补丁链与着色器清单
+python -m pytest tests -q
+python tools/pico/build_pico.py verify
 
-Maintained by **[JMS1717](https://github.com/JMS1717)**. Built on
-[Terminal-ennui's Galaxy XR ALVR/PyroWave research](https://github.com/Terminal-ennui/galaxy-xr-alvr-pyrowave-444),
-[ALVR](https://github.com/alvr-org/ALVR), and [PyroWave](https://github.com/Themaister/pyrowave) /
-[Granite](https://github.com/Themaister/Granite) by Hans-Kristian Arntzen (Themaister). Upstream
-authors retain credit for their work.
+# 2. 运行 Native + Rust 单元测试
+python tools/pico/build_pico.py test
 
-This project's changes are **MIT-licensed**; dependencies keep their own licenses. See
-[LICENSE](LICENSE), [NOTICE](NOTICE) and the [preserved upstream README](docs/UPSTREAM-README.md).
-This is an independent project, not affiliated with Meta, Valve, Qualcomm or ALVR.
+# 3. 构建配对的 PICO APK 与 Windows 服务端 ZIP
+python tools/pico/build_pico.py build
+```
 
-<div align="center">
+详细工具链与签名配置请见 [docs/PICO-PHASE-A.md](docs/PICO-PHASE-A.md) 与 [docs/LOCAL-BUILD.md](docs/LOCAL-BUILD.md)。
 
-If this research is useful to you, please help fund development and testing:
+---
 
-[![Support Quest3-Pyrowave with PayPal](https://img.shields.io/badge/Support_Quest3--Pyrowave-PayPal-0070BA?style=for-the-badge&logo=paypal&logoColor=white)](https://www.paypal.com/paypalme/jasonselsley)
+## 🙏 致谢与许可
 
-</div>
+本项目基于 [ALVR](https://github.com/alvr-org/ALVR)、[PyroWave](https://github.com/Themaister/pyrowave) / [Granite](https://github.com/Themaister/Granite) 以及上游开源仓库 [JMS1717/Quest3-Pyrowave](https://github.com/JMS1717/Quest3-Pyrowave) 二次开发并专注于 PICO Space Pro 适配。
+
+本仓库改动遵循 **MIT License**（见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)），上游依赖保留各自开源协议（已随 Windows 发行包打包于 `LICENSES/` 目录）。
