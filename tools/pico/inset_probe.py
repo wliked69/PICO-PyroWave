@@ -1,4 +1,5 @@
 """Offscreen PDF2/RX acceptance. Run via roi_probe.py --inset."""
+import hashlib
 import json
 from pathlib import Path
 from statistics import median
@@ -31,6 +32,111 @@ def cases():
                          cap_bytes=pws2_budget(900, mode=mode).codec_bytes,
                          crops=[[77, 123], [w-INSET, h-INSET-19]], keep_tile=keep))
     return rows
+
+
+def paced_case():
+    # Rust validates the hard transport cap. The producer uses the separate
+    # word-aligned 92% pacing target for protection Off (IPv4, MTU 1500).
+    hard = pws2_budget(2200).codec_bytes
+    return dict(cases()[1], name="inset-5600-paced", cap_mbps=2200, protection="Off",
+                cap_bytes=hard, encoder_bytes=(hard * 92 // 100) & ~3)
+
+
+def active_planes(data):
+    import numpy as np
+    w, h = ATLAS
+    image = np.frombuffer(data, dtype=np.uint8).reshape(3, h, w)
+    return np.concatenate([image[:, y:y+th, x:x+tw].reshape(3, -1)
+                           for x, y, tw, th in TILES], axis=1)
+
+
+def parity(source, reference, full, sparse):
+    """Strict all-sample comparison. Only the sparse decoder's gutters are undefined."""
+    import numpy as np
+    active = active_planes(full)
+    for name, candidate in (("reference", reference), ("sparse", sparse)):
+        diff = active.astype(np.int16) - active_planes(candidate)
+        if np.any(diff):
+            raise ValueError(f"{name}: {np.count_nonzero(diff)} differing samples, max {np.abs(diff).max()} LSB")
+    error = active.astype(np.float32) - active_planes(source)
+    mse = np.mean(error * error, axis=1, dtype=np.float64)
+    return dict(active_pixels=active.shape[1], samples=active.size, changed=0, max_delta=0,
+                active_sha256=hashlib.sha256(active).hexdigest(), parity_psnr_db="inf",
+                source_psnr_db=[round(float(10*np.log10(255**2/m)), 6) if m else "inf" for m in mse])
+
+
+def check_path(lines, env, fast):
+    sync = "event" if env.get("ALVR_P4PW_GPU_SYNC") == "0" else "timeline"
+    if not any(line.startswith("P4PW_GPU_SYNC " + sync + " ") for line in lines):
+        raise ValueError("wrong D3D11/Vulkan ordering")
+    if "P4PW_GPU_PACKET " + ("pdf2" if fast else "legacy") not in lines:
+        raise ValueError("wrong PDF2 encoder path or stale DLL")
+    if not any(line.startswith("P4PW_GPU_ADAPTER AMD Radeon RX 9070 XT") for line in lines):
+        raise ValueError("did not confirm RX/Vulkan adapter match")
+    return sync
+
+
+def decode_frame(run, env, exe, chart, wave, sparse=False):
+    local = dict(env, P4PW_SYNTH_SPARSE="1") if sparse else env
+    decoded = Path(str(wave) + ".yuv")
+    decoded.unlink(missing_ok=True)
+    output = run([exe, chart, wave, "--decode-inset"], cwd=exe.parent, env=local)
+    return output, decoded.read_bytes()
+
+
+def benchmark(args, work, env, run):
+    """Use the same D3D11 chart and the reference full decoder across ABBA."""
+    from tools.pico.roi_probe import frames_from_wave, largest_block
+    import numpy as np
+
+    case, n = paced_case(), args.bench_frames
+    cap = case["encoder_bytes"]
+    ref = work / "reference/probe.exe"
+    chart = work / "input.y4m"
+    chart.write_bytes(header() + b"\n")
+    rows = []
+    for index, arm in enumerate("ABBA"):
+        exe = ref if arm == "A" else work / "probe.exe"
+        local = dict(env, P4PW_SYNTH_BENCH="1", P4PW_SYNTH_INSET_EYE="5600x5176", P4PW_SYNTH_90HZ="1")
+        if arm == "A":
+            local["P4PW_SYNTH_LEGACY"] = "1"
+        wave = work / f"{arm}{index}.wave"
+        lines = run([exe, chart, wave, cap, n], cwd=exe.parent, env=local)
+        sync = check_path(lines, local, arm == "B")
+        def samples(kind):
+            items = [json.loads(s.split(" ", 1)[1]) for s in lines if s.startswith("P4PW_GPU_" + kind + " ")]
+            if len(items) != n:
+                raise ValueError("incomplete timing arm")
+            return items[n//4:]
+        atlas, enc = samples("ATLAS"), samples("ENCODE")
+        def stats(data, field):
+            return np.percentile([r[field] for r in data], [50, 90]).round(5).tolist()
+        _, frames = frames_from_wave(wave, ATLAS, cap)
+        if len(frames) != 1:
+            raise ValueError("expected final benchmark frame")
+        largest_block(frames[0][4:], ATLAS)
+        row = dict(arm=arm, sync=sync, measured=len(enc), bytes=len(frames[0])-4,
+                   gpu=stats(enc, "gpu_ms"), atlas=stats(atlas, "gpu_ms"),
+                   atlas_to_packet=stats(atlas, "total_ms"), with_copy=stats(atlas, "with_copy_ms"),
+                   stages=[s for s in lines if s.startswith("P4PW_GPU_STAGE ")])
+        rows.append(row)
+        print("P4PW_ABBA", json.dumps(row), flush=True)
+
+    # Readbacks and decodes between arms would perturb clock residency.
+    for index, row in enumerate(rows):
+        wave = work / f"{row['arm']}{index}.wave"
+        source = source_planes(Path(str(wave) + ".y4m"))
+        _, full = decode_frame(run, env, ref, chart, wave)
+        _, sparse = decode_frame(run, env, work / "probe.exe", chart, wave, True)
+        if not index:
+            original, reference = source, full
+        if source != original:
+            raise ValueError("D3D11 input changed between arms")
+        row["parity"] = parity(source, reference, full, sparse)
+    log = args.root / "logs" / time.strftime("pico-pc-abba-%Y%m%dT%H%M%S.json")
+    log.parent.mkdir(exist_ok=True)
+    log.write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
+    print("PDF2 ABBA p50/p90 ms, active parity 4/4", rows[0]["parity"], log)
 
 
 def header():
@@ -195,20 +301,19 @@ def isolation(base, changed, tile):
 def run_probe(args, work, env, run, alvr):
     from tools.pico.roi_probe import frames_from_wave, largest_block
 
-    rows = cases()
+    rows = cases() + [paced_case()]
     (work / "cases.json").write_text(json.dumps(rows), encoding="utf-8")
     for case in rows:
-        name, cap = case["name"], case["cap_bytes"]
+        name, cap = case["name"], case.get("encoder_bytes", case["cap_bytes"])
         wave, chart = work / (name + ".wave"), work / (name + ".y4m")
-        local = dict(env)
+        local = dict(env, P4PW_SYNTH_PDF2="1")
         if case["keep_tile"] is None:
             chart.write_bytes(header() + b"\n") # actual R8 oracle comes from D3D readback
             local["P4PW_SYNTH_INSET_EYE"] = "x".join(map(str,case["expanded"]))
         else:
             make_guard_chart(chart, case["keep_tile"], args.frames)
         output = run([work/"probe.exe", chart, wave, cap, args.frames], env=local, cwd=work)
-        if not any(line.startswith("P4PW_GPU_ADAPTER ") for line in output):
-            raise ValueError("did not confirm RX/Vulkan adapter match")
+        case["sync"] = check_path(output, local, True)
         samples = [json.loads(line.split(" ",1)[1]) for line in output if line.startswith("P4PW_GPU_ENCODE ")]
         prefix, frames = frames_from_wave(wave, ATLAS, cap)
         if len(frames) != args.frames or len(samples) != args.frames:
@@ -226,6 +331,17 @@ def run_probe(args, work, env, run, alvr):
                         atlas_fence_ms_p50=median(s["fence_ms"] for s in samples[1:]))
         case["source_oracle_max_delta"] = verify_source(source_planes(chart), case)
         wave.write_bytes(prefix + frames[-1])
+        original = work / "reference" / wave.name
+        legacy = dict(local, P4PW_SYNTH_LEGACY="1")
+        baseline = run([original.parent / "probe.exe", chart, original, cap, args.frames],
+                       env=legacy, cwd=original.parent)
+        check_path(baseline, legacy, False)
+        ref_header, ref_frames = frames_from_wave(original, ATLAS, cap)
+        if len(ref_frames) != len(frames) or [len(f) for f in ref_frames] != [len(f) for f in frames]:
+            raise ValueError("reference codec sizes differ")
+        if case["keep_tile"] is None and source_planes(Path(str(original)+".y4m")) != source_planes(chart):
+            raise ValueError("reference atlas differs")
+        original.write_bytes(ref_header + ref_frames[-1])
 
     rust_env = dict(env, P4PW_LARGE_PROBE_DIR=str(work))
     rust = run([Path(env["CARGO_HOME"])/"bin/cargo.exe", "test", "--locked", "--offline", "-p",
@@ -236,10 +352,15 @@ def run_probe(args, work, env, run, alvr):
         chart = work / (name + ".y4m")
         recovered = work / (name + ".recovered.wave")
         case["pws2"] = next(s for s in rust if f"case={name} " in s)
-        output = run([work/"probe.exe", chart, recovered, "--decode-inset"], cwd=work)
+        if recovered.read_bytes() != (work / (name + ".wave")).read_bytes():
+            raise ValueError("transport replay changed the codec frame")
+        output, decoded = decode_frame(run, env, work/"probe.exe", chart, recovered)
         case["decode"] = json.loads(next(s.split(" ",1)[1] for s in output if s.startswith("P4PW_GPU_DECODE ")))
         case["decode_stage_stats"] = [s.split(" ",1)[1] for s in output if s.startswith("P4PW_GPU_DECODE_STAGE ")]
-        decoded = Path(str(recovered)+".yuv").read_bytes()
+        _, sparse = decode_frame(run, env, work/"probe.exe", chart, recovered, True)
+        ref = work / "reference"
+        _, reference = decode_frame(run, env, ref/"probe.exe", chart, ref/(name+".wave"))
+        case["parity"] = parity(source_planes(chart), reference, decoded, sparse)
         case["tiles"] = boundary_quality(source_planes(chart), decoded)
         if name == "guard-a":
             base = decoded

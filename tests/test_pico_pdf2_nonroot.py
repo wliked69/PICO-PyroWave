@@ -112,6 +112,10 @@ def test_pdf2_phase_lock_defaults_to_500_us_before_wake():
 
 def test_rx_timeline_wait_is_acquire_only_and_keeps_event_health_check():
     server = patched(ALVR, "alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.cpp")
+    assert "RX 9070 XT" not in server
+    assert "vkGetPhysicalDeviceExternalSemaphoreProperties" in server
+    assert "VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT" in server
+    assert "VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT" in server
     assert 'std::getenv("ALVR_P4PW_GPU_SYNC")' in server
     assert 'std::memcmp(m_frameContext.prefix, "PDF2", 4)' in server
     assert server.index("release = acquire;") < server.index("acquire.sync.value = m_fenceValue")

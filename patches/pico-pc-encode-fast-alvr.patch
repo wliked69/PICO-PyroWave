@@ -1,0 +1,79 @@
+diff --git a/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.cpp b/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.cpp
+index 69a20be..9e5ecfd 100644
+--- a/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.cpp
++++ b/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.cpp
+@@ -245,6 +245,8 @@ void VideoEncoderPyroWave::Initialize() {
+     const char* sync = std::getenv("ALVR_P4PW_GPU_SYNC");
+     const bool pdf2Format =
+         m_renderWidth == 4928 && m_renderHeight == 4160 && Chroma444() && Legall53() && !Haar();
++    const char* fast = std::getenv("ALVR_P4PW_PC_FAST");
++    m_pdf2Fast = pdf2Format && Settings::Instance().m_picoInset && (!fast || std::strcmp(fast, "0") != 0);
+     auto getSemProps = reinterpret_cast<PFN_vkGetPhysicalDeviceExternalSemaphoreProperties>(
+         getProc(instance, "vkGetPhysicalDeviceExternalSemaphoreProperties"));
+     bool canImportTimeline = false;
+@@ -284,8 +286,8 @@ void VideoEncoderPyroWave::Initialize() {
+             L"Failed to create the D3D11 fence ordering render before encode."
+         );
+     }
+-    Info("[P4PW_INTEROP] texture_import=3xR8 sync=%s chroma=%s encoder=%dx%d\n",
+-         m_planeTimeline ? "pdf2_timeline" : "cpu_event",
++    Info("[P4PW_INTEROP] texture_import=3xR8 sync=%s pdf2_fast=%d chroma=%s encoder=%dx%d\n",
++         m_planeTimeline ? "pdf2_timeline" : "cpu_event", m_pdf2Fast ? 1 : 0,
+          Chroma444() ? "444" : "420", m_renderWidth, m_renderHeight);
+     m_fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+     if (m_fenceEvent == nullptr) {
+@@ -720,7 +722,13 @@ void VideoEncoderPyroWave::Transmit(
+     static_assert(offsetof(pyrowave_frame_roi_v1,chroma_hf_strength)==offsetof(FfiPyrowaveFrameRoiV1,chroma_hf_strength));
+     pyrowave_frame_roi_v1 roi{};
+     if (m_frameContext.roi) std::memcpy(&roi,&m_frameContext.region,sizeof(roi));
+-    auto encoded = m_frameContext.roi
++    // Only FrameRender's validated layout-1 atlas clears the gutters.
++    // A grid or an ordinary 4928x4160 submission must keep every pixel.
++    const bool pdf2 = m_pdf2Fast && m_frameContext.cap && !m_frameContext.roi &&
++        std::memcmp(m_frameContext.prefix, "PDF2\x02", 5) == 0;
++    auto encoded = pdf2
++        ? pyrowave_encoder_encode_gpu_pdf2(m_pyroEncoder, &acquire, &release, &m_pyroBuffers, &rateControl)
++        : m_frameContext.roi
+         ? pyrowave_encoder_encode_gpu_roi_v1(m_pyroEncoder,&acquire,&release,&m_pyroBuffers,&rateControl,&roi)
+         : pyrowave_encoder_encode_gpu_synchronous(m_pyroEncoder,&acquire,&release,&m_pyroBuffers,&rateControl);
+     ticks[2] = QpcNow();
+@@ -732,6 +740,27 @@ void VideoEncoderPyroWave::Transmit(
+         return;
+     }
+ 
++    if (pdf2) {
++        // The Vulkan fence covers both counters and payload. DfeSend copies
++        // the borrowed view synchronously into the owned Rust transport buffer.
++        const void* data = nullptr;
++        size_t bytes = 0;
++        const auto result = pyrowave_encoder_get_pdf2_frame(m_pyroEncoder, &data, &bytes);
++        ticks[3] = QpcNow();
++        if (result != PYROWAVE_SUCCESS || !data || bytes < 16 || bytes > rateControl.maximum_bitstream_size) {
++            Error("[P4PW_FRAME] PDF2 frame_rejected result=%d bytes=%zu budget=%zu\n",
++                  int(result), bytes, frameByteBudget);
++            return;
++        }
++        ticks[4] = QpcNow();
++        DfeSend(&m_frameContext, static_cast<const uint8_t*>(data), static_cast<int>(bytes));
++        ticks[5] = QpcNow();
++        ReportStageTiming(ticks);
++        if (m_frameCount++ == 0)
++            Warn("[PYROWAVE] first PDF2 frame: mapped, %zu bytes, cap %zu\n", bytes, frameByteBudget);
++        return;
++    }
++
+     // packet_boundary is advisory: a single PyroWave block may exceed it. Produce a
+     // complete codec frame first; transport fragmentation must be independent of blocks.
+     if (m_bitstream.size() < frameByteBudget) {
+diff --git a/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.h b/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.h
+index 9fd5229..3dc0b82 100644
+--- a/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.h
++++ b/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.h
+@@ -59,6 +59,7 @@ private:
+     HANDLE m_fenceEvent = nullptr;
+     uint64_t m_fenceValue = 0;
+     std::atomic_bool m_interopFailed{false};
++    bool m_pdf2Fast = false;
+     pyrowave_sync_object m_planeTimeline = nullptr;
+     bool SignalPlanes();
+     bool WaitForPlanes();

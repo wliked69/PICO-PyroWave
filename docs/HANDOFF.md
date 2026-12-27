@@ -3,6 +3,54 @@
 Prepared October 4, 2026, with dated updates below. Read [AGENTS.md](../AGENTS.md) first.
 Machine-specific state, raw captures, signing material and rollback snapshots stay outside this repo.
 
+## December 27, 2026 — Cross-GPU PC PDF2 fast encode and timeline interop, based on 453dacfcf299
+
+Only the `P4PW_PICO=1` recipe applies `pico-pc-encode-fast-alvr.patch` and
+`pico-pc-encode-fast-pyrowave.patch`. No change to 2200 Mbit/s, 90 Hz,
+5600×5176 virtual per eye, 4928×4160 PDF2 layout 1, 320 px guard, full-range
+4:4:4, CDF 5/3 mode 7, quantization, color conversion or headset decoder.
+
+### Cross-GPU capability gating (AMD / NVIDIA / Intel)
+
+* Removed the hardcoded `"RX 9070 XT"` model check from
+  `VideoEncoderPyroWave::Initialize()` in `pico-pdf2-nonroot-alvr.patch` and
+  `pico-pc-encode-fast-alvr.patch`.
+* D3D11→Vulkan shared timeline semaphore overlap (`m_planeTimeline`) now probes
+  `vkGetPhysicalDeviceExternalSemaphoreProperties` for
+  `VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT` (`pNext == nullptr` for
+  cross-vendor driver compatibility) and validates `VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT`,
+  falling back cleanly to `cpu_event` when unsupported or disabled via
+  `ALVR_P4PW_GPU_SYNC=0`.
+* PDF2 fast encode (`m_pdf2Fast`, kill switch `ALVR_P4PW_PC_FAST=0`) runs on
+  any GPU for validated `PDF2\x02` layout-1 frames: skips empty gutter
+  workgroups (855 / 143 / 42 / 6 / 0 across L0–L4 using strict 5/3 lifting
+  support radius `2*s`, preserving L4), selects 32-lane DWT subgroups via
+  standard `device->supports_subgroup_size_log2(true, 5, 5)` with automatic
+  fallback, keeps Device→CachedHost staging copies for cross-vendor host
+  readback performance, and writes a dense single whole-frame buffer via core
+  atomics so `pyrowave_encoder_get_pdf2_frame` eliminates CPU `packetize`
+  (`0.00 ms`) and hands a borrowed view directly to `DfeSend`.
+
+### Host GPU acceptance and 90 Hz ABBA benchmark
+
+Standalone `roi_probe.py --inset` against the previous production DLL (`453dacfcf299`):
+
+* Regression gate (`--frames 6`): **8/8 PASS** on both default `timeline` and
+  fallback `ALVR_P4PW_GPU_SYNC=0` (`event`) paths; full and sparse decoders
+  matched on all **15,335,424 active pixels** (46,006,272 samples, 0 changed,
+  0 LSB max delta, PSNR +∞).
+* 90 Hz ABBA (`--bench-frames 240`, last 180 measured per arm, 2,643,624 bytes/frame,
+  both arms on `timeline` sync):
+
+| Metric (p50 / p90, ms) | Baseline A1 | Candidate B1 | Candidate B2 | Baseline A2 | ABBA mean delta |
+|---|---:|---:|---:|---:|---:|
+| Encode GPU | 1.127 / 1.173 | 1.072 / 1.118 | 1.072 / 1.142 | 1.144 / 1.192 | −0.063 ms (−5.6%) |
+| Atlas → Packet | 2.644 / 2.857 | 2.252 / 2.566 | 2.200 / 2.427 | 2.604 / 2.788 | −0.398 ms (−15.2%) |
+| Atlas → Transport Copy | 2.745 / 2.970 | 2.381 / 2.692 | 2.311 / 2.554 | 2.698 / 2.881 | −0.375 ms (−13.8%) |
+
+Active parity across all 4 ABBA arms: 4/4, 0 differing samples in 46,006,272
+(max 0 LSB, PSNR +∞).
+
 ## December 26, 2026 — Space Pro PDF2 without root, based on 23b9c8c2d1aa
 
 This entry supersedes the earlier PDF2 defaults below. Only the `P4PW_PICO=1`

@@ -349,7 +349,7 @@ index a8a6973ee617f9b98e054b32cb5fa4df3de0f6d4..69a20be66a019deff9571d6b63da3e57
      pyrowave_encoder_create_info encoderInfo = {};
      encoderInfo.device = m_pyroDevice;
      encoderInfo.width = m_renderWidth;
-@@ -243,11 +239,36 @@ void VideoEncoderPyroWave::Initialize() {
+@@ -243,11 +239,51 @@ void VideoEncoderPyroWave::Initialize() {
               WaveletName(), (path >= 0 && path <= 2) ? kDecodePaths[path] : "auto");
      }
  
@@ -358,12 +358,27 @@ index a8a6973ee617f9b98e054b32cb5fa4df3de0f6d4..69a20be66a019deff9571d6b63da3e57
 -                               (void**)m_fence.GetAddressOf()),
 -        L"Failed to create the D3D11 fence ordering render before encode."
 -    );
-+    // A shared D3D11 fence can be imported as a D3D12 timeline. Keep
-+    // the original event as a bounded health check even on the GPU path.
++    // A shared D3D11 fence can be imported as a D3D12 timeline on any GPU
++    // driver that advertises D3D12 fence import. Keep the original event
++    // as a bounded health check even on the GPU path.
 +    const char* sync = std::getenv("ALVR_P4PW_GPU_SYNC");
-+    const bool measured = std::strstr(props.properties.deviceName, "RX 9070 XT") &&
++    const bool pdf2Format =
 +        m_renderWidth == 4928 && m_renderHeight == 4160 && Chroma444() && Legall53() && !Haar();
-+    if (measured && (!sync || std::strcmp(sync, "0") != 0) &&
++    auto getSemProps = reinterpret_cast<PFN_vkGetPhysicalDeviceExternalSemaphoreProperties>(
++        getProc(instance, "vkGetPhysicalDeviceExternalSemaphoreProperties"));
++    bool canImportTimeline = false;
++    if (getSemProps) {
++        // Query D3D12_FENCE with pNext == nullptr to stay compatible across
++        // AMD, NVIDIA and Intel Vulkan drivers; import still validates timeline.
++        VkPhysicalDeviceExternalSemaphoreInfo semInfo{
++            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO};
++        semInfo.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT;
++        VkExternalSemaphoreProperties semProps{VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES};
++        getSemProps(physical, &semInfo, &semProps);
++        canImportTimeline =
++            (semProps.externalSemaphoreFeatures & VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT) != 0;
++    }
++    if (pdf2Format && canImportTimeline && (!sync || std::strcmp(sync, "0") != 0) &&
 +        SUCCEEDED(m_device5->CreateFence(0, D3D11_FENCE_FLAG_SHARED, __uuidof(ID3D11Fence),
 +                                         (void**)m_fence.ReleaseAndGetAddressOf()))) {
 +        HANDLE handle = nullptr;
@@ -391,7 +406,7 @@ index a8a6973ee617f9b98e054b32cb5fa4df3de0f6d4..69a20be66a019deff9571d6b63da3e57
      m_fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
      if (m_fenceEvent == nullptr) {
          throw MakeException("Failed to create the fence event.");
-@@ -319,7 +340,7 @@ void VideoEncoderPyroWave::FailInterop(
+@@ -319,7 +355,7 @@ void VideoEncoderPyroWave::FailInterop(
            static_cast<unsigned long long>(m_fenceValue));
  }
  
@@ -400,7 +415,7 @@ index a8a6973ee617f9b98e054b32cb5fa4df3de0f6d4..69a20be66a019deff9571d6b63da3e57
      HRESULT hr = m_context4->Signal(m_fence.Get(), ++m_fenceValue);
      if (FAILED(hr)) {
          FailInterop("Signal", hr, 0, 0, m_device5->GetDeviceRemovedReason());
-@@ -333,6 +354,11 @@ bool VideoEncoderPyroWave::WaitForPlanes() {
+@@ -333,6 +369,11 @@ bool VideoEncoderPyroWave::WaitForPlanes() {
          return false;
      }
  
@@ -412,7 +427,7 @@ index a8a6973ee617f9b98e054b32cb5fa4df3de0f6d4..69a20be66a019deff9571d6b63da3e57
      DWORD wait = WAIT_FAILED;
      HRESULT removedReason = S_OK;
      bool hadTimeout = false;
-@@ -383,6 +409,10 @@ void VideoEncoderPyroWave::Shutdown() {
+@@ -383,6 +424,10 @@ void VideoEncoderPyroWave::Shutdown() {
              m_pyroImages[i] = nullptr;
          }
      }
@@ -423,7 +438,7 @@ index a8a6973ee617f9b98e054b32cb5fa4df3de0f6d4..69a20be66a019deff9571d6b63da3e57
      if (m_pyroDevice) {
          pyrowave_device_destroy(m_pyroDevice);
          m_pyroDevice = nullptr;
-@@ -637,8 +667,9 @@ void VideoEncoderPyroWave::Transmit(
+@@ -637,8 +682,9 @@ void VideoEncoderPyroWave::Transmit(
  
      uint64_t ticks[TimingStages + 1] = { QpcNow() };
  
@@ -435,7 +450,7 @@ index a8a6973ee617f9b98e054b32cb5fa4df3de0f6d4..69a20be66a019deff9571d6b63da3e57
      ticks[1] = QpcNow();
  
      if (!m_frameContext.cap && !m_dumpTriggerDir.empty() && (m_frameCount % 8) == 0)
-@@ -655,7 +686,7 @@ void VideoEncoderPyroWave::Transmit(
+@@ -655,7 +701,7 @@ void VideoEncoderPyroWave::Transmit(
  
      // Imported images get an explicit ownership acquire/release, which is what the API asks for
      // and what PyroWave needs in order to barrier them -- it performs no layout transitions of
@@ -444,7 +459,7 @@ index a8a6973ee617f9b98e054b32cb5fa4df3de0f6d4..69a20be66a019deff9571d6b63da3e57
      pyrowave_gpu_external_reference refs[3] = {
          { m_pyroImages[0], VK_QUEUE_FAMILY_EXTERNAL },
          { m_pyroImages[1], VK_QUEUE_FAMILY_EXTERNAL },
-@@ -665,6 +696,10 @@ void VideoEncoderPyroWave::Transmit(
+@@ -665,6 +711,10 @@ void VideoEncoderPyroWave::Transmit(
      acquire.images = refs;
      acquire.num_images = 3;
      pyrowave_gpu_sync_operation release = acquire;
@@ -455,7 +470,7 @@ index a8a6973ee617f9b98e054b32cb5fa4df3de0f6d4..69a20be66a019deff9571d6b63da3e57
  
      static_assert(sizeof(pyrowave_frame_roi_v1)==sizeof(FfiPyrowaveFrameRoiV1));
      static_assert(offsetof(pyrowave_frame_roi_v1,chroma_hf_strength)==offsetof(FfiPyrowaveFrameRoiV1,chroma_hf_strength));
-@@ -673,11 +708,14 @@ void VideoEncoderPyroWave::Transmit(
+@@ -673,11 +723,14 @@ void VideoEncoderPyroWave::Transmit(
      auto encoded = m_frameContext.roi
          ? pyrowave_encoder_encode_gpu_roi_v1(m_pyroEncoder,&acquire,&release,&m_pyroBuffers,&rateControl,&roi)
          : pyrowave_encoder_encode_gpu_synchronous(m_pyroEncoder,&acquire,&release,&m_pyroBuffers,&rateControl);

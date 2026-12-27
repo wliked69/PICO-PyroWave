@@ -263,8 +263,13 @@ int main(int argc, char **argv) {
     pyrowave_device pyro = nullptr;
     pyrowave_luid expected{};
     memcpy(expected.luid, &adapter_desc.AdapterLuid, sizeof(expected.luid));
+#ifdef P4PW_SYNTHETIC_INSET
+    PW(pyrowave_create_device_by_compat_with_priority(
+        adapter_desc.VendorId, adapter_desc.DeviceId, nullptr, nullptr, &expected, 1, &pyro));
+#else
     PW(pyrowave_create_device_by_compat(
         adapter_desc.VendorId, adapter_desc.DeviceId, nullptr, nullptr, &expected, &pyro));
+#endif
     printf("pyrowave device created (LUID-matched)\n");
 #ifdef P4PW_SYNTHETIC_ROI
     printf("P4PW_GPU_ADAPTER AMD Radeon RX 9070 XT (DXGI/Vulkan matched)\n");
@@ -470,13 +475,47 @@ int main(int argc, char **argv) {
     pyrowave_encoder enc = nullptr;
     PW(pyrowave_encoder_create(&enc_info, &enc));
 
-    // Orders the D3D11 copy before the Vulkan read. A CPU wait is heavier than a shared
-    // fence imported as a timeline semaphore, but it is unambiguous, and the harness exists to
-    // establish correctness first.
+    // Match the PDF2 producer. Leave other probes on CPU event ordering.
     ID3D11Fence *fence = nullptr;
+    pyrowave_sync_object timeline = nullptr;
+#ifdef P4PW_SYNTHETIC_INSET
+    // Resolve the additive exports at runtime so the same probe can
+    // decode and benchmark the original DLL from before this change.
+    auto module = GetModuleHandleW(L"libpyrowave-shared-0.dll");
+    auto submit_pdf2 = reinterpret_cast<decltype(&pyrowave_encoder_encode_gpu_pdf2)>(
+        GetProcAddress(module, "pyrowave_encoder_encode_gpu_pdf2"));
+    auto get_pdf2 = reinterpret_cast<decltype(&pyrowave_encoder_get_pdf2_frame)>(
+        GetProcAddress(module, "pyrowave_encoder_get_pdf2_frame"));
+    const bool pdf2 = submit_pdf2 && get_pdf2 && !getenv("P4PW_SYNTH_LEGACY") &&
+                      (getenv("P4PW_SYNTH_INSET_EYE") || getenv("P4PW_SYNTH_PDF2"));
+    printf("P4PW_GPU_PACKET %s\n", pdf2 ? "pdf2" : "legacy");
+    const char* sync = getenv("ALVR_P4PW_GPU_SYNC");
+    const bool overlap = !sync || strcmp(sync, "0") != 0;
+    const bool bench = getenv("P4PW_SYNTH_BENCH") != nullptr;
+    const bool profile = getenv("PYROWAVE_ENCODE_STAGES") != nullptr;
+    HR(device5->CreateFence(0, overlap ? D3D11_FENCE_FLAG_SHARED : D3D11_FENCE_FLAG_NONE,
+                            __uuidof(ID3D11Fence), (void **)&fence));
+    if (overlap) {
+        HANDLE handle = nullptr;
+        HR(fence->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &handle));
+        pyrowave_sync_object_create_info info{pyro, reinterpret_cast<pyrowave_os_handle>(handle),
+            VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT, VK_SEMAPHORE_TYPE_TIMELINE, 0};
+        PW(pyrowave_sync_object_create(&info, &timeline));
+    }
+    printf("P4PW_GPU_SYNC %s priority=%d\n", timeline ? "timeline" : "event",
+           pyrowave_device_get_queue_priority(pyro));
+#else
+    constexpr bool bench = false;
     HR(device5->CreateFence(0, D3D11_FENCE_FLAG_NONE, __uuidof(ID3D11Fence), (void **)&fence));
+#endif
     HANDLE fence_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     uint64_t fence_value = 0;
+
+    if (!fence_event) return 1;
+    const auto completed = [&]() {
+        return WaitForSingleObject(fence_event, 10'000) == WAIT_OBJECT_0 &&
+               fence->GetCompletedValue() == fence_value && device->GetDeviceRemovedReason() == S_OK;
+    };
 
     FILE *out = fopen(out_path, "wb");
     if (!out) { fprintf(stderr, "cannot open %s\n", out_path); return 1; }
@@ -499,6 +538,13 @@ int main(int argc, char **argv) {
     bool draws_inset = false;
 #ifdef P4PW_SYNTHETIC_INSET
     InsetCharts inset;
+    std::vector<uint8_t> transport(bench ? max_bytes + 48 : 0);
+    HANDLE timer = nullptr;
+    if (bench && getenv("P4PW_SYNTH_90HZ")) {
+        timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        if (!timer) return 1;
+    }
+    auto next_start = ProbeClock::now();
     draws_inset = getenv("P4PW_SYNTH_INSET_EYE") != nullptr;
     if (draws_inset && (width != pico_inset::Width || height != pico_inset::Height
         || !three_plane || !y4m.chroma444 || frame_limit < 2 || inset.Initialize(device, plane_tex))) return 1;
@@ -533,6 +579,16 @@ int main(int argc, char **argv) {
         }
 
 #ifdef P4PW_SYNTHETIC_INSET
+        if (timer) {
+            const auto now = ProbeClock::now();
+            if (next_start > now) {
+                LARGE_INTEGER due{};
+                due.QuadPart = -1 - std::chrono::duration_cast<std::chrono::nanoseconds>(next_start - now).count() / 100;
+                if (!SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE) ||
+                    WaitForSingleObject(timer, 1000) != WAIT_OBJECT_0) return 1;
+            }
+            next_start = (now > next_start ? now : next_start) + std::chrono::nanoseconds(1'000'000'000 / 90);
+        }
         const auto atlas_started = ProbeClock::now();
         if (draws_inset && !inset.Render(context)) return 1;
 #endif
@@ -555,23 +611,9 @@ int main(int argc, char **argv) {
         HR(context4->Signal(fence, ++fence_value));
         context->Flush();
         HR(fence->SetEventOnCompletion(fence_value, fence_event));
-        if (WaitForSingleObject(fence_event, 10'000) != WAIT_OBJECT_0) {
-            fprintf(stderr, "FAILED waiting for D3D11 fence\n");
-            return 1;
-        }
+        if (!timeline && !completed()) return 1;
 #ifdef P4PW_SYNTHETIC_INSET
-        if (draws_inset) {
-            const auto fence_ms = probe_ms(atlas_started);
-            const auto gpu_ms = inset.GpuMilliseconds(context);
-            if (gpu_ms < 0.0) {
-                fprintf(stderr, "FAILED reading D3D11 Atlas timers\n");
-                return 1;
-            }
-            printf("P4PW_GPU_ATLAS {\"frame\":%d,\"gpu_ms\":%.4f,\"fence_ms\":%.4f}\n",
-                   frames, gpu_ms, fence_ms);
-            if (frames + 1 == frame_limit &&
-                save_planes(device, context, plane_tex, std::string(out_path) + ".y4m")) return 1;
-        }
+        auto checked = ProbeClock::now();
 #endif
 
         if (readback_mode) {
@@ -619,8 +661,6 @@ int main(int argc, char **argv) {
             // layout transitions of its own in the GPU paths, and the views declare GENERAL.
             // Without this, luma survives but chroma is read wrong -- planes carry different
             // compression metadata, so the layout mismatch shows up on chroma first.
-            // The semaphore is VK_NULL_HANDLE ("no sync") because the D3D11 fence is CPU-waited
-            // above; this operation is purely for the barrier, not for ordering.
             pyrowave_gpu_external_reference refs[3] = {};
             pyrowave_gpu_sync_operation acquire = {};
             acquire.num_images = three_plane ? 3 : 1;
@@ -628,6 +668,9 @@ int main(int argc, char **argv) {
                 refs[i] = { three_plane ? plane_images[i] : pyro_img, VK_QUEUE_FAMILY_EXTERNAL };
             acquire.images = refs;
             pyrowave_gpu_sync_operation release = acquire;
+#ifdef P4PW_SYNTHETIC_INSET
+            if (timeline) acquire.sync = {pyrowave_sync_object_get_semaphore(timeline), fence_value};
+#endif
 #ifdef P4PW_SYNTHETIC_ROI
             pyrowave_frame_roi_v1 roi{};
             roi.struct_size = sizeof(roi);
@@ -642,40 +685,97 @@ int main(int argc, char **argv) {
                 roi.transition_xy[i] = .12f;
             }
             roi.chroma_hf_strength = .85f;
-            PW(pyrowave_encoder_encode_gpu_roi_v1(enc, &acquire, &release, &buffers, &rc,
-                getenv("P4PW_SYNTH_ROI") ? &roi : nullptr));
+#ifdef P4PW_SYNTHETIC_INSET
+            if (pdf2)
+                PW(submit_pdf2(enc, &acquire, &release, &buffers, &rc));
+            else
+#endif
+                PW(pyrowave_encoder_encode_gpu_roi_v1(enc, &acquire, &release, &buffers, &rc,
+                    getenv("P4PW_SYNTH_ROI") ? &roi : nullptr));
 #else
             PW(pyrowave_encoder_encode_gpu_synchronous(enc, &acquire, &release, &buffers, &rc));
 #endif
         }
 
-        size_t num_packets = 0;
-        PW(pyrowave_encoder_compute_num_packets(enc, bitstream.size(), &num_packets));
-        std::vector<pyrowave_packet> packets(num_packets ? num_packets : 1);
-        size_t out_packets = 0;
-        PW(pyrowave_encoder_packetize(enc, packets.data(), bitstream.size(), &out_packets,
-                                      bitstream.data(), bitstream.size()));
-        if (out_packets != 1) {
-            fprintf(stderr, "expected a single whole-frame packet, got %zu\n", out_packets);
-            return 1;
+#ifdef P4PW_SYNTHETIC_INSET
+        if (timeline) {
+            if (!completed()) return 1;
+            checked = ProbeClock::now();
+        }
+        // Only the stage probe separates the GPU wait from the CPU metadata scan.
+        if (!pdf2 && profile) {
+            const void *stream, *meta;
+            size_t bytes, meta_bytes;
+            PW(pyrowave_encoder_get_mapped_raw_bitstream(enc, &stream, &bytes, &meta, &meta_bytes));
+        }
+        const auto count_start = ProbeClock::now();
+#endif
+        const void* packet = nullptr;
+        size_t packet_bytes = 0;
+#ifdef P4PW_SYNTHETIC_INSET
+        auto packet_start = count_start;
+        if (pdf2) {
+            PW(get_pdf2(enc, &packet, &packet_bytes));
+            packet_start = ProbeClock::now();
+        } else
+#endif
+        {
+            size_t num_packets = 0;
+            PW(pyrowave_encoder_compute_num_packets(enc, bitstream.size(), &num_packets));
+#ifdef P4PW_SYNTHETIC_INSET
+            packet_start = ProbeClock::now();
+#endif
+            std::vector<pyrowave_packet> packets(num_packets ? num_packets : 1);
+            size_t out_packets = 0;
+            PW(pyrowave_encoder_packetize(enc, packets.data(), bitstream.size(), &out_packets,
+                                          bitstream.data(), bitstream.size()));
+            if (out_packets != 1) {
+                fprintf(stderr, "expected a single whole-frame packet, got %zu\n", out_packets);
+                return 1;
+            }
+            packet = bitstream.data() + packets[0].offset;
+            packet_bytes = packets[0].size;
         }
 #ifdef P4PW_SYNTHETIC_ROI
-        const double wall_ms = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - encode_started).count();
+        const auto done = std::chrono::steady_clock::now();
+        const double wall_ms = std::chrono::duration<double, std::milli>(done - encode_started).count();
+#ifdef P4PW_SYNTHETIC_INSET
+        const auto ms = [](auto t) { return std::chrono::duration<double, std::milli>(t).count(); };
+        if (packet_bytes > max_bytes || !packet) return 1;
+        // Model the remaining synchronous codec copy in pack_dfe. Keep it
+        // separate from packetization and outside file I/O and query reads.
+        if (bench) memcpy(transport.data() + 48, packet, packet_bytes);
+        const auto copied = ProbeClock::now();
+        if (bench) packet = transport.data() + 48;
+        if (draws_inset) {
+            const auto gpu_ms = inset.GpuMilliseconds(context);
+            if (gpu_ms <= 0) return 1;
+            printf("P4PW_GPU_ATLAS {\"frame\":%d,\"gpu_ms\":%.5f,\"fence_ms\":%.5f,"
+                   "\"count_ms\":%.5f,\"packet_ms\":%.5f,\"total_ms\":%.5f,\"with_copy_ms\":%.5f}\n",
+                   frames, gpu_ms, ms(checked - atlas_started), ms(packet_start - count_start),
+                   ms(done - packet_start), ms(done - atlas_started), ms(copied - atlas_started));
+            if (frames + 1 == frame_limit &&
+                save_planes(device, context, plane_tex, std::string(out_path) + ".y4m")) return 1;
+        }
+        if (bench && frames == frame_limit / 4)
+            pyrowave_device_report_performance_stats(pyro, [](void*, const char*) {}, nullptr, true);
+#endif
         double gpu_ms = 0;
         PW(pyrowave_encoder_get_gpu_encode_ms(enc, &gpu_ms));
-        if (!std::isfinite(gpu_ms) || gpu_ms <= 0 || packets[0].size > max_bytes) {
-            fprintf(stderr, "invalid GPU timer or encoder budget: %zu > %zu\n", packets[0].size, max_bytes);
+        if (!std::isfinite(gpu_ms) || gpu_ms <= 0 || packet_bytes > max_bytes) {
+            fprintf(stderr, "invalid GPU timer or encoder budget: %zu > %zu\n", packet_bytes, max_bytes);
             return 1;
         }
         printf("P4PW_GPU_ENCODE {\"frame\":%d,\"width\":%d,\"height\":%d,\"cap_bytes\":%zu,"
                "\"bytes\":%zu,\"gpu_ms\":%.4f,\"wall_ms\":%.4f}\n", frames,
-               width, height, max_bytes, packets[0].size, gpu_ms, wall_ms);
+               width, height, max_bytes, packet_bytes, gpu_ms, wall_ms);
 #endif
-        const uint32_t size32 = uint32_t(packets[0].size);
-        fwrite(&size32, sizeof(size32), 1, out);
-        fwrite(bitstream.data() + packets[0].offset, 1, packets[0].size, out);
-        total_bytes += packets[0].size;
+        const uint32_t size32 = uint32_t(packet_bytes);
+        if (!bench || frames + 1 == frame_limit) {
+            fwrite(&size32, sizeof(size32), 1, out);
+            fwrite(packet, 1, packet_bytes, out);
+        }
+        total_bytes += packet_bytes;
         frames++;
         if (frame_limit && frames >= frame_limit) break;
     }
@@ -690,6 +790,13 @@ int main(int argc, char **argv) {
         printf("=> %.1f Mbps at %d/%d fps\n", mbps, y4m.fps_num, y4m.fps_den);
     }
 
+#ifdef P4PW_SYNTHETIC_INSET
+    if (bench) pyrowave_device_report_performance_stats(pyro, [](void*, const char* msg) {
+        if (strstr(msg, " ms per frame")) printf("P4PW_GPU_STAGE %s\n", msg);
+    }, nullptr, false);
+    if (timeline) pyrowave_sync_object_destroy(timeline);
+    if (timer) CloseHandle(timer);
+#endif
     pyrowave_encoder_destroy(enc);
     for (auto img : plane_images) if (img) pyrowave_image_destroy(img);
     if (pyro_img) pyrowave_image_destroy(pyro_img);

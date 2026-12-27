@@ -237,9 +237,16 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--large", action="store_true", help="run 4K and Max GPU/transport acceptance")
     mode.add_argument("--high-rate", action="store_true", help="run 4K Light DFE 800/1200/2000 Mbps, Off and XOR4")
-    mode.add_argument("--inset", action="store_true", help="dual layer PDF2 atlas at 900 Mbps with layout 7 readback")
+    mode.add_argument("--inset", action="store_true", help="PDF2 900 and paced 2200 Mbps, full and sparse layout 7")
+    parser.add_argument("--baseline-dll", type=Path, default=os.getenv("P4PW_BASELINE_DLL"),
+                        help="original PICO DLL for inset parity (default: current DLL's ordinary encoder)")
+    parser.add_argument("--bench-frames", type=int, help="standalone 90 Hz inset ABBA frames per arm (first 25%% warmup)")
     parser.add_argument("--frames", type=int, default=5, help="frames per large case (first is warmup)")
     args = parser.parse_args()
+    if args.bench_frames is not None and (not args.inset or not 40 <= args.bench_frames <= 1200):
+        parser.error("--bench-frames needs --inset and 40 to 1200 frames")
+    if args.baseline_dll is not None:
+        args.baseline_dll = args.baseline_dll.resolve(strict=True)
     if not 2 <= args.frames <= 12:
         parser.error("--frames must be between 2 and 12")
     args.root = args.root.resolve()
@@ -290,6 +297,12 @@ def main():
                          CARGO_TARGET_DIR=str(test_root/"rust-target-phase-b"), CARGO_NET_OFFLINE="true")
         if args.inset:
             from tools.pico import inset_probe
+            reference = work / "reference"
+            reference.mkdir()
+            shutil.copy2(args.baseline_dll or release / DLL, reference / DLL)
+            shutil.copy2(work / "probe.exe", reference / "probe.exe")
+            if args.bench_frames:
+                return inset_probe.benchmark(args, work, probe_env, run)
             return inset_probe.run_probe(args, work, probe_env, run, a)
         if args.large:
             return large_probe(args, work, probe_env, run, a, large_cases(), "large")

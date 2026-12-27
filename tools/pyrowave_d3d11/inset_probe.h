@@ -185,7 +185,12 @@ static int decode_inset(pyrowave_device pyro, ID3D11Device5* device, ID3D11Devic
                 at += a >> 31 ? 8 : 4 * ((a >> 16) & 0xfff);
             }
         }
-        PW(pyrowave_decoder_push_packet(decoder, bitstream.data(), n));
+        if (getenv("P4PW_SYNTH_SPARSE")) {
+            pyrowave_decoder_clear(decoder);
+            PW(pyrowave_decoder_push_pdf2(decoder, bitstream.data(), n, 0));
+        } else {
+            PW(pyrowave_decoder_push_packet(decoder, bitstream.data(), n));
+        }
         if (!pyrowave_decoder_decode_is_ready(decoder, false)) return 1;
         release.sync.value = uint64_t(i + 1);
         const auto start = ProbeClock::now();
