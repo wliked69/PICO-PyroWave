@@ -1,0 +1,231 @@
+diff --git a/alvr/client_openxr/src/lib.rs b/alvr/client_openxr/src/lib.rs
+index f1e3d9d..4a2dc18 100644
+--- a/alvr/client_openxr/src/lib.rs
++++ b/alvr/client_openxr/src/lib.rs
+@@ -419,6 +419,7 @@ fn run_openxr(platform: Platform, activity: Option<&ActivitySignals>) -> Result<
+     exts.ext_performance_settings = available_extensions.ext_performance_settings;
+     exts.ext_local_floor = available_extensions.ext_local_floor;
+     exts.fb_display_refresh_rate = available_extensions.fb_display_refresh_rate;
++    exts.fb_passthrough = available_extensions.fb_passthrough;
+     if !swan {
+         exts.fb_body_tracking = available_extensions.fb_body_tracking;
+         exts.fb_color_space = available_extensions.fb_color_space;
+@@ -428,7 +429,6 @@ fn run_openxr(platform: Platform, activity: Option<&ActivitySignals>) -> Result<
+         exts.fb_face_tracking2 = available_extensions.fb_face_tracking2;
+         exts.fb_foveation = available_extensions.fb_foveation;
+         exts.fb_foveation_configuration = available_extensions.fb_foveation_configuration;
+-        exts.fb_passthrough = available_extensions.fb_passthrough;
+         exts.fb_swapchain_update_state = available_extensions.fb_swapchain_update_state;
+         exts.htc_facial_tracking = available_extensions.htc_facial_tracking;
+         exts.htc_passthrough = available_extensions.htc_passthrough;
+@@ -584,7 +584,16 @@ fn run_openxr(platform: Platform, activity: Option<&ActivitySignals>) -> Result<
+             .enumerate_environment_blend_modes(xr_system, xr::ViewConfigurationType::PRIMARY_STEREO)
+             .unwrap_or_default();
+         let alpha_blend_supported = blend_modes.contains(&xr::EnvironmentBlendMode::ALPHA_BLEND);
+-        alvr_common::error!("[BLEND] environment blend modes: {blend_modes:?}");
++        alvr_common::error!(
++            "[BLEND] environment blend modes: {blend_modes:?} lobby_passthrough={}",
++            if alpha_blend_supported {
++                "alpha_blend"
++            } else if exts.fb_passthrough || exts.htc_passthrough {
++                "passthrough_layer"
++            } else {
++                "opaque"
++            }
++        );
+ 
+         let default_view_resolution = UVec2::new(
+             views_config[0].recommended_image_rect_width,
+@@ -979,7 +988,11 @@ fn run_openxr(platform: Platform, activity: Option<&ActivitySignals>) -> Result<
+                 } else {
+                     core_context.resume();
+                 }
+-                passthrough_layer = PassthroughLayer::new(&xr_session, platform).ok();
++                passthrough_layer = if alpha_blend_supported {
++                    None
++                } else {
++                    PassthroughLayer::new(&xr_session, platform).ok()
++                };
+             }
+ 
+             if !xr_state.running || !foreground || blocked_since.is_some() {
+@@ -1102,6 +1115,8 @@ fn run_openxr(platform: Platform, activity: Option<&ActivitySignals>) -> Result<
+ 
+                         if !context.uses_passthrough() {
+                             passthrough_layer = None;
++                        } else if !alpha_blend_supported && passthrough_layer.is_none() {
++                            passthrough_layer = PassthroughLayer::new(&xr_session, platform).ok();
+                         }
+ 
+                         stream_context = Some(context);
+@@ -1109,7 +1124,7 @@ fn run_openxr(platform: Platform, activity: Option<&ActivitySignals>) -> Result<
+                     ClientCoreEvent::StreamingStopped => {
+                         if let Some(overlay) = &mut performance_overlay { overlay.disconnected(); }
+                         requested_refresh_rate = None;
+-                        if passthrough_layer.is_none() {
++                        if !alpha_blend_supported && passthrough_layer.is_none() {
+                             passthrough_layer = PassthroughLayer::new(&xr_session, platform).ok();
+                         }
+ 
+@@ -1151,9 +1166,15 @@ fn run_openxr(platform: Platform, activity: Option<&ActivitySignals>) -> Result<
+                         }
+                     }
+                     ClientCoreEvent::RealTimeConfig(config) => {
+-                        if config.passthrough.is_some() && passthrough_layer.is_none() {
++                        if config.passthrough.is_some()
++                            && !alpha_blend_supported
++                            && passthrough_layer.is_none()
++                        {
+                             passthrough_layer = PassthroughLayer::new(&xr_session, platform).ok();
+-                        } else if config.passthrough.is_none() && passthrough_layer.is_some() {
++                        } else if config.passthrough.is_none()
++                            && stream_context.is_some()
++                            && passthrough_layer.is_some()
++                        {
+                             passthrough_layer = None;
+                         }
+ 
+@@ -1395,18 +1416,9 @@ fn run_openxr(platform: Platform, activity: Option<&ActivitySignals>) -> Result<
+                 continue;
+             }
+ 
+-            // Borrowed before the mutable borrow below. Only relevant when no passthrough layer
+-            // exists: with one, the layer already supplies passthrough and OPAQUE is correct.
+-            let wants_alpha_blend = alpha_blend_supported
+-                && passthrough_layer.is_none()
+-                && stream_context
+-                    .as_ref()
+-                    .is_some_and(|context| context.uses_passthrough());
+-            let blend_mode = if wants_alpha_blend {
+-                xr::EnvironmentBlendMode::ALPHA_BLEND
+-            } else {
+-                xr::EnvironmentBlendMode::OPAQUE
+-            };
++            let stream_uses_passthrough = stream_context
++                .as_ref()
++                .is_some_and(|context| context.uses_passthrough());
+ 
+             let overlay_started = (loop_probe || lobby_sample).then(Instant::now);
+             #[cfg(target_os = "android")]
+@@ -1432,15 +1444,22 @@ fn run_openxr(platform: Platform, activity: Option<&ActivitySignals>) -> Result<
+             let reserve_overlay = inset_mode && overlay_layer.is_some() && max_layer_count < 3;
+             let menu_only = reserve_overlay && max_layer_count == 1
+                 && performance_overlay.as_ref().is_some_and(|overlay| overlay.settings_menu_open());
+-            let (layer, inset_layer, display_time) = if let Some(stream) = &mut stream_context {
++            let (stream_layer, inset_layer, display_time) = if let Some(stream) = &mut stream_context {
+                 stream.render(frame_interval, vsync_time, !reserve_overlay)
+             } else {
+                 (None, None, vsync_time)
+             };
++            let showing_lobby = stream_layer.is_none();
++            let blend_mode = frame_environment_blend_mode(
++                alpha_blend_supported,
++                passthrough_layer.is_some(),
++                showing_lobby,
++                stream_uses_passthrough,
++            );
+             let mut lobby_error = None;
+             let mut image_ms = 0.;
+             let mut image_timeout = false;
+-            let layer = if let Some(layer) = layer {
++            let layer = if let Some(layer) = stream_layer {
+                 Some(layer)
+             } else if let Some(lobby) = &mut lobby {
+                 match lobby.render(vsync_time, &mut image_ms, &mut image_timeout) {
+@@ -1605,6 +1624,52 @@ fn reproj_probe_enabled() -> bool {
+     })
+ }
+ 
++fn frame_environment_blend_mode(
++    alpha_blend_supported: bool,
++    has_passthrough_layer: bool,
++    showing_lobby: bool,
++    stream_uses_passthrough: bool,
++) -> xr::EnvironmentBlendMode {
++    // 非串流待机大厅或开启透视串流时优先采用 OpenXR 核心 ALPHA_BLEND 显示真实环境透视；
++    // 若运行时提供独立 passthrough_layer 图层，则由底层图层负责透视，环境混合保持 OPAQUE。
++    if alpha_blend_supported && !has_passthrough_layer && (showing_lobby || stream_uses_passthrough)
++    {
++        xr::EnvironmentBlendMode::ALPHA_BLEND
++    } else {
++        xr::EnvironmentBlendMode::OPAQUE
++    }
++}
++
++#[cfg(test)]
++mod lobby_passthrough_tests {
++    use super::*;
++
++    #[test]
++    fn lobby_uses_alpha_blend_when_supported_and_switches_to_opaque_for_vr_stream() {
++        assert_eq!(
++            frame_environment_blend_mode(true, false, true, false),
++            xr::EnvironmentBlendMode::ALPHA_BLEND
++        );
++        assert_eq!(
++            frame_environment_blend_mode(true, false, false, false),
++            xr::EnvironmentBlendMode::OPAQUE
++        );
++        assert_eq!(
++            frame_environment_blend_mode(true, false, false, true),
++            xr::EnvironmentBlendMode::ALPHA_BLEND
++        );
++        // 有独立 passthrough 图层或运行时不支持 ALPHA_BLEND 时保持 OPAQUE。
++        assert_eq!(
++            frame_environment_blend_mode(true, true, true, false),
++            xr::EnvironmentBlendMode::OPAQUE
++        );
++        assert_eq!(
++            frame_environment_blend_mode(false, false, true, false),
++            xr::EnvironmentBlendMode::OPAQUE
++        );
++    }
++}
++
+ fn xr_runtime_now(xr_instance: &xr::Instance) -> Option<xr::Time> {
+     #[cfg(not(windows))]
+     xr_instance.exts().khr_convert_timespec_time.as_ref()?;
+diff --git a/alvr/graphics/resources/lobby_quad.wgsl b/alvr/graphics/resources/lobby_quad.wgsl
+index 2cb8623..707ae2e 100644
+--- a/alvr/graphics/resources/lobby_quad.wgsl
++++ b/alvr/graphics/resources/lobby_quad.wgsl
+@@ -70,7 +70,37 @@ fn fragment_main(@location(0) uv: vec2f) -> @location(0) vec4f {
+         }
+ 
+         return vec4f(out_color, 1.0);
+-    } else { // HUD
+-        return textureSample(hud_texture, hud_sampler, uv);
++    } else { // HUD：在透视背景上叠加半透明深色毛玻璃圆角卡片与清晰文字
++        let hud = textureSample(hud_texture, hud_sampler, uv);
++
++        // 居中圆角玻璃卡片 SDF（留出外围全透明透视视野）
++        let p = uv - vec2f(0.5, 0.5);
++        let half_size = vec2f(0.47, 0.29);
++        let radius = 0.048;
++        let q = abs(p) - (half_size - vec2f(radius, radius));
++        let dist = length(max(q, vec2f(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - radius;
++
++        let aa = max(fwidth(dist), 0.002);
++        let card_mask = 1.0 - smoothstep(-aa, aa, dist);
++        let border_mask = card_mask * (1.0 - smoothstep(-0.0045 - aa, -0.0045 + aa, -dist));
++
++        // 深冷石墨背景（带轻微顶部纵深渐变）+ 顶部青蓝极细光条
++        let grad = clamp(1.0 - (uv.y - 0.21) / 0.58, 0.0, 1.0);
++        let base_rgb = mix(vec3f(0.045, 0.062, 0.095), vec3f(0.075, 0.105, 0.155), grad);
++        let accent_bar = card_mask
++            * (1.0 - smoothstep(0.215, 0.223, uv.y))
++            * smoothstep(0.205, 0.213, uv.y);
++        let border_rgb = vec3f(0.22, 0.74, 0.97);
++
++        let card_rgb = mix(base_rgb, border_rgb, border_mask * 0.45 + accent_bar * 0.75);
++        let card_alpha = card_mask * (0.76 + border_mask * 0.14);
++
++        // Porter-Duff Over：将文字贴图叠在毛玻璃卡片上方，返回非预乘 RGBA（由管线 SrcAlpha 混出预乘结果）
++        let out_alpha = hud.a + card_alpha * (1.0 - hud.a);
++        if out_alpha <= 0.0001 {
++            return vec4f(0.0, 0.0, 0.0, 0.0);
++        }
++        let out_rgb = (hud.rgb * hud.a + card_rgb * card_alpha * (1.0 - hud.a)) / out_alpha;
++        return vec4f(out_rgb, out_alpha);
+     }
+ }

@@ -4,8 +4,8 @@
 
 **面向 PICO Space Pro（PSP）的纯免 Root、90 Hz、5.6K 4:4:4 注视点无线 PCVR 串流方案**
 
-基于 PyroWave 帧内小波编解码 + Vulkan GPU 编解码 + ALVR SteamVR 串流架构，<br/>
-支持跨显卡（AMD / NVIDIA / Intel）PC 快速编码、头显端 Adreno 免 Root 深度加速与完整简体中文界面。
+基于 PyroWave 帧内小波编解码 + Vulkan GPU 编解码 + 独立 OpenXR 运行时（PPXR 免 SteamVR）/ ALVR 串流架构，<br/>
+支持跨显卡（AMD / NVIDIA / Intel）PC 快速编码、头显端 Adreno 免 Root 深度加速、待机透视大厅与现代深色极简中文控制台。
 
 [![Latest Release](https://img.shields.io/github/v/release/wliked69/PICO-PyroWave?label=Release&color=0070BA)](https://github.com/wliked69/PICO-PyroWave/releases/latest)
 [![License](https://img.shields.io/badge/license-MIT-3B8C6E)](LICENSE)
@@ -29,14 +29,16 @@
 | 🚀 **头显端纯免 Root 深度加速** | 无需 Root、无需 KernelSU。Adreno 840 Vulkan 解码支持 PDF2 瓦片死区跳过 + 稀疏色度合成 + 批量反量化 + `LinkedDeviceHost` 单次直拷；GLES `P4PW_ATLAS_NATIVE` 原生特化渲染；默认免 Root 自动相位锁定（`-500 µs`）稳满 **90.0 FPS**。 |
 | 🖥️ **跨显卡通用 PC 端快速编码** | 无显卡型号白名单，面向 **AMD / NVIDIA / Intel** 全系显卡：通过标准 Vulkan 1.1 能力探测自动启用 D3D11→Vulkan 共享 Timeline 信号量异步重叠（不支持自动回退 `cpu_event`）；跳过 25.2% 空白死区 workgroup，GPU 原子直出单一密排整帧缓冲并借用视图直传发送，将 CPU `packetize` 降至 **`0.00 ms`**。 |
 | 📡 **高带宽低延迟传输（PWS2）** | UDP 帧级 pacing + Windows UDP 分段批量发送（GSO）+ O(1) `Protection::Off` 快速通道 + 4 槽接收端帧缓冲池；固定码率可调 **100–4000 Mbps**，实测在 Wi-Fi 7 6 GHz 320 MHz 下稳定跑满 **2200 Mbps**。 |
-| 🇨🇳 **完整简体中文与原生体验** | 电脑端控制台与头显端 VR 设置菜单/性能浮窗全简体中文；完整适配 PICO 无环手柄与眼动追踪（`EYE_TRACKING`）；延迟显示口径与主流串流软件对齐（仅 UI 隐藏 OpenXR 预测提前量，底层姿态预测保持不变）。 |
+| 🔌 **独立 PC 端 OpenXR 运行时（PPXR，免 SteamVR）** | 直接在 `driver_alvr_server.dll` 导出标准 Khronos OpenXR 1.0/1.1 运行时接口（`xrNegotiateLoaderRuntimeInterface` + `ppxr_openxr.json`），支持 **D3D11 / D3D12 / Vulkan** 游戏零拷贝直连 PyroWave 90 Hz / 5.6K 4:4:4 管线、完整手柄与眼动/手部追踪扩展，**无需启动 SteamVR**；控制台支持一键启用 PPXR 与一键恢复原 OpenXR 运行时。 |
+| 🪟 **待机透视大厅（Passthrough Lobby）** | 未进入 VR 串流时，头显端自动启用 OpenXR `ALPHA_BLEND` 真实环境透视（无 `ALPHA_BLEND` 时自动回退独立透视层）+ 悬浮深色毛玻璃中文提示卡片，彻底告别待机黑屏；进入 VR 游戏串流后无缝切回不透明低延迟画面。 |
+| 🎨 **现代深色极简中文控制台** | 全新冷石墨深色圆角卡片 UI + PICO 冰青蓝高亮与实时状态胶囊；「统计」页内置 4 项核心实时指标卡片；电脑端与头显端 VR 菜单/性能浮窗全简体中文；完整适配 PICO 无环手柄与眼动追踪（`EYE_TRACKING`）。 |
 
 ### 端到端数据链路
 
 ```mermaid
 flowchart LR
     subgraph PC["🖥️ Windows PC (AMD / NVIDIA / Intel)"]
-        A[SteamVR 渲染帧] --> B[D3D11 PDF2 Atlas<br/>3×R8 YCbCr 4:4:4] --> C[PyroWave Vulkan 快速编码<br/>Timeline 重叠 + 死区跳过 + 原子直出]
+        A[PPXR OpenXR 免 SteamVR / SteamVR 渲染帧] --> B[D3D11 PDF2 Atlas<br/>3×R8 YCbCr 4:4:4] --> C[PyroWave Vulkan 快速编码<br/>Timeline 重叠 + 死区跳过 + 原子直出]
     end
     subgraph Link["📡 私有局域网 (Wi-Fi 6E / Wi-Fi 7)"]
         D[PWS2 UDP 整帧 pacing<br/>100–4000 Mbps]
@@ -55,7 +57,7 @@ flowchart LR
 
 | 文件 | 说明 |
 | --- | --- |
-| 🖥️ [**PICO-PyroWave-Windows.zip**](https://github.com/wliked69/PICO-PyroWave/releases/latest/download/PICO-PyroWave-Windows.zip) | Windows 服务端控制台（`ALVR Dashboard.exe`）、SteamVR 驱动与 PyroWave 编码库 |
+| 🖥️ [**PICO-PyroWave-Windows.zip**](https://github.com/wliked69/PICO-PyroWave/releases/latest/download/PICO-PyroWave-Windows.zip) | Windows 服务端控制台（`ALVR Dashboard.exe`）、独立 OpenXR 运行时（`ppxr_openxr.json`）、SteamVR 驱动与 PyroWave 编码库 |
 | 🥽 [**PICO-PyroWave.apk**](https://github.com/wliked69/PICO-PyroWave/releases/latest/download/PICO-PyroWave.apk) | PICO Space Pro 头显端（`io.github.jms1717.p4pw`，`arm64-v8a`，16 KiB 页对齐） |
 | 🔐 [**SHA256SUMS.txt**](https://github.com/wliked69/PICO-PyroWave/releases/latest/download/SHA256SUMS.txt) | 发行包 SHA-256 校验值 |
 | 📄 [**PROVENANCE.json**](https://github.com/wliked69/PICO-PyroWave/releases/latest/download/PROVENANCE.json) | 对应源码 commit、工具链与 `.so` 16 KiB 对齐记录 |
@@ -120,15 +122,22 @@ Windows 端控制台已移除全部非 PICO Space Pro 的串流选项与有线�
 
 ### 环境要求
 - **头显**：PICO Space Pro（PICO OS 6），无需 Root。
-- **电脑**：Windows 10/11，支持 D3D11–Vulkan 互操作的独立显卡（AMD / NVIDIA / Intel 均可，SteamVR 与编码器需在同一张显卡上），已安装 SteamVR。
+- **电脑**：Windows 10/11，支持 D3D11–Vulkan 互操作的独立显卡（AMD / NVIDIA / Intel 均可）；游玩 OpenXR 游戏可直接启用内置 **PPXR（免 SteamVR）**，游玩 OpenVR 游戏需安装 SteamVR。
 - **网络**：建议电脑使用 2.5 Gbps / 千兆有线连接路由器，头显连接近距离 **Wi-Fi 7（6 GHz 320 MHz）** 或 **Wi-Fi 6E（6 GHz）** 私有局域网。
 
 ### 安装与连接步骤
 1. **关闭 SteamVR**，将 `PICO-PyroWave-Windows.zip` 解压到独立目录（不要覆盖旧版目录以便回退）。
-2. 运行目录中的 **`ALVR Dashboard.exe`**，进入 **安装** 页点击 **注册 ALVR 驱动**（如有冲突的旧 ALVR 驱动请先移除）。
+2. 运行目录中的 **`ALVR Dashboard.exe`**：
+   - **免 SteamVR 玩 OpenXR 游戏（实验性直连）**：在 **设备** 或 **安装** 页点击 **启用 PPXR（免 SteamVR）**（确认 UAC 授权后系统自动备份原 OpenXR 运行时），之后直接启动原生 OpenXR 游戏即可直连串流。
+     > [!WARNING]
+     > **PPXR OpenXR 兼容性提示**：
+     > 1. 仅适用于**原生 OpenXR 游戏**；基于旧版 OpenVR / SteamVR API 的游戏仍需启动 SteamVR。
+     > 2. 部分强依赖 SteamVR / Meta 专有 OpenXR 扩展、特殊多通道提交或严格反作弊校验的游戏，可能出现无法启动、画面异常、闪退或手柄按键映射不完整等兼容问题。
+     > 3. 遇到任何不兼容均可随时在控制台一键点击 **「切回 SteamVR OpenXR」** 或 **「恢复备份运行时」** 无损还原（绝不改动 `steamvr.vrsettings`）。
+   - **兼容 SteamVR / OpenVR 游戏**：进入 **安装** 页点击 **注册 ALVR 驱动**（如有冲突的旧 ALVR 驱动请先移除）。
 3. 通过 ADB 或头显文件管理器安装 **`PICO-PyroWave.apk`**（包名 `io.github.jms1717.p4pw`）。
-4. 在头显中打开 **PICO PyroWave**，首次启动请授予 **眼动追踪** 权限；在电脑端控制台 **设备** 页面点击 **信任** 头显。
-5. 在控制台 **设置 → 预设 → 串流预设** 中按网络带宽选择预设（有 6 GHz 高带宽推荐直接选 **PICO 5K 双层注视点渲染** 并按路由带宽调高固定码率；Wi-Fi 6 可从 `PICO 4K DFE` 或 `DFE 650/800` 起步）。
+4. 在头显中打开 **PICO PyroWave**（待机时以真实环境透视大厅 + 毛玻璃卡片呈现），首次启动请授予 **眼动追踪** 权限；在电脑端控制台 **设备** 页面点击 **信任设备**。
+5. 在控制台 **设置 → 预设 → 串流预设** 中按网络带宽选择预设（默认已配置为 **PICO Space Pro 5.6K 双层注视点 (1300 Mbps 4:4:4)** + **4K 游戏渲染分辨率**，Wi-Fi 7 高带宽可将码率进一步上调至 2200 Mbps）。
 6. **头显内快捷操作**：
    - **同时轻按左右摇杆**：切换性能浮窗（精简 → 完整 → 隐藏）。
    - **同时长按左右摇杆约 0.7 秒**：打开头显内设置菜单，可直接切换预设、双层注视点开关、刷新率、码率、分辨率与浮窗模式。
@@ -150,6 +159,7 @@ Windows 端控制台已移除全部非 PICO Space Pro 的串流选项与有线�
 | **显卡跑不动 5.6K 渲染** | 在控制台将 **游戏渲染分辨率** 调至 `4K (3840×3840)` 或 `3K`，同时可保留双层注视点串流以保持清晰锐度。 |
 | **眼动注视点未随视线移动** | 确认头显已授予 `com.picovr.permission.EYE_TRACKING` 权限，且电脑与头显位于同一私有局域网内。 |
 | **覆盖安装 APK 失败** | 仅同一签名证书构建的 APK 可直接覆盖安装；请核对 `APK-CERTIFICATE.txt` 中的 SHA-256 指纹，或先备份设置后卸载重装。 |
+| **启用 PPXR 后个别游戏闪退、黑屏或按键异常** | PPXR 为实验性独立 OpenXR 运行时，部分依赖 SteamVR / Meta 专有扩展、OpenVR 接口或严格反作弊的游戏可能不兼容；请在控制台 **设备 / 安装** 页一键点击 **切回 SteamVR OpenXR** 或 **恢复备份运行时** 后改用 SteamVR 启动该游戏。 |
 | **切回其他串流软件** | 关闭 SteamVR，在 SteamVR **管理加载项** 中停用 ALVR 即可，不会修改 `steamvr.vrsettings` 以外的其他串流驱动。 |
 
 ---
