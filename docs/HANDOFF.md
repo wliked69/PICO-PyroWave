@@ -3,6 +3,18 @@
 Prepared October 4, 2026, with dated updates below. Read [AGENTS.md](../AGENTS.md) first.
 Machine-specific state, raw captures, signing material and rollback snapshots stay outside this repo.
 
+## December 27, 2026 — Remove Root low-latency option (pure non-root PICO product)
+
+* Replaced `pico-root-low-latency-alvr.patch` with `pico-pws2-pool-phase-alvr.patch`,
+  completely removing the `pico_root_low_latency` Dashboard/VR toggle, `pico_root_boost.rs`,
+  `pico_root_helper.sh` (`su`/KernelSU helper), and `tests/test_pico_root_low_latency.py`.
+* Preserved all non-root optimizations from that layer: O(1) `packet_plan_fast_off`,
+  4-slot `FramePool` in `FrameAssemblerV2`, non-root PDF2 phase-lock foundation, and
+  thread naming (`pyrowave_decode` / `pws2-udp-rx`).
+* Added backwards-compatible cleanup in `deserialize_session_settings` so existing
+  `session.json` files containing a legacy `pico_root_low_latency` key load cleanly
+  without error, and kept `decode_real_time_config` tolerant of legacy 2-field packets.
+
 ## December 27, 2026 — Cross-GPU PC PDF2 fast encode and timeline interop, based on 453dacfcf299
 
 Only the `P4PW_PICO=1` recipe applies `pico-pc-encode-fast-alvr.patch` and

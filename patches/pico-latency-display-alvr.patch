@@ -1,8 +1,8 @@
 diff --git a/alvr/client_openxr/src/performance.rs b/alvr/client_openxr/src/performance.rs
-index 93fba75..17ee59e 100644
+index 40c9e0c..c9a6936 100644
 --- a/alvr/client_openxr/src/performance.rs
 +++ b/alvr/client_openxr/src/performance.rs
-@@ -651,6 +651,7 @@ impl PerformanceOverlay {
+@@ -637,6 +637,7 @@ impl PerformanceOverlay {
              }];
          };
          let refresh = self.refresh_hz();
@@ -10,7 +10,7 @@ index 93fba75..17ee59e 100644
          let mut tiles = vec![
              Tile {
                  label: ui("Fresh", "帧率").into(),
-@@ -660,9 +661,9 @@ impl PerformanceOverlay {
+@@ -646,9 +647,9 @@ impl PerformanceOverlay {
              },
              Tile {
                  label: ui("Latency", "延迟").into(),
@@ -22,7 +22,7 @@ index 93fba75..17ee59e 100644
              },
          ];
          if let Some(decode) = gpu_decode_ms(s) {
-@@ -703,6 +704,7 @@ impl PerformanceOverlay {
+@@ -689,6 +690,7 @@ impl PerformanceOverlay {
              };
          };
          let decode = gpu_decode_ms(s);
@@ -30,7 +30,7 @@ index 93fba75..17ee59e 100644
          let mut tiles = vec![
              Tile {
                  label: ui("Fresh FPS", "实际帧率").into(),
-@@ -712,9 +714,9 @@ impl PerformanceOverlay {
+@@ -698,9 +700,9 @@ impl PerformanceOverlay {
              },
              Tile {
                  label: ui("Latency*", "延迟*").into(),
@@ -42,7 +42,7 @@ index 93fba75..17ee59e 100644
              },
          ];
          tiles.push(match decode {
-@@ -752,8 +754,8 @@ impl PerformanceOverlay {
+@@ -738,8 +740,8 @@ impl PerformanceOverlay {
                  pair(s.decoder_ms, s.queue_ms),
              ),
              (
@@ -53,7 +53,7 @@ index 93fba75..17ee59e 100644
              ),
              (
                  ui("Lost packets", "累计丢包").into(),
-@@ -908,6 +910,28 @@ mod gaze_overlay_tests {
+@@ -894,6 +896,28 @@ mod gaze_overlay_tests {
              assert_eq!(gaze_label(state), (ui("Center", "居中"), Tone::Neutral));
          }
      }
@@ -82,7 +82,7 @@ index 93fba75..17ee59e 100644
  }
  
  // Translate only at the receiving UI boundary. Acknowledgements on the wire are unchanged.
-@@ -1029,6 +1053,17 @@ fn mean(values: &[f32]) -> Option<f32> {
+@@ -1013,6 +1037,17 @@ fn mean(values: &[f32]) -> Option<f32> {
      (!values.is_empty()).then(|| values.iter().sum::<f32>() / values.len() as f32)
  }
  

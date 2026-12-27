@@ -1,5 +1,5 @@
 diff --git a/alvr/client_core/src/phase_lock.rs b/alvr/client_core/src/phase_lock.rs
-index 31ffdf19c62eeea81e4a02cfe7e8d44be5475b4d..24e596b119ab4a1a92d56d7858b4644bee0b4918 100644
+index e88f4da..24e596b 100644
 --- a/alvr/client_core/src/phase_lock.rs
 +++ b/alvr/client_core/src/phase_lock.rs
 @@ -1,5 +1,5 @@
@@ -9,7 +9,7 @@ index 31ffdf19c62eeea81e4a02cfe7e8d44be5475b4d..24e596b119ab4a1a92d56d7858b4644b
  //! Changes reset the sample window. Repeated unchanged live updates do not.
  //! The render loop stores when `xrWaitFrame` returned; the decoder measures each publication
  //! against it. Every `WINDOW` publications the median offset, minus the target, becomes the phase
-@@ -26,18 +26,16 @@ static SAMPLES: Mutex<Vec<i64>> = Mutex::new(Vec::new());
+@@ -26,13 +26,16 @@ static SAMPLES: Mutex<Vec<i64>> = Mutex::new(Vec::new());
  static ERROR_US: AtomicI64 = AtomicI64::new(i64::MIN);
  
  pub fn pdf2_target(requested: i64, wait_us: u64) -> i64 {
@@ -21,21 +21,15 @@ index 31ffdf19c62eeea81e4a02cfe7e8d44be5475b4d..24e596b119ab4a1a92d56d7858b4644b
      requested.clamp(-2000, latest)
  }
  
--pub fn pdf2_settings(root: bool, enable: &str, target: &str, wait_us: u64) -> (bool, i64) {
--    let on = match enable.trim() {
--        "0" => false,
--        "1" => true,
--        _ => root,
--    };
--    let desired = target.trim().parse().unwrap_or(if root { 1500 } else { -1500 });
--    (on, pdf2_target(desired, wait_us))
-+pub fn pdf2_settings(enable: &str, target: &str, wait_us: u64) -> (bool, i64) {
+ pub fn pdf2_settings(enable: &str, target: &str, wait_us: u64) -> (bool, i64) {
+-    let desired = target.trim().parse().unwrap_or(-1500);
+-    (enable.trim() == "1", pdf2_target(desired, wait_us))
 +    let desired = target.trim().parse().unwrap_or(-500);
 +    (enable.trim() != "0", pdf2_target(desired, wait_us))
  }
  
  /// A new stream or a live change. Positive targets land after xrWaitFrame returns.
-@@ -154,7 +152,7 @@ pub fn offset_us(now_ns: u64, wake_ns: u64, period_ns: u64) -> Option<i64> {
+@@ -149,7 +152,7 @@ pub fn offset_us(now_ns: u64, wake_ns: u64, period_ns: u64) -> Option<i64> {
      Some(signed / 1000)
  }
  
@@ -44,18 +38,14 @@ index 31ffdf19c62eeea81e4a02cfe7e8d44be5475b4d..24e596b119ab4a1a92d56d7858b4644b
  // not a window composed of isolated publications during transport losses.
  #[derive(Default)]
  struct InsetWindow {
-@@ -292,14 +290,18 @@ mod tests {
+@@ -287,13 +290,18 @@ mod tests {
      #[test]
      fn pdf2_controls_respect_override_and_the_real_wait_budget() {
          use super::pdf2_settings as settings;
--        assert_eq!(settings(false, "", "", 4000), (false, -1500));
--        assert_eq!(settings(false, "1", "", 4000), (true, -1500));
--        assert_eq!(settings(true, "", "", 4000), (true, 1500));
--        assert_eq!(settings(true, "0", "", 4000), (false, 1500));
--        assert_eq!(settings(true, "1", "3000", 4000), (true, 2500));
--        assert_eq!(settings(false, "1", "9000", 4500), (true, 3000));
--        assert_eq!(settings(true, "", "-9999", 6000), (true, -2000));
--        assert_eq!(settings(true, "", "", 0), (true, -1000));
+-        assert_eq!(settings("", "", 4000), (false, -1500));
+-        assert_eq!(settings("1", "", 4000), (true, -1500));
+-        assert_eq!(settings("0", "1500", 4000), (false, 1500));
+-        assert_eq!(settings("1", "3000", 4000), (true, 2500));
 +        assert_eq!(settings("", "", 4000), (true, -500));
 +        assert_eq!(settings("1", "bad", 4000), (true, -500));
 +        assert_eq!(settings("0", "", 4000), (false, -500));
@@ -64,7 +54,9 @@ index 31ffdf19c62eeea81e4a02cfe7e8d44be5475b4d..24e596b119ab4a1a92d56d7858b4644b
 +        assert_eq!(settings("", "0", 4000), (true, 0));
 +        assert_eq!(settings("", "+1500", 4000), (true, 1500));
 +        assert_eq!(settings("", "+3000", 4000), (true, 3000));
-+        assert_eq!(settings("1", "9000", 4500), (true, 3000));
+         assert_eq!(settings("1", "9000", 4500), (true, 3000));
+-        assert_eq!(settings("1", "-9999", 6000), (true, -2000));
+-        assert_eq!(settings("1", "", 0), (true, -1000));
 +        assert_eq!(settings("", "-9999", 6000), (true, -2000));
 +        assert_eq!(settings("", "2000", 3000), (true, 1500));
 +        assert_eq!(settings("", "", 0), (true, -1000));
@@ -72,7 +64,7 @@ index 31ffdf19c62eeea81e4a02cfe7e8d44be5475b4d..24e596b119ab4a1a92d56d7858b4644b
  
      #[test]
 diff --git a/alvr/client_core/src/video_decoder/mod.rs b/alvr/client_core/src/video_decoder/mod.rs
-index e0ba69d0ad2648c5bf19b284cc1ba2000bfcf5b8..a37830491e597dc102165c53e442900c5348315a 100644
+index e0ba69d..a378304 100644
 --- a/alvr/client_core/src/video_decoder/mod.rs
 +++ b/alvr/client_core/src/video_decoder/mod.rs
 @@ -513,6 +513,12 @@ pub fn direct_eye_copy_enabled(property: &str) -> bool {
@@ -102,7 +94,7 @@ index e0ba69d0ad2648c5bf19b284cc1ba2000bfcf5b8..a37830491e597dc102165c53e442900c
          assert!(!async_eye_copy_enabled("0", true));
          assert!(!async_eye_copy_enabled("", false));
 diff --git a/alvr/client_core/src/video_decoder/pyrowave.rs b/alvr/client_core/src/video_decoder/pyrowave.rs
-index be4cfff99f83f726166a43ee9a909a30381cb767..6336ff8151bfdad2a016aff632c7281477360898 100644
+index be4cfff..6336ff8 100644
 --- a/alvr/client_core/src/video_decoder/pyrowave.rs
 +++ b/alvr/client_core/src/video_decoder/pyrowave.rs
 @@ -67,6 +67,7 @@ extern "C" {
@@ -208,22 +200,8 @@ index be4cfff99f83f726166a43ee9a909a30381cb767..6336ff8151bfdad2a016aff632c72814
                      crate::phase_lock::on_publish();
                      report_frame_decoded(Ok(timestamp));
                  }
-diff --git a/alvr/client_openxr/src/stream.rs b/alvr/client_openxr/src/stream.rs
-index 404e52fbc81c419925fd8d18c20d0a855cbe1458..7b6e7b79a7480dd3009961e11c826d3e279051b2 100644
---- a/alvr/client_openxr/src/stream.rs
-+++ b/alvr/client_openxr/src/stream.rs
-@@ -736,8 +736,7 @@ impl StreamContext {
-         let enable = system_property("debug.q3pw.phase_lock");
-         let target = system_property("debug.q3pw.phase_target_us");
-         let settings = if pdf2 {
--            // Only arm automatic correction once the worker confirms root.
--            phase_lock::pdf2_settings(self.root_boost.active(), &enable, &target, wait_us)
-+            phase_lock::pdf2_settings(&enable, &target, wait_us)
-         } else {
-             (self.platform == Platform::Quest3 && enable == "1", target.parse().unwrap_or(-1500))
-         };
 diff --git a/alvr/graphics/resources/direct_eye_fragment.glsl b/alvr/graphics/resources/direct_eye_fragment.glsl
-index 4266fe38a17b3f9b698db2e9b138f8ec24b8cc6f..8fd87496e127c6411dc2bf02d4ecd0ea1671d563 100644
+index 4266fe3..8fd8749 100644
 --- a/alvr/graphics/resources/direct_eye_fragment.glsl
 +++ b/alvr/graphics/resources/direct_eye_fragment.glsl
 @@ -2,9 +2,17 @@
@@ -259,7 +237,7 @@ index 4266fe38a17b3f9b698db2e9b138f8ec24b8cc6f..8fd87496e127c6411dc2bf02d4ecd0ea
      vec3 color = p4pw_atlas_sample(p4pw_tile.xy + p);
  #else
 diff --git a/alvr/graphics/src/direct_eye.rs b/alvr/graphics/src/direct_eye.rs
-index e3c82df79b0a12b471928bb275c0a26be5af7042..eb4fec5f8c170f35d14b49352b1cf62f7ec88e3d 100644
+index e3c82df..eb4fec5 100644
 --- a/alvr/graphics/src/direct_eye.rs
 +++ b/alvr/graphics/src/direct_eye.rs
 @@ -321,7 +321,7 @@ impl DirectEyeGrid {
@@ -326,7 +304,7 @@ index e3c82df79b0a12b471928bb275c0a26be5af7042..eb4fec5f8c170f35d14b49352b1cf62f
                      gl.uniform_2_f32(Some(&location("ffe_view_ratio")?), values[0], values[1]);
                      gl.uniform_2_f32(Some(&location("ffe_edge_ratio")?), values[2], values[3]);
 diff --git a/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.cpp b/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.cpp
-index a8a6973ee617f9b98e054b32cb5fa4df3de0f6d4..69a20be66a019deff9571d6b63da3e5735567f41 100644
+index a8a6973..8b9aeb4 100644
 --- a/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.cpp
 +++ b/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.cpp
 @@ -122,8 +122,7 @@ void VideoEncoderPyroWave::Initialize() {
@@ -487,7 +465,7 @@ index a8a6973ee617f9b98e054b32cb5fa4df3de0f6d4..69a20be66a019deff9571d6b63da3e57
      // packet_boundary is advisory: a single PyroWave block may exceed it. Produce a
      // complete codec frame first; transport fragmentation must be independent of blocks.
 diff --git a/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.h b/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.h
-index 0426ff26839cdd11b80e4e760a3b0ff2335d2ff3..9fd5229c0d37d07d12737e458f665b9605b56ac3 100644
+index 0426ff2..9fd5229 100644
 --- a/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.h
 +++ b/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.h
 @@ -59,6 +59,8 @@ private:
