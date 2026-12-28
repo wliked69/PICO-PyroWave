@@ -67,28 +67,59 @@ def test_ppxr_exports_openxr_loader_interface_and_manifest():
 
 def test_modern_dark_ui_and_openxr_switcher():
     theme = postimage(PATCH_UI, "alvr/gui_common/src/theme.rs")
-    for symbol in ("pub fn card_frame()", "pub fn subcard_frame()", "pub fn status_pill(", "pub fn primary_button("):
-        assert symbol in theme
+    for symbol in (
+        "pub fn card_frame()",
+        "pub fn subcard_frame()",
+        "pub fn selectable_card_frame(",
+        "pub fn status_pill(",
+        "pub fn segmented_tab(",
+        "pub fn primary_button(",
+        "pub fn kpi_card(",
+        "pub fn draw_nav_icon(",
+        "pub fn draw_brand_mark(",
+        "ThemePreference::Dark",
+        "set_style_of(egui::Theme::Light",
+        "ViewportCommand::SetTheme(egui::SystemTheme::Dark)",
+    ):
+        assert symbol in theme, f"missing {symbol} in theme.rs"
 
     openxr_mgr = postimage(PATCH_UI, "alvr/dashboard/src/openxr_runtime.rs")
-    assert "SOFTWARE\\\\Khronos\\\\OpenXR\\\\1" in openxr_mgr
-    assert "ActiveRuntime" in openxr_mgr
-    assert "previous_openxr_runtime.txt" in openxr_mgr
-    assert "activate_ppxr" in openxr_mgr
-    assert "restore_previous" in openxr_mgr
-    assert "activate_steamvr" in openxr_mgr
+    for symbol in (
+        "SOFTWARE\\\\Khronos\\\\OpenXR\\\\1",
+        "ActiveRuntime",
+        "previous_openxr_runtime.txt",
+        "openvrpaths.vrpath",
+        "libraryfolders.vdf",
+        "ShellExecuteExW",
+        "CoInitializeEx",
+        "WaitForSingleObject",
+        "request_activate_ppxr",
+        "request_restore_previous",
+        "request_activate_steamvr",
+        "ui_snapshot",
+    ):
+        assert symbol in openxr_mgr, f"missing {symbol} in openxr_runtime.rs"
     assert "steamvr.vrsettings" not in openxr_mgr
 
+    runtime_ui = postimage(PATCH_UI, "alvr/dashboard/src/dashboard/components/runtime.rs")
+    for required in (
+        "SteamVR OpenXR",
+        "默认推荐",
+        "PPXR 独立 OpenXR",
+        "实验性",
+        "切回 SteamVR（默认）",
+        "切换至 PPXR（免 SteamVR）",
+        "PPXR 兼容性提示",
+        "反作弊",
+        "steamvr.vrsettings",
+    ):
+        assert required in runtime_ui, f"missing {required} in runtime.rs"
+
     devices = postimage(PATCH_UI, "alvr/dashboard/src/dashboard/components/devices.rs")
-    assert "独立 OpenXR 运行时 (PPXR)" in devices
-    assert "启用 PPXR（免 SteamVR）" in devices
-    assert "切回 SteamVR OpenXR" in devices
-    assert "兼容性提示" in devices
-    assert "反作弊" in devices
+    assert "runtime::panel(" in devices
 
     installation = postimage(PATCH_UI, "alvr/dashboard/src/dashboard/components/installation.rs")
-    assert "兼容性提示" in installation
-    assert "steamvr.vrsettings" in installation
+    assert "runtime::panel(" in installation
 
     about = postimage(PATCH_UI, "alvr/dashboard/src/dashboard/components/about.rs")
     assert "https://github.com/wliked69/PICO-PyroWave" in about
