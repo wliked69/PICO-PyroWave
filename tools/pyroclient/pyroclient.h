@@ -83,6 +83,61 @@ int pyroclient_push_pdf2_indexed(pyroclient *c, const void *data, size_t size,
 int pyroclient_vk_present_capabilities(pyroclient *c, uint32_t *out_queue_family,
                                        uint32_t *out_present_layout);
 
+// Same-device native Vulkan PDF2 decode + composite engine (borrowed VkDevice, zero AHB/GLES).
+// Caller owns the VkInstance/VkDevice lifetime; pyroclient_destroy waits on its own queue work
+// and destroys only pyroclient-owned objects, never the borrowed VkDevice or VkInstance.
+typedef struct pyroclient_vk_present_create_info {
+    uint32_t struct_size;
+    uint32_t width;
+    uint32_t height;
+    int chroma444;
+    int full_range;
+    uint32_t ring_size;
+    int wavelet;
+    int decode_path;
+    void *vk_get_instance_proc_addr; // PFN_vkGetInstanceProcAddr
+    void *vk_instance;               // VkInstance
+    void *vk_physical_device;        // VkPhysicalDevice
+    void *vk_device;                 // VkDevice
+    uint32_t queue_family_index;
+    uint32_t queue_index;
+    void *vk_queue;                  // VkQueue (must support graphics + compute)
+    uint32_t swapchain_vk_format;    // VkFormat of OpenXR swapchain (e.g. R8G8B8A8_SRGB=43 or UNORM=37)
+    const char *const *instance_extensions;
+    uint32_t instance_extension_count;
+    const char *const *device_extensions;
+    uint32_t device_extension_count;
+    uint32_t api_version;            // e.g. VK_API_VERSION_1_3
+} pyroclient_vk_present_create_info;
+
+typedef struct pyroclient_vk_slot_handle {
+    uint32_t slot_index;
+    uint64_t generation;
+    uint64_t vk_image;
+    uint32_t width;
+    uint32_t height;
+} pyroclient_vk_slot_handle;
+
+typedef struct pyroclient_vk_composite_pass {
+    uint64_t target_vk_image;     // OpenXR swapchain VkImage
+    uint32_t target_width;
+    uint32_t target_height;
+    uint32_t target_vk_format;    // 0 uses create_info.swapchain_vk_format
+    int32_t tile_x;               // Atlas pixel origin X
+    int32_t tile_y;               // Atlas pixel origin Y
+    int32_t tile_w;               // Atlas tile width (1536 or 2304)
+    int32_t tile_h;               // Atlas tile height (1536 or 2304)
+    float feather_px;             // 0.0 for background, 64.0 for inset
+    int target_initial_layout;    // VkImageLayout before pass (0 / UNDEFINED or COLOR_ATTACHMENT_OPTIMAL)
+} pyroclient_vk_composite_pass;
+
+pyroclient *pyroclient_create_vk_present(const pyroclient_vk_present_create_info *info);
+int pyroclient_vk_decode_slot(pyroclient *c, uint32_t protected_slot_a, uint32_t protected_slot_b,
+                              pyroclient_vk_slot_handle *out_slot, pyroclient_frame_info *info);
+int pyroclient_vk_composite_pdf2(pyroclient *c, uint32_t slot_index, uint64_t generation,
+                                 const pyroclient_vk_composite_pass *passes, uint32_t pass_count,
+                                 double *out_composite_ms);
+
 // Whether a decode would produce a complete frame (allow_partial=0) or any frame at all (1).
 int pyroclient_is_ready(pyroclient *c, int allow_partial);
 

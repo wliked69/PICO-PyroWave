@@ -15,7 +15,9 @@ def main():
                                     ('convert.frag', 'convert_frag_spv.h', 'CONVERT_FRAG_SPV', []),
                                     ('ycbcr_to_rgba.comp', 'ycbcr_to_rgba_spv.h', 'YCBCR_TO_RGBA_SPV', []),
                                     ('fuse_color.frag', 'fuse_color_frag_spv.h', 'FUSE_COLOR_FRAG_SPV', ['-DFP16=0']),
-                                    ('fuse_color.frag', 'fuse_color_fp16_frag_spv.h', 'FUSE_COLOR_FP16_FRAG_SPV', ['-DFP16=1'])]:
+                                    ('fuse_color.frag', 'fuse_color_fp16_frag_spv.h', 'FUSE_COLOR_FP16_FRAG_SPV', ['-DFP16=1']),
+                                    ('vk_atlas_present.vert', 'vk_atlas_present_vert_spv.h', 'VK_ATLAS_PRESENT_VERT_SPV', []),
+                                    ('vk_atlas_present.frag', 'vk_atlas_present_frag_spv.h', 'VK_ATLAS_PRESENT_FRAG_SPV', [])]:
         if args.only and header not in args.only:
             continue
         with tempfile.TemporaryDirectory() as tmp:

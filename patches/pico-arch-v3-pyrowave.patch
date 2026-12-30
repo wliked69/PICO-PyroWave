@@ -1,0 +1,380 @@
+diff --git a/pyrowave-shared.def b/pyrowave-shared.def
+index c703173..149bcf7 100644
+--- a/pyrowave-shared.def
++++ b/pyrowave-shared.def
+@@ -32,6 +32,8 @@ EXPORTS
+ 	pyrowave_encoder_encode_gpu_pdf2
+ 	pyrowave_encoder_encode_gpu_dense
+ 	pyrowave_encoder_get_pdf2_frame
++	pyrowave_encoder_acquire_pdf2_lease
++	pyrowave_encoder_release_pdf2_lease
+ 	pyrowave_encoder_encode_cpu_synchronous
+ 	pyrowave_encoder_compute_num_packets
+ 	pyrowave_encoder_get_gpu_encode_ms
+diff --git a/pyrowave.h b/pyrowave.h
+index d3894aa..1746051 100644
+--- a/pyrowave.h
++++ b/pyrowave.h
+@@ -509,6 +509,29 @@ pyrowave_encoder_encode_gpu_dense(pyrowave_encoder encoder, const pyrowave_gpu_s
+ PYROWAVE_PUBLIC_API pyrowave_result
+ pyrowave_encoder_get_pdf2_frame(pyrowave_encoder encoder, const void **data, size_t *size);
+ 
++// Zero-copy host-buffer lease for dense/PDF2 frames.
++// Layout of `data`: [0..48) caller FrameMeta prefix (bytes [44..48) patched with LE uint32 codec_bytes),
++// [48..48 + codec_bytes) PyroWave sequence header + bitstream.
++// At most one of the two host slots may be leased out concurrently so the next encode always has
++// a free slot without blocking; returns PYROWAVE_TIMEOUT when the other slot is still leased out.
++#define PYROWAVE_PDF2_LEASE_PREFIX_BYTES 48u
++
++typedef struct pyrowave_pdf2_lease
++{
++	const void *data;
++	size_t size;
++	size_t codec_bytes;
++	uint64_t token;
++} pyrowave_pdf2_lease;
++
++PYROWAVE_PUBLIC_API pyrowave_result
++pyrowave_encoder_acquire_pdf2_lease(pyrowave_encoder encoder, const uint8_t prefix48[48],
++                                    pyrowave_pdf2_lease *out_lease);
++
++// Thread-safe: may be called from the network sender thread while the encoder encodes into the other slot.
++PYROWAVE_PUBLIC_API void
++pyrowave_encoder_release_pdf2_lease(pyrowave_encoder encoder, uint64_t token);
++
+ PYROWAVE_PUBLIC_API pyrowave_result
+ pyrowave_encoder_encode_gpu_roi_v1(pyrowave_encoder encoder, const pyrowave_gpu_sync_operation *acquire,
+     const pyrowave_gpu_sync_operation *release, const pyrowave_gpu_buffers *buffers,
+diff --git a/pyrowave_c.cpp b/pyrowave_c.cpp
+index 0369e6b..99bc997 100644
+--- a/pyrowave_c.cpp
++++ b/pyrowave_c.cpp
+@@ -6,7 +6,11 @@
+ #include "image.hpp"
+ #include "buffer.hpp"
+ #include "pyrowave.h"
++#include <chrono>
+ #include <cmath>
++#include <condition_variable>
++#include <memory>
++#include <mutex>
+ #include "pyrowave_decoder.hpp"
+ #include "pyrowave_encoder.hpp"
+ #include "pyrowave_common.hpp"
+@@ -312,7 +316,7 @@ pyrowave_result pyrowave_create_device(const pyrowave_device_create_info *info,
+ 	instance.info = info;
+ 	device.info = info;
+ 
+-	auto dev = new pyrowave_device_opaque;
++	auto dev = std::make_unique<pyrowave_device_opaque>();
+ 	dev->context.set_instance_factory(&instance);
+ 	dev->context.set_device_factory(&device);
+ 
+@@ -337,7 +341,7 @@ pyrowave_result pyrowave_create_device(const pyrowave_device_create_info *info,
+ 				cb(userdata);
+ 		});
+ 
+-	*out_device = dev;
++	*out_device = dev.release();
+ 	return PYROWAVE_SUCCESS;
+ }
+ 
+@@ -921,6 +925,15 @@ struct WrappedViewBuffers : ViewBuffers
+ 	bool wrap(Device *device, const pyrowave_gpu_buffers *buffers, VkImageUsageFlags usage);
+ };
+ 
++static constexpr size_t DENSE_PREFIX_BYTES = PYROWAVE_PDF2_LEASE_PREFIX_BYTES;
++
++struct DenseHostSlot
++{
++	BufferHandle host;
++	VkDeviceSize codec_capacity = 0;
++	uint64_t lease_token = 0; // guarded by dense_lease_mutex; 0 = free
++};
++
+ struct pyrowave_encoder_opaque
+ {
+ 	Device *device = nullptr;
+@@ -931,19 +944,25 @@ struct pyrowave_encoder_opaque
+ 	BufferHandle queued_bitstream;
+ 	BufferHandle pdf2_frame;
+ 	// Reusable dense-frame staging/device buffers avoid 90 Hz per-frame Vulkan
+-	// allocation and free churn (~5.2 MB/frame). Always fence-drained before reuse.
++	// allocation and free churn (~5.2 MB/frame). Double host slots allow zero-copy
++	// read-only lease of the previous frame by the network thread while encoding the next.
+ 	BufferHandle dense_meta_gpu;
+ 	BufferHandle dense_bitstream_gpu;
+-	BufferHandle dense_frame_host;
+-	VkDeviceSize dense_capacity = 0;
++	VkDeviceSize dense_gpu_capacity = 0;
++	DenseHostSlot dense_slots[2];
++	int dense_active_slot = -1;
++	int dense_last_slot = 1;
++	std::mutex dense_lease_mutex;
++	std::condition_variable dense_lease_cv;
++	uint64_t dense_next_token = 1;
+ 	size_t dense_target_size = 0;
+-	bool dense_host_mapped = false;
++	bool dense_finalized = false;
+ 	// Cached external-plane Vulkan views for dense_frame paths (fixed imported 3xR8 planes).
+ 	WrappedViewBuffers cached_views;
+ 	pyrowave_image_view cached_planes[3] = {};
+ 	VkImageUsageFlags cached_usage = 0;
+ 	bool has_cached_views = false;
+-	const uint8_t *pdf2_view = nullptr;
++	uint8_t *pdf2_base = nullptr;
+ 	size_t pdf2_bytes = 0;
+ 	bool cdf53 = false;
+ 	QueryPoolHandle encode_begin, encode_end;
+@@ -1080,14 +1099,12 @@ static pyrowave_result submit_encode(pyrowave_encoder encoder, const pyrowave_gp
+     const pyrowave_gpu_sync_operation *release, const pyrowave_gpu_buffers *buffers,
+     const pyrowave_rate_control *rate_control, const pyrowave_frame_roi_v1 *roi, bool dense_frame, bool skip_gutters)
+ {
+-	if (encoder->dense_host_mapped && encoder->dense_frame_host)
+-	{
+-		encoder->device->unmap_host_buffer(*encoder->dense_frame_host, MEMORY_ACCESS_READ_BIT);
+-		encoder->dense_host_mapped = false;
+-	}
+ 	encoder->pdf2_frame.reset();
+-	encoder->pdf2_view = nullptr;
++	encoder->pdf2_base = nullptr;
++	encoder->pdf2_bytes = 0;
+ 	encoder->dense_target_size = 0;
++	encoder->dense_finalized = false;
++	encoder->dense_active_slot = -1;
+     if (roi) {
+         if (roi->struct_size != sizeof(*roi) || roi->version != 1 || !roi->geometry_id || !roi->frame_seq ||
+             roi->max_level != 0 || encoder->chroma != ChromaSubsampling::Chroma444 ||
+@@ -1125,6 +1142,7 @@ static pyrowave_result submit_encode(pyrowave_encoder encoder, const pyrowave_gp
+ 
+ 	BufferHandle queued_meta_gpu;
+ 	BufferHandle queued_bitstream_gpu;
++	int chosen_slot = -1;
+ 
+ 	if (dense_frame)
+ 	{
+@@ -1139,24 +1157,41 @@ static pyrowave_result submit_encode(pyrowave_encoder encoder, const pyrowave_gp
+ 			if (!encoder->dense_meta_gpu)
+ 				return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
+ 		}
+-		if (!encoder->dense_frame_host || !encoder->dense_bitstream_gpu || encoder->dense_capacity < target_bitstream_size)
++		if (!encoder->dense_bitstream_gpu || encoder->dense_gpu_capacity < target_bitstream_size)
+ 		{
+ 			bufinfo.size = target_bitstream_size;
+-			bufinfo.domain = BufferDomain::CachedHost;
+-			auto host_buf = device->create_buffer(bufinfo);
+-			if (!host_buf)
+-				return PYROWAVE_ERROR_OUT_OF_HOST_MEMORY;
+ 			bufinfo.domain = BufferDomain::Device;
+ 			auto dev_buf = device->create_buffer(bufinfo);
+ 			if (!dev_buf)
+ 				return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
+-			encoder->dense_frame_host = std::move(host_buf);
+ 			encoder->dense_bitstream_gpu = std::move(dev_buf);
+-			encoder->dense_capacity = target_bitstream_size;
++			encoder->dense_gpu_capacity = target_bitstream_size;
++		}
++		{
++			std::unique_lock<std::mutex> lk(encoder->dense_lease_mutex);
++			const int preferred = 1 - encoder->dense_last_slot;
++			encoder->dense_lease_cv.wait(lk, [&]() {
++				return encoder->dense_slots[preferred].lease_token == 0 ||
++				       encoder->dense_slots[1 - preferred].lease_token == 0;
++			});
++			chosen_slot = encoder->dense_slots[preferred].lease_token == 0 ? preferred : (1 - preferred);
++		}
++		auto &slot = encoder->dense_slots[chosen_slot];
++		if (!slot.host || slot.codec_capacity < target_bitstream_size)
++		{
++			BufferCreateInfo hostinfo = {};
++			hostinfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
++			hostinfo.size = DENSE_PREFIX_BYTES + target_bitstream_size;
++			hostinfo.domain = BufferDomain::CachedHost;
++			auto host_buf = device->create_buffer(hostinfo);
++			if (!host_buf)
++				return PYROWAVE_ERROR_OUT_OF_HOST_MEMORY;
++			slot.host = std::move(host_buf);
++			slot.codec_capacity = target_bitstream_size;
+ 		}
+ 		queued_meta_gpu = encoder->dense_meta_gpu;
+ 		queued_bitstream_gpu = encoder->dense_bitstream_gpu;
+-		encoder->queued_bitstream = encoder->dense_frame_host;
++		encoder->queued_bitstream = slot.host;
+ 	}
+ 	else
+ 	{
+@@ -1280,10 +1315,10 @@ static pyrowave_result submit_encode(pyrowave_encoder encoder, const pyrowave_gp
+ 	// used as the encoder when streaming.
+ 	if (dense_frame)
+ 	{
+-		// Packing uses one atomic word allocator. Leave space for the
+-		// sequence header and keep every block in allocation order.
+-		cmd->copy_buffer(*encoder->queued_bitstream, 0, *queued_meta_gpu, 0, sizeof(BitstreamPacket));
+-		cmd->copy_buffer(*encoder->queued_bitstream, sizeof(BitstreamSequenceHeader),
++		// Packing uses one atomic word allocator. Reserve [0..48) for caller FrameMeta
++		// prefix, [48..56) for counters -> sequence header, and [56..) for bitstream blocks.
++		cmd->copy_buffer(*encoder->queued_bitstream, DENSE_PREFIX_BYTES, *queued_meta_gpu, 0, sizeof(BitstreamPacket));
++		cmd->copy_buffer(*encoder->queued_bitstream, DENSE_PREFIX_BYTES + sizeof(BitstreamSequenceHeader),
+ 		                 *queued_bitstream_gpu, 0, target_bitstream_size - sizeof(BitstreamSequenceHeader));
+ 	}
+ 	else
+@@ -1318,7 +1353,9 @@ static pyrowave_result submit_encode(pyrowave_encoder encoder, const pyrowave_gp
+ 	pyrowave_device_signal_semaphore(device, encoder->pyro_device->queue_type, release);
+ 	if (dense_frame)
+ 	{
+-		encoder->pdf2_frame = encoder->dense_frame_host;
++		encoder->dense_active_slot = chosen_slot;
++		encoder->dense_last_slot = chosen_slot;
++		encoder->pdf2_frame = encoder->dense_slots[chosen_slot].host;
+ 		encoder->dense_target_size = target_bitstream_size;
+ 	}
+ 
+@@ -1364,23 +1401,23 @@ pyrowave_result pyrowave_encoder_encode_gpu_dense(pyrowave_encoder encoder, cons
+ 	return submit_encode(encoder, acquire, release, buffers, rate_control, roi, true, false);
+ }
+ 
+-pyrowave_result pyrowave_encoder_get_pdf2_frame(pyrowave_encoder encoder, const void **data, size_t *size)
++static pyrowave_result finalize_dense_frame(pyrowave_encoder encoder)
+ {
+-	if (!encoder || !data || !size || !encoder->pdf2_frame || !encoder->queued_fence)
++	if (!encoder || encoder->dense_active_slot < 0 || !encoder->pdf2_frame || !encoder->queued_fence)
+ 		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+-	if (encoder->pdf2_view)
+-	{
+-		*data = encoder->pdf2_view;
+-		*size = encoder->pdf2_bytes;
++	if (encoder->dense_finalized)
+ 		return PYROWAVE_SUCCESS;
+-	}
++
+ 	encoder->queued_fence->wait();
+ 	auto *device = encoder->device;
+-	auto *frame = static_cast<uint8_t *>(device->map_host_buffer(*encoder->pdf2_frame, MEMORY_ACCESS_READ_BIT));
+-	if (!frame)
++	auto *base = static_cast<uint8_t *>(device->map_host_buffer(*encoder->pdf2_frame, MEMORY_ACCESS_READ_BIT));
++	if (!base)
+ 		return PYROWAVE_ERROR_GENERIC;
+-	encoder->dense_host_mapped = true;
+-	const size_t capacity = encoder->dense_target_size ? encoder->dense_target_size : encoder->pdf2_frame->get_create_info().size;
++
++	uint8_t *frame = base + DENSE_PREFIX_BYTES;
++	const size_t capacity = encoder->dense_target_size
++		? encoder->dense_target_size
++		: size_t(encoder->pdf2_frame->get_create_info().size - DENSE_PREFIX_BYTES);
+ 	const size_t blocks = encoder->encoder.get_meta_required_size() / sizeof(BitstreamPacket);
+ 	// Two GPU counters occupy the sequence header slot until the fence.
+ 	static_assert(sizeof(BitstreamPacket) == sizeof(BitstreamSequenceHeader));
+@@ -1407,14 +1444,93 @@ pyrowave_result pyrowave_encoder_get_pdf2_frame(pyrowave_encoder encoder, const
+ 	header.chroma_resolution = CHROMA_RESOLUTION_444;
+ 	memcpy(frame, &header, sizeof(header));
+ 	// Flush just the 8-byte header on non-coherent host allocations (no-op on coherent memory).
+-	device->unmap_host_buffer(*encoder->pdf2_frame, MEMORY_ACCESS_WRITE_BIT, 0, sizeof(header));
+-	encoder->pdf2_view = frame;
++	device->unmap_host_buffer(*encoder->pdf2_frame, MEMORY_ACCESS_WRITE_BIT,
++	                          DENSE_PREFIX_BYTES, sizeof(header));
++	encoder->pdf2_base = base;
+ 	encoder->pdf2_bytes = bytes;
+-	*data = frame;
+-	*size = bytes;
++	encoder->dense_finalized = true;
+ 	return PYROWAVE_SUCCESS;
+ }
+ 
++pyrowave_result pyrowave_encoder_get_pdf2_frame(pyrowave_encoder encoder, const void **data, size_t *size)
++{
++	if (!encoder || !data || !size)
++		return PYROWAVE_ERROR_INVALID_ARGUMENT;
++	auto res = finalize_dense_frame(encoder);
++	if (res != PYROWAVE_SUCCESS)
++		return res;
++	*data = encoder->pdf2_base + DENSE_PREFIX_BYTES;
++	*size = encoder->pdf2_bytes;
++	return PYROWAVE_SUCCESS;
++}
++
++pyrowave_result pyrowave_encoder_acquire_pdf2_lease(pyrowave_encoder encoder, const uint8_t prefix48[48],
++                                                    pyrowave_pdf2_lease *out_lease)
++{
++	if (!encoder || !prefix48 || !out_lease)
++		return PYROWAVE_ERROR_INVALID_ARGUMENT;
++	*out_lease = {};
++	auto res = finalize_dense_frame(encoder);
++	if (res != PYROWAVE_SUCCESS)
++		return res;
++	if (encoder->pdf2_bytes > UINT32_MAX)
++		return PYROWAVE_ERROR_GENERIC;
++
++	uint64_t token = 0;
++	const int slot_idx = encoder->dense_active_slot;
++	{
++		std::lock_guard<std::mutex> lk(encoder->dense_lease_mutex);
++		auto &slot = encoder->dense_slots[slot_idx];
++		auto &other = encoder->dense_slots[1 - slot_idx];
++		if (slot.lease_token != 0)
++			return PYROWAVE_ERROR_INVALID_ARGUMENT;
++		// Enforce at most one leased slot at a time so the next submit never stalls.
++		if (other.lease_token != 0)
++			return PYROWAVE_TIMEOUT;
++		token = encoder->dense_next_token++;
++		if (token == 0)
++			token = encoder->dense_next_token++;
++		slot.lease_token = token;
++	}
++
++	uint8_t *base = encoder->pdf2_base;
++	memcpy(base, prefix48, DENSE_PREFIX_BYTES);
++	const uint32_t codec_u32 = uint32_t(encoder->pdf2_bytes);
++	base[44] = uint8_t(codec_u32 & 0xffu);
++	base[45] = uint8_t((codec_u32 >> 8) & 0xffu);
++	base[46] = uint8_t((codec_u32 >> 16) & 0xffu);
++	base[47] = uint8_t((codec_u32 >> 24) & 0xffu);
++	encoder->device->unmap_host_buffer(*encoder->pdf2_frame, MEMORY_ACCESS_WRITE_BIT,
++	                                   0, DENSE_PREFIX_BYTES + sizeof(BitstreamSequenceHeader));
++
++	out_lease->data = base;
++	out_lease->size = DENSE_PREFIX_BYTES + encoder->pdf2_bytes;
++	out_lease->codec_bytes = encoder->pdf2_bytes;
++	out_lease->token = token;
++	return PYROWAVE_SUCCESS;
++}
++
++void pyrowave_encoder_release_pdf2_lease(pyrowave_encoder encoder, uint64_t token)
++{
++	if (!encoder || token == 0)
++		return;
++	bool released = false;
++	{
++		std::lock_guard<std::mutex> lk(encoder->dense_lease_mutex);
++		for (auto &slot : encoder->dense_slots)
++		{
++			if (slot.lease_token == token)
++			{
++				slot.lease_token = 0;
++				released = true;
++				break;
++			}
++		}
++	}
++	if (released)
++		encoder->dense_lease_cv.notify_all();
++}
++
+ pyrowave_result
+ pyrowave_encoder_encode_cpu_synchronous(pyrowave_encoder encoder, const pyrowave_cpu_buffer *buffers,
+ 										const pyrowave_rate_control *rate_control)
+@@ -1663,10 +1779,12 @@ void pyrowave_encoder_destroy(pyrowave_encoder encoder)
+ 	Util::set_thread_logging_interface(&null_logger);
+ 	if (encoder->queued_fence)
+ 		encoder->queued_fence->wait();
+-	if (encoder->dense_host_mapped && encoder->dense_frame_host)
+ 	{
+-		device->unmap_host_buffer(*encoder->dense_frame_host, MEMORY_ACCESS_READ_BIT);
+-		encoder->dense_host_mapped = false;
++		std::unique_lock<std::mutex> lk(encoder->dense_lease_mutex);
++		encoder->dense_lease_cv.wait_for(lk, std::chrono::milliseconds(2000), [&]() {
++			return encoder->dense_slots[0].lease_token == 0 &&
++			       encoder->dense_slots[1].lease_token == 0;
++		});
+ 	}
+ 	delete encoder;
+ 	device->next_frame_context();

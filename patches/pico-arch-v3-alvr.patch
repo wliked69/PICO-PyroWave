@@ -1,0 +1,1815 @@
+diff --git a/alvr/client_openxr/src/lib.rs b/alvr/client_openxr/src/lib.rs
+index 02539e6..d9009ab 100644
+--- a/alvr/client_openxr/src/lib.rs
++++ b/alvr/client_openxr/src/lib.rs
+@@ -461,6 +461,10 @@ fn run_openxr(platform: Platform, activity: Option<&ActivitySignals>) -> Result<
+     }
+     exts.khr_convert_timespec_time = !swan || available_extensions.khr_convert_timespec_time;
+     exts.khr_opengl_es_enable = true;
++    // Enable XR_KHR_vulkan_enable2 only when the opt-in probe property is explicitly set,
++    // so runtime Vulkan API requirements can be queried on-headset without altering default GLES.
++    exts.khr_vulkan_enable2 =
++        vk_present_plan.requested && available_extensions.khr_vulkan_enable2;
+     exts.other = available_extensions
+         .other
+         .into_iter()
+@@ -506,6 +510,15 @@ fn run_openxr(platform: Platform, activity: Option<&ActivitySignals>) -> Result<
+ 
+         xr_instance.graphics_requirements::<xr::OpenGlEs>(xr_system)
+             .context("xrGetOpenGLESGraphicsRequirementsKHR")?;
++        if exts.khr_vulkan_enable2 {
++            match vk_present::probe_vulkan_enable2_requirements(&xr_instance, xr_system) {
++                Ok(req) => error!(
++                    "[P4PW_VK_PRESENT] enable2_probe min_api={} max_api={} vk13_ok={}",
++                    req.min_api_version, req.max_api_version, req.supports_vulkan_1_3
++                ),
++                Err(err) => error!("[P4PW_VK_PRESENT] enable2_probe failed={err:?}"),
++            }
++        }
+ 
+         let Some((xr_session, mut xr_frame_waiter, mut xr_frame_stream)) =
+             startup_step("xrCreateSession", activity, swan, || {
+diff --git a/alvr/client_openxr/src/vk_present.rs b/alvr/client_openxr/src/vk_present.rs
+index c80ecb0..cc345e7 100644
+--- a/alvr/client_openxr/src/vk_present.rs
++++ b/alvr/client_openxr/src/vk_present.rs
+@@ -3,8 +3,11 @@
+ //! Default stays on the zero-risk fast GLES direct eye path (which already eliminates 92.5% of
+ //! per-pixel `pow(2.4)` sRGB roundtrips via `GL_EXT_sRGB_write_control`). When explicitly
+ //! opted in with `debug.p4pw.vk_present=1`, this module verifies `XR_KHR_vulkan_enable2` /
+-//! `XR_KHR_vulkan_enable` availability and swapchain format selection, falling back safely to
+-//! fast GLES whenever native Vulkan session handoff is unavailable or unverified on the target runtime.
++//! `XR_KHR_vulkan_enable` availability, Vulkan 1.3 API compatibility, and swapchain format selection
++//! (matching the same-device `pyroclient_create_vk_present` / `pyroclient_vk_composite_pdf2` engine),
++//! falling back safely to fast GLES whenever headset Vulkan session validation has not been completed.
++
++use openxr as xr;
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum VkPresentExtension {
+@@ -21,16 +24,26 @@ pub struct VkPresentPlan {
+     pub fallback_reason: &'static str,
+ }
+ 
+-/// Preferred OpenXR Vulkan swapchain formats (sRGB first to match the GLES SRGB8_ALPHA8 target).
+-pub const VK_FORMAT_R8G8B8A8_SRGB: i64 = 43;
+-pub const VK_FORMAT_B8G8R8A8_SRGB: i64 = 50;
+-pub const VK_FORMAT_R8G8B8A8_UNORM: i64 = 37;
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct VkRuntimeRequirements {
++    pub min_api_version: xr::Version,
++    pub max_api_version: xr::Version,
++    pub supports_vulkan_1_3: bool,
++}
++
++/// Preferred OpenXR Vulkan swapchain formats (`VkFormat` as `u32` for `openxr 0.18.0`,
++/// sRGB first to match the GLES SRGB8_ALPHA8 target and hardware linear->sRGB encode).
++pub const VK_FORMAT_R8G8B8A8_SRGB: u32 = 43;
++pub const VK_FORMAT_B8G8R8A8_SRGB: u32 = 50;
++pub const VK_FORMAT_R8G8B8A8_UNORM: u32 = 37;
++
++pub const PYROCLIENT_VK_API_MIN: xr::Version = xr::Version::new(1, 3, 0);
+ 
+ pub fn requested_from_property(property: &str) -> bool {
+     property.trim() == "1"
+ }
+ 
+-pub fn select_vk_swapchain_format(formats: &[i64]) -> Option<i64> {
++pub fn select_vk_swapchain_format(formats: &[u32]) -> Option<u32> {
+     for preferred in [
+         VK_FORMAT_R8G8B8A8_SRGB,
+         VK_FORMAT_B8G8R8A8_SRGB,
+@@ -43,6 +56,27 @@ pub fn select_vk_swapchain_format(formats: &[i64]) -> Option<i64> {
+     None
+ }
+ 
++pub fn api_range_supports_vulkan_1_3(min_api: xr::Version, max_api: xr::Version) -> bool {
++    min_api <= PYROCLIENT_VK_API_MIN && max_api >= PYROCLIENT_VK_API_MIN
++}
++
++/// Probes real `XR_KHR_vulkan_enable2` graphics requirements from the OpenXR runtime
++/// using `openxr 0.18.0`'s `xr::Vulkan` API without mutating the active GLES session.
++pub fn probe_vulkan_enable2_requirements(
++    xr_instance: &xr::Instance,
++    xr_system: xr::SystemId,
++) -> xr::Result<VkRuntimeRequirements> {
++    let req = xr_instance.graphics_requirements::<xr::Vulkan>(xr_system)?;
++    Ok(VkRuntimeRequirements {
++        min_api_version: req.min_api_version_supported,
++        max_api_version: req.max_api_version_supported,
++        supports_vulkan_1_3: api_range_supports_vulkan_1_3(
++            req.min_api_version_supported,
++            req.max_api_version_supported,
++        ),
++    })
++}
++
+ pub fn evaluate_plan(
+     property: &str,
+     khr_vulkan_enable: bool,
+@@ -130,7 +164,11 @@ mod tests {
+     #[test]
+     fn swapchain_format_prefers_rgba8_srgb() {
+         assert_eq!(
+-            select_vk_swapchain_format(&[VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_R8G8B8A8_SRGB]),
++            select_vk_swapchain_format(&[
++                VK_FORMAT_R8G8B8A8_UNORM,
++                VK_FORMAT_B8G8R8A8_SRGB,
++                VK_FORMAT_R8G8B8A8_SRGB
++            ]),
+             Some(VK_FORMAT_R8G8B8A8_SRGB)
+         );
+         assert_eq!(
+@@ -139,4 +177,24 @@ mod tests {
+         );
+         assert_eq!(select_vk_swapchain_format(&[999]), None);
+     }
++
++    #[test]
++    fn vulkan_1_3_requirement_check_matches_pyroclient_minimum() {
++        assert!(api_range_supports_vulkan_1_3(
++            xr::Version::new(1, 1, 0),
++            xr::Version::new(1, 3, 255)
++        ));
++        assert!(api_range_supports_vulkan_1_3(
++            xr::Version::new(1, 3, 0),
++            xr::Version::new(1, 4, 0)
++        ));
++        assert!(!api_range_supports_vulkan_1_3(
++            xr::Version::new(1, 0, 0),
++            xr::Version::new(1, 2, 255)
++        ));
++        assert!(!api_range_supports_vulkan_1_3(
++            xr::Version::new(1, 4, 0),
++            xr::Version::new(1, 4, 0)
++        ));
++    }
+ }
+diff --git a/alvr/server_core/src/connection.rs b/alvr/server_core/src/connection.rs
+index e8e56f9..42a27c8 100644
+--- a/alvr/server_core/src/connection.rs
++++ b/alvr/server_core/src/connection.rs
+@@ -58,15 +58,115 @@ const REAL_TIME_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
+ 
+ const MAX_UNREAD_PACKETS: usize = 10; // Applies per stream
+ 
++pub type VideoLeaseReleaseFn = unsafe extern "C" fn(*mut std::ffi::c_void, u64);
++
++pub struct LeasedVideoBuffer {
++    ptr: *const u8,
++    len: usize,
++    generation: u64,
++    token: u64,
++    release_ctx: *mut std::ffi::c_void,
++    release_fn: VideoLeaseReleaseFn,
++}
++
++// SAFETY: The backing encoder host buffer remains mapped and immutable until
++// `release_fn(release_ctx, token)` is invoked on Drop; `release_fn` is thread-safe.
++unsafe impl Send for LeasedVideoBuffer {}
++unsafe impl Sync for LeasedVideoBuffer {}
++
++impl LeasedVideoBuffer {
++    /// # Safety
++    /// `ptr` must remain valid and immutable for reads of `len` bytes until
++    /// `release_fn(release_ctx, token)` returns ownership in `Drop`.
++    pub unsafe fn from_raw(
++        ptr: *const u8,
++        len: usize,
++        generation: u64,
++        token: u64,
++        release_ctx: *mut std::ffi::c_void,
++        release_fn: VideoLeaseReleaseFn,
++    ) -> Self {
++        Self {
++            ptr,
++            len,
++            generation,
++            token,
++            release_ctx,
++            release_fn,
++        }
++    }
++
++    pub fn as_slice(&self) -> &[u8] {
++        if self.len == 0 {
++            &[]
++        } else {
++            // SAFETY: Valid and immutable for `self.len` bytes until `Drop`.
++            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
++        }
++    }
++
++    pub fn generation(&self) -> u64 {
++        self.generation
++    }
++}
++
++impl Drop for LeasedVideoBuffer {
++    fn drop(&mut self) {
++        // SAFETY: Invoked exactly once when the leased buffer is no longer referenced.
++        unsafe { (self.release_fn)(self.release_ctx, self.token) };
++    }
++}
++
++pub enum VideoPayload {
++    Owned(Vec<u8>),
++    Leased(LeasedVideoBuffer),
++}
++
++impl VideoPayload {
++    pub fn as_slice(&self) -> &[u8] {
++        match self {
++            Self::Owned(v) => v.as_slice(),
++            Self::Leased(b) => b.as_slice(),
++        }
++    }
++
++    pub fn generation(&self) -> Option<u64> {
++        match self {
++            Self::Owned(_) => None,
++            Self::Leased(b) => Some(b.generation()),
++        }
++    }
++}
++
++impl std::ops::Deref for VideoPayload {
++    type Target = [u8];
++
++    fn deref(&self) -> &Self::Target {
++        self.as_slice()
++    }
++}
++
++impl From<Vec<u8>> for VideoPayload {
++    fn from(v: Vec<u8>) -> Self {
++        Self::Owned(v)
++    }
++}
++
+ pub struct VideoPacket {
+     pub enqueued: Instant,
+     pub header: VideoPacketHeader,
+-    pub payload: Vec<u8>,
++    pub payload: VideoPayload,
++}
++
++pub(crate) enum ReplaceOutcome {
++    Queued,
++    Replaced(VideoPacket),
++    Disconnected(VideoPacket),
+ }
+ 
+ // Only independent PWS2 frames may supersede each other. A wake token
+-// represents a nonempty slot, never a particular frame. Dequeue and replace
+-// take the same short lock; the socket and encoder run outside it.
++// represents a possible nonempty slot, never a particular frame. Dequeue and
++// replace take the same short lock; the socket, encoder, and Drop run outside it.
+ type LatestFrame = Arc<Mutex<Option<VideoPacket>>>;
+ 
+ pub(crate) enum VideoSender {
+@@ -106,25 +206,56 @@ impl VideoSender {
+     }
+ 
+     // Returns the displaced packet, or the unqueued packet at disconnect.
+-    pub(crate) fn replace_latest(&self, packet: VideoPacket) -> Option<VideoPacket> {
++    // Callers drop the returned packet outside any mutex.
++    pub(crate) fn replace_latest(&self, packet: VideoPacket) -> ReplaceOutcome {
+         let Self::Latest(slot, wake, _) = self else {
+-            return Some(packet);
++            return ReplaceOutcome::Disconnected(packet);
+         };
+-        let mut slot = slot.lock();
+-        let old = slot.replace(packet);
+-        if old.is_none() && wake.try_send(()).is_err() {
+-            return slot.take();
++        let mut guard = slot.lock();
++        let old = guard.replace(packet);
++        if old.is_none() {
++            match wake.try_send(()) {
++                Ok(()) | Err(mpsc::TrySendError::Full(())) => {}
++                Err(mpsc::TrySendError::Disconnected(())) => {
++                    let rejected = guard.take().expect("packet just inserted");
++                    drop(guard);
++                    return ReplaceOutcome::Disconnected(rejected);
++                }
++            }
++        }
++        drop(guard);
++        match old {
++            Some(displaced) => ReplaceOutcome::Replaced(displaced),
++            None => ReplaceOutcome::Queued,
+         }
+-        old
++    }
++
++    // Removes a pending leased frame belonging to `generation` so the caller can drop it outside locks.
++    pub(crate) fn take_generation(&self, generation: u64) -> Option<VideoPacket> {
++        let Self::Latest(slot, _, _) = self else {
++            return None;
++        };
++        let mut guard = slot.lock();
++        let matches = guard
++            .as_ref()
++            .is_some_and(|p| p.payload.generation() == Some(generation));
++        if matches { guard.take() } else { None }
+     }
+ }
+ 
+ impl VideoReceiver {
+-    fn recycle(&self, mut bytes: Vec<u8>) {
+-        if let Self::Latest(_, _, Some(give)) = self {
+-            if bytes.capacity() <= alvr_packets::pws2::MAX_FRAME {
+-                bytes.clear();
+-                let _ = give.try_send(bytes);
++    fn recycle(&self, payload: VideoPayload) {
++        match payload {
++            VideoPayload::Owned(mut bytes) => {
++                if let Self::Latest(_, _, Some(give)) = self {
++                    if bytes.capacity() <= alvr_packets::pws2::MAX_FRAME {
++                        bytes.clear();
++                        let _ = give.try_send(bytes);
++                    }
++                }
++            }
++            VideoPayload::Leased(leased) => {
++                drop(leased);
+             }
+         }
+     }
+@@ -133,8 +264,24 @@ impl VideoReceiver {
+         match self {
+             Self::Ordered(rx) => rx.recv_timeout(timeout),
+             Self::Latest(slot, wake, _) => {
+-                wake.recv_timeout(timeout)?;
+-                Ok(slot.lock().take().expect("one pending frame per wake"))
++                let deadline = Instant::now().checked_add(timeout);
++                loop {
++                    if let Some(packet) = slot.lock().take() {
++                        return Ok(packet);
++                    }
++                    let remaining = match deadline {
++                        Some(end) => end.saturating_duration_since(Instant::now()),
++                        None => Duration::MAX,
++                    };
++                    wake.recv_timeout(remaining)?;
++                    if let Some(packet) = slot.lock().take() {
++                        return Ok(packet);
++                    }
++                    // Spurious wake after take_generation(): retry until original deadline.
++                    if deadline.is_some_and(|end| Instant::now() >= end) {
++                        return Err(RecvTimeoutError::Timeout);
++                    }
++                }
+             }
+         }
+     }
+@@ -2602,8 +2749,8 @@ mod beta_tests {
+         let data = vec![0xaa; 4096];
+         let ptr = data.as_ptr();
+         assert!(tx.take_spare().is_none());
+-        rx.recycle(data);
+-        rx.recycle(vec![0xbb; 8192]);
++        rx.recycle(VideoPayload::Owned(data));
++        rx.recycle(VideoPayload::Owned(vec![0xbb; 8192]));
+         assert!(next.take_spare().is_none());
+         if std::env::var("ALVR_PWS2_REUSE").as_deref() != Ok("0") {
+             let mut buf = tx.take_spare().unwrap();
+@@ -2613,10 +2760,12 @@ mod beta_tests {
+             assert_eq!(buf, [1, 2, 3]);
+         }
+         assert!(tx.take_spare().is_none());
+-        rx.recycle(Vec::with_capacity(alvr_packets::pws2::MAX_FRAME + 1));
++        rx.recycle(VideoPayload::Owned(Vec::with_capacity(
++            alvr_packets::pws2::MAX_FRAME + 1,
++        )));
+         assert!(tx.take_spare().is_none());
+         let (ordered, fifo) = video_channel(false, 1);
+-        fifo.recycle(vec![0xcd; 512]);
++        fifo.recycle(VideoPayload::Owned(vec![0xcd; 512]));
+         assert!(ordered.take_spare().is_none());
+     }
+ 
+@@ -2629,17 +2778,20 @@ mod beta_tests {
+                 is_idr: true,
+                 foveation_center: [[0.; 2]; 2],
+             },
+-            payload: vec![n as u8],
++            payload: VideoPayload::Owned(vec![n as u8]),
+         };
+         let (tx, rx) = video_channel(true, 1);
+-        assert!(tx.replace_latest(packet(1)).is_none());
++        assert!(matches!(tx.replace_latest(packet(1)), ReplaceOutcome::Queued));
+         let sending = rx.recv_timeout(Duration::ZERO).unwrap();
+-        assert!(tx.replace_latest(packet(2)).is_none());
++        assert!(matches!(tx.replace_latest(packet(2)), ReplaceOutcome::Queued));
+         for n in 3..=32 {
+-            assert_eq!(tx.replace_latest(packet(n)).unwrap().payload, [n as u8 - 1]);
++            let ReplaceOutcome::Replaced(old) = tx.replace_latest(packet(n)) else {
++                panic!("expected displaced packet");
++            };
++            assert_eq!(&*old.payload, &[n as u8 - 1]);
+         }
+-        assert_eq!(sending.payload, [1]);
+-        assert_eq!(rx.recv_timeout(Duration::ZERO).unwrap().payload, [32]);
++        assert_eq!(&*sending.payload, &[1]);
++        assert_eq!(&*rx.recv_timeout(Duration::ZERO).unwrap().payload, &[32]);
+         assert!(matches!(
+             rx.recv_timeout(Duration::ZERO),
+             Err(RecvTimeoutError::Timeout)
+@@ -2652,7 +2804,10 @@ mod beta_tests {
+ 
+         let (tx, rx) = video_channel(true, 1);
+         drop(rx);
+-        assert_eq!(tx.replace_latest(packet(3)).unwrap().payload, [3]);
++        let ReplaceOutcome::Disconnected(rej) = tx.replace_latest(packet(3)) else {
++            panic!("expected disconnected rejection");
++        };
++        assert_eq!(&*rej.payload, &[3]);
+ 
+         let (VideoSender::Ordered(tx), rx) = video_channel(false, 1) else {
+             panic!()
+@@ -2662,7 +2817,88 @@ mod beta_tests {
+             tx.try_send(packet(2)),
+             Err(mpsc::TrySendError::Full(_))
+         ));
+-        assert_eq!(rx.recv_timeout(Duration::ZERO).unwrap().payload, [1]);
++        assert_eq!(&*rx.recv_timeout(Duration::ZERO).unwrap().payload, &[1]);
++    }
++
++    #[test]
++    fn pws2_leased_raii_flush_spurious_wake_and_replacement_release_once() {
++        use std::sync::atomic::{AtomicU64, Ordering};
++
++        struct LeaseTracker {
++            released: Mutex<Vec<u64>>,
++            count: AtomicU64,
++        }
++        unsafe extern "C" fn release_cb(ctx: *mut std::ffi::c_void, token: u64) {
++            let tracker = unsafe { &*(ctx as *const LeaseTracker) };
++            tracker.released.lock().push(token);
++            tracker.count.fetch_add(1, Ordering::SeqCst);
++        }
++
++        let backing = vec![0x42u8; 64];
++        let tracker = LeaseTracker {
++            released: Mutex::new(Vec::new()),
++            count: AtomicU64::new(0),
++        };
++        let make_leased = |generation: u64, token: u64| VideoPacket {
++            enqueued: Instant::now(),
++            header: VideoPacketHeader {
++                timestamp: Duration::from_millis(token),
++                is_idr: true,
++                foveation_center: [[0.; 2]; 2],
++            },
++            payload: VideoPayload::Leased(unsafe {
++                LeasedVideoBuffer::from_raw(
++                    backing.as_ptr(),
++                    backing.len(),
++                    generation,
++                    token,
++                    (&tracker as *const LeaseTracker) as *mut std::ffi::c_void,
++                    release_cb,
++                )
++            }),
++        };
++
++        let (tx, rx) = video_channel(true, 1);
++
++        // 1. Replacement releases displaced token exactly once.
++        assert!(matches!(tx.replace_latest(make_leased(1, 10)), ReplaceOutcome::Queued));
++        let ReplaceOutcome::Replaced(old) = tx.replace_latest(make_leased(1, 11)) else {
++            panic!("expected Replaced");
++        };
++        drop(old);
++        assert_eq!(*tracker.released.lock(), vec![10]);
++
++        // 2. take_generation clears matching generation and leaves spurious wake token;
++        //    recv_timeout must NOT panic and returns Timeout after draining spurious wake.
++        assert!(tx.take_generation(2).is_none());
++        let cleared = tx.take_generation(1);
++        assert!(cleared.is_some());
++        drop(cleared);
++        assert_eq!(*tracker.released.lock(), vec![10, 11]);
++        assert!(matches!(
++            rx.recv_timeout(Duration::from_millis(1)),
++            Err(RecvTimeoutError::Timeout)
++        ));
++
++        // 3. Re-insert after take_generation while wake channel may still be full: must keep packet.
++        assert!(matches!(tx.replace_latest(make_leased(2, 20)), ReplaceOutcome::Queued));
++        let cleared2 = tx.take_generation(2);
++        drop(cleared2);
++        assert!(matches!(tx.replace_latest(make_leased(3, 30)), ReplaceOutcome::Queued));
++        let got = rx.recv_timeout(Duration::from_millis(10)).unwrap();
++        assert_eq!(got.payload.len(), 64);
++        assert_eq!(got.payload.generation(), Some(3));
++        rx.recycle(got.payload);
++        assert_eq!(*tracker.released.lock(), vec![10, 11, 20, 30]);
++
++        // 4. Disconnected channel releases immediately without retaining packet.
++        drop(rx);
++        let ReplaceOutcome::Disconnected(rej) = tx.replace_latest(make_leased(3, 31)) else {
++            panic!("expected Disconnected");
++        };
++        drop(rej);
++        assert_eq!(*tracker.released.lock(), vec![10, 11, 20, 30, 31]);
++        assert_eq!(tracker.count.load(Ordering::SeqCst), 5);
+     }
+ 
+     #[cfg(windows)]
+diff --git a/alvr/server_core/src/lib.rs b/alvr/server_core/src/lib.rs
+index 9600423..fc8db51 100644
+--- a/alvr/server_core/src/lib.rs
++++ b/alvr/server_core/src/lib.rs
+@@ -13,11 +13,12 @@ mod tracking;
+ mod web_server;
+ 
+ pub use c_api::*;
++pub use connection::{LeasedVideoBuffer, VideoLeaseReleaseFn};
+ pub use logging_backend::init_logging;
+ pub use pico_restart::PicoSteamvrAction;
+ pub use tracking::{extrapolate_head_motion, HandType};
+ 
+-use crate::connection::{VideoPacket, VideoSender};
++use crate::connection::{ReplaceOutcome, VideoPacket, VideoPayload, VideoSender};
+ use alvr_common::{
+     dbg_server_core, error,
+     glam::Vec2,
+@@ -437,6 +438,83 @@ impl ServerCoreContext {
+             .as_ref().and_then(VideoSender::take_spare).unwrap_or_default()
+     }
+ 
++    /// Zero-copy handoff for PWS2 frames whose host memory is leased from the encoder.
++    /// Returns `true` if queued into the latest-frame transport slot; on any rejection or
++    /// disconnect `leased` is dropped outside all mutexes (invoking its release callback).
++    pub fn send_video_nal_leased(
++        &self,
++        target_timestamp: Duration,
++        leased: LeasedVideoBuffer,
++    ) -> bool {
++        dbg_server_core!("send_video_nal_leased");
++
++        let buffer_size = leased.as_slice().len();
++        let outcome = {
++            let sender_guard = self.connection_context.video_channel_sender.lock();
++            let Some(sender) = sender_guard.as_ref() else {
++                drop(sender_guard);
++                drop(leased);
++                return false;
++            };
++            let stream = self.connection_context.dfe.lock().stream;
++            let Some(s) = stream else {
++                drop(sender_guard);
++                drop(leased);
++                return false;
++            };
++            if s.frame_meta(leased.as_slice(), s.geometry.id()).is_none() {
++                drop(sender_guard);
++                drop(leased);
++                return false;
++            }
++            sender.replace_latest(VideoPacket {
++                enqueued: Instant::now(),
++                header: VideoPacketHeader {
++                    timestamp: target_timestamp,
++                    is_idr: true,
++                    foveation_center: [[0.; 2]; 2],
++                },
++                payload: VideoPayload::Leased(leased),
++            })
++        };
++
++        // Drop any displaced or rejected leased packet outside all server_core locks.
++        match outcome {
++            ReplaceOutcome::Queued => {}
++            ReplaceOutcome::Replaced(old) => {
++                drop(old);
++                dfe::QUEUE_DROPS.fetch_add(1, Ordering::Relaxed);
++            }
++            ReplaceOutcome::Disconnected(rejected) => {
++                drop(rejected);
++                return false;
++            }
++        }
++
++        if let Some(stats) = &mut *self.connection_context.statistics_manager.write() {
++            let encoder_latency = stats.report_frame_encoded(target_timestamp, buffer_size);
++
++            self.connection_context
++                .bitrate_manager
++                .lock()
++                .report_frame_encoded(target_timestamp, encoder_latency, buffer_size);
++        }
++        true
++    }
++
++    /// Evicts any pending leased video frame belonging to `generation` and drops it outside locks.
++    pub fn flush_leased_video_frames(&self, generation: u64) -> usize {
++        let victim = {
++            let sender_guard = self.connection_context.video_channel_sender.lock();
++            sender_guard
++                .as_ref()
++                .and_then(|sender| sender.take_generation(generation))
++        };
++        let cleared = usize::from(victim.is_some());
++        drop(victim);
++        cleared
++    }
++
+     pub fn send_video_nal(
+         &self,
+         target_timestamp: Duration,
+@@ -450,94 +528,112 @@ impl ServerCoreContext {
+         static STREAM_CORRUPTED: AtomicBool = AtomicBool::new(true);
+         static LAST_IDR_INSTANT: Lazy<Mutex<Instant>> = Lazy::new(|| Mutex::new(Instant::now()));
+ 
+-        if let Some(sender) = &*self.connection_context.video_channel_sender.lock() {
+-            let buffer_size = nal_buffer.len();
+-            let stream = self.connection_context.dfe.lock().stream;
+-            if let Some(s) = stream {
+-                // Independent codec frames: no IDR feedback on congestion, and no recording or
+-                // desktop mirroring of the per-frame gaze grid.
+-                // The UDP sender checks active geometry at dequeue: views can change after
+-                // this epoch/budget check while the frame is still queued.
+-                if s.frame_meta(&nal_buffer, s.geometry.id()).is_none() { return; }
+-                if sender.replace_latest(VideoPacket {
+-                    enqueued: Instant::now(),
+-                    header: VideoPacketHeader { timestamp: target_timestamp, is_idr: true, foveation_center: [[0.;2];2] },
+-                    payload: nal_buffer,
+-                }).is_some() {
+-                    dfe::QUEUE_DROPS.fetch_add(1, Ordering::Relaxed);
+-                }
+-            } else {
+-                let VideoSender::Ordered(sender) = sender else { return };
+-                // A previous PWS2 slot cannot leak geometry metadata onto a legacy stream.
+-                if nal_buffer.starts_with(b"PDF1") || nal_buffer.starts_with(b"PDF2") { return; }
+-                if is_idr {
+-                    STREAM_CORRUPTED.store(false, Ordering::SeqCst);
+-                }
+-
+-                if let Switch::Enabled(config) = &SESSION_MANAGER
+-                    .read()
+-                    .settings()
+-                    .extra
+-                    .capture
+-                    .rolling_video_files
+-                {
+-                    if Instant::now()
+-                        > *LAST_IDR_INSTANT.lock() + Duration::from_secs(config.duration_s)
+-                    {
+-                        self.connection_context
+-                            .events_sender
+-                            .send(ServerCoreEvent::RequestIDR)
+-                            .ok();
+-
+-                        if is_idr {
+-                            create_recording_file(
+-                                &self.connection_context,
+-                                SESSION_MANAGER.read().settings(),
+-                            );
+-                            *LAST_IDR_INSTANT.lock() = Instant::now();
++        let mut displaced_outside_lock = None;
++        let mut should_report = false;
++        let buffer_size = nal_buffer.len();
++        {
++            if let Some(sender) = &*self.connection_context.video_channel_sender.lock() {
++                let stream = self.connection_context.dfe.lock().stream;
++                if let Some(s) = stream {
++                    // Independent codec frames: no IDR feedback on congestion, and no recording or
++                    // desktop mirroring of the per-frame gaze grid.
++                    // The UDP sender checks active geometry at dequeue: views can change after
++                    // this epoch/budget check while the frame is still queued.
++                    if s.frame_meta(&nal_buffer, s.geometry.id()).is_none() { return; }
++                    match sender.replace_latest(VideoPacket {
++                        enqueued: Instant::now(),
++                        header: VideoPacketHeader { timestamp: target_timestamp, is_idr: true, foveation_center: [[0.;2];2] },
++                        payload: VideoPayload::Owned(nal_buffer),
++                    }) {
++                        ReplaceOutcome::Queued => {
++                            should_report = true;
++                        }
++                        ReplaceOutcome::Replaced(old) => {
++                            displaced_outside_lock = Some(old);
++                            dfe::QUEUE_DROPS.fetch_add(1, Ordering::Relaxed);
++                            should_report = true;
++                        }
++                        ReplaceOutcome::Disconnected(rejected) => {
++                            displaced_outside_lock = Some(rejected);
+                         }
+                     }
+-                }
++                } else {
++                    let VideoSender::Ordered(sender) = sender else { return };
++                    // A previous PWS2 slot cannot leak geometry metadata onto a legacy stream.
++                    if nal_buffer.starts_with(b"PDF1") || nal_buffer.starts_with(b"PDF2") { return; }
++                    if is_idr {
++                        STREAM_CORRUPTED.store(false, Ordering::SeqCst);
++                    }
+ 
+-                if !STREAM_CORRUPTED.load(Ordering::SeqCst)
+-                    || !SESSION_MANAGER
++                    if let Switch::Enabled(config) = &SESSION_MANAGER
+                         .read()
+                         .settings()
+-                        .connection
+-                        .avoid_video_glitching
+-                {
+-                    if let Some(sender) = &*self.connection_context.video_mirror_sender.lock() {
+-                        sender.send(nal_buffer.clone()).ok();
++                        .extra
++                        .capture
++                        .rolling_video_files
++                    {
++                        if Instant::now()
++                            > *LAST_IDR_INSTANT.lock() + Duration::from_secs(config.duration_s)
++                        {
++                            self.connection_context
++                                .events_sender
++                                .send(ServerCoreEvent::RequestIDR)
++                                .ok();
++
++                            if is_idr {
++                                create_recording_file(
++                                    &self.connection_context,
++                                    SESSION_MANAGER.read().settings(),
++                                );
++                                *LAST_IDR_INSTANT.lock() = Instant::now();
++                            }
++                        }
+                     }
+ 
+-                    if let Some(file) = &mut *self.connection_context.video_recording_file.lock() {
+-                        file.write_all(&nal_buffer).ok();
+-                    }
++                    if !STREAM_CORRUPTED.load(Ordering::SeqCst)
++                        || !SESSION_MANAGER
++                            .read()
++                            .settings()
++                            .connection
++                            .avoid_video_glitching
++                    {
++                        if let Some(sender) = &*self.connection_context.video_mirror_sender.lock() {
++                            sender.send(nal_buffer.clone()).ok();
++                        }
+ 
+-                    if matches!(
+-                        sender.try_send(VideoPacket {
+-                            enqueued: Instant::now(),
+-                            header: VideoPacketHeader {
+-                                timestamp: target_timestamp,
+-                                is_idr,
+-                                foveation_center,
+-                            },
+-                            payload: nal_buffer,
+-                        }),
+-                        Err(TrySendError::Full(_))
+-                    ) {
+-                        STREAM_CORRUPTED.store(true, Ordering::SeqCst);
+-                        self.connection_context
+-                            .events_sender
+-                            .send(ServerCoreEvent::RequestIDR)
+-                            .ok();
+-                        warn!("Dropping video packet. Reason: Can't push to network");
++                        if let Some(file) = &mut *self.connection_context.video_recording_file.lock() {
++                            file.write_all(&nal_buffer).ok();
++                        }
++
++                        if matches!(
++                            sender.try_send(VideoPacket {
++                                enqueued: Instant::now(),
++                                header: VideoPacketHeader {
++                                    timestamp: target_timestamp,
++                                    is_idr,
++                                    foveation_center,
++                                },
++                                payload: VideoPayload::Owned(nal_buffer),
++                            }),
++                            Err(TrySendError::Full(_))
++                        ) {
++                            STREAM_CORRUPTED.store(true, Ordering::SeqCst);
++                            self.connection_context
++                                .events_sender
++                                .send(ServerCoreEvent::RequestIDR)
++                                .ok();
++                            warn!("Dropping video packet. Reason: Can't push to network");
++                        }
++                    } else {
++                        warn!("Dropping video packet. Reason: Waiting for IDR frame");
+                     }
+-                } else {
+-                    warn!("Dropping video packet. Reason: Waiting for IDR frame");
++                    should_report = true;
+                 }
+             }
++        }
++        drop(displaced_outside_lock);
+ 
++        if should_report {
+             if let Some(stats) = &mut *self.connection_context.statistics_manager.write() {
+                 let encoder_latency = stats.report_frame_encoded(target_timestamp, buffer_size);
+ 
+diff --git a/alvr/server_openvr/cpp/alvr_server/alvr_server.cpp b/alvr/server_openvr/cpp/alvr_server/alvr_server.cpp
+index af3e026..9651f1a 100644
+--- a/alvr/server_openvr/cpp/alvr_server/alvr_server.cpp
++++ b/alvr/server_openvr/cpp/alvr_server/alvr_server.cpp
+@@ -362,6 +362,16 @@ void (*DriverReadyIdle)(bool setDefaultChaprone);
+ void (*SetVideoConfigNals)(const unsigned char* configBuffer, int len, int codec);
+ void (*DfeCompose)(unsigned long long, FfiDfeFrame *);
+ void (*DfeSend)(const FfiDfeFrame *, const unsigned char *, int);
++bool (*DfeSendLeased)(
++    const FfiDfeFrame *,
++    const unsigned char *,
++    int,
++    unsigned long long,
++    unsigned long long,
++    void *,
++    FfiVideoLeaseReleaseFn
++);
++void (*DfeFlushLeased)(unsigned long long);
+ void (*VideoSend)(
+     unsigned long long targetTimestampNs,
+     unsigned char* buf,
+diff --git a/alvr/server_openvr/cpp/alvr_server/bindings.h b/alvr/server_openvr/cpp/alvr_server/bindings.h
+index 1892b81..bdfa793 100644
+--- a/alvr/server_openvr/cpp/alvr_server/bindings.h
++++ b/alvr/server_openvr/cpp/alvr_server/bindings.h
+@@ -14,6 +14,17 @@ struct FfiDfeFrame { unsigned char prefix[48]; float shifts[4]; unsigned int cap
+ static_assert(offsetof(FfiDfeFrame, region)==72 && offsetof(FfiDfeFrame, shifts)==48 && offsetof(FfiDfeFrame, cap)==64);
+ extern "C" void (*DfeCompose)(unsigned long long pose, FfiDfeFrame *out);
+ extern "C" void (*DfeSend)(const FfiDfeFrame *frame, const unsigned char *bytes, int len);
++typedef void (*FfiVideoLeaseReleaseFn)(void* releaseCtx, unsigned long long token);
++extern "C" bool (*DfeSendLeased)(
++    const FfiDfeFrame *frame,
++    const unsigned char *bytes,
++    int len,
++    unsigned long long generation,
++    unsigned long long token,
++    void *releaseCtx,
++    FfiVideoLeaseReleaseFn releaseFn
++);
++extern "C" void (*DfeFlushLeased)(unsigned long long generation);
+ 
+ struct FfiFov {
+     float left;
+diff --git a/alvr/server_openvr/cpp/platform/win32/CEncoder.h b/alvr/server_openvr/cpp/platform/win32/CEncoder.h
+index 23c6466..b592254 100644
+--- a/alvr/server_openvr/cpp/platform/win32/CEncoder.h
++++ b/alvr/server_openvr/cpp/platform/win32/CEncoder.h
+@@ -11,6 +11,7 @@
+ #include "VideoEncoderPyroWave.h"
+ #endif
+ #include "alvr_server/Utils.h"
++#include <atomic>
+ #include <d3d11.h>
+ #include <d3d11_1.h>
+ #include <map>
+@@ -86,7 +87,7 @@ public:
+ private:
+     CThreadEvent m_newFrameReady, m_encodeFinished;
+     std::shared_ptr<VideoEncoder> m_videoEncoder;
+-    bool m_bExiting;
++    std::atomic_bool m_bExiting{false};
+     uint64_t m_presentationTime;
+     FfiDfeFrame m_slotContext{}; // protected by m_encodeFinished / m_newFrameReady
+     uint64_t m_targetTimestampNs;
+diff --git a/alvr/server_openvr/cpp/platform/win32/FrameRender.cpp b/alvr/server_openvr/cpp/platform/win32/FrameRender.cpp
+index a96d2fd..e5df744 100644
+--- a/alvr/server_openvr/cpp/platform/win32/FrameRender.cpp
++++ b/alvr/server_openvr/cpp/platform/win32/FrameRender.cpp
+@@ -8,6 +8,7 @@
+ #include "latency_stamp.h"
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -207,23 +208,42 @@ bool FrameRender::Startup() {
+         Warn("[Q3PW_LATENCY_STAMP] requested=1 applied=%d\n", m_stampContext ? 1 : 0);
+     }
+ 
+-    // Left eye scissor
+-    m_scissorL.bottom = 0.0f;
+-    m_scissorL.left = 0.0f;
+-    m_scissorL.right = (float)Settings::Instance().m_renderWidth / 2.0f;
+-    m_scissorL.top = (float)Settings::Instance().m_renderHeight;
++    // Left eye scissor (D3D11 RECT is top-left origin: top < bottom)
++    m_scissorL.left = 0;
++    m_scissorL.top = 0;
++    m_scissorL.right = Settings::Instance().m_renderWidth / 2;
++    m_scissorL.bottom = Settings::Instance().m_renderHeight;
+ 
+     // Right eye scissor
+-    m_scissorR.bottom = 0.0f;
+-    m_scissorR.left = (float)Settings::Instance().m_renderWidth / 2.0f;
+-    m_scissorR.right = (float)Settings::Instance().m_renderWidth;
+-    m_scissorR.top = (float)Settings::Instance().m_renderHeight;
++    m_scissorR.left = Settings::Instance().m_renderWidth / 2;
++    m_scissorR.top = 0;
++    m_scissorR.right = Settings::Instance().m_renderWidth;
++    m_scissorR.bottom = Settings::Instance().m_renderHeight;
+ 
+     // Final composition scissor
+-    m_scissor.bottom = 0.0f;
+-    m_scissor.left = 0.0f;
+-    m_scissor.right = (float)Settings::Instance().m_renderWidth;
+-    m_scissor.top = (float)Settings::Instance().m_renderHeight;
++    m_scissor.left = 0;
++    m_scissor.top = 0;
++    m_scissor.right = Settings::Instance().m_renderWidth;
++    m_scissor.bottom = Settings::Instance().m_renderHeight;
++
++    {
++        D3D11_RASTERIZER_DESC rsDesc = {};
++        rsDesc.FillMode = D3D11_FILL_SOLID;
++        rsDesc.CullMode = D3D11_CULL_BACK;
++        rsDesc.FrontCounterClockwise = FALSE;
++        rsDesc.DepthClipEnable = TRUE;
++        rsDesc.ScissorEnable = TRUE;
++        hr = m_pD3DRender->GetDevice()->CreateRasterizerState(
++            &rsDesc, m_pScissorRasterizerState.ReleaseAndGetAddressOf()
++        );
++        if (FAILED(hr)) {
++            Warn("[P4PW_HYBRID] scissor rasterizer unavailable (%p); hybrid atlas disabled\n", hr);
++            m_pScissorRasterizerState.Reset();
++        }
++        const char* hybridEnv = std::getenv("ALVR_P4PW_HYBRID_ATLAS");
++        m_hybridAtlasEnabled = !hybridEnv || std::strcmp(hybridEnv, "0") != 0;
++        m_hybridAtlasLogged = false;
++    }
+ 
+     //
+     // Compile shaders
+@@ -1006,6 +1026,37 @@ bool FrameRender::RenderFrame(
+     DirectX::XMMATRIX hmdPoseForTargetTs = HmdMatrix_AsDxMatOrientOnly(poses[0]);
+     const bool cantedDisplay = canted[0] || canted[1];
+ 
++    pico_inset::Crops insetCrops{};
++    if (m_insetAtlas) {
++        static_assert(sizeof(insetCrops) == 8);
++        std::memcpy(insetCrops.data(), frame.prefix + 32, sizeof(insetCrops));
++    }
++
++    const bool canTryHybrid = m_insetAtlas != nullptr && m_hybridAtlasEnabled
++        && m_pScissorRasterizerState != nullptr
++        && layerCount == 1 && !recentering
++        && !enableColorCorrection && !enableFFE && !Settings::Instance().m_enableHdr
++        && !m_stampContext && !cantedDisplay
++        && std::fabs(Settings::Instance().m_encodingGamma - 1.0f) < 1e-4f
++        && m_viewportL.TopLeftX == 0.0f && m_viewportL.TopLeftY == 0.0f
++        && m_viewportR.TopLeftX == m_viewportL.Width && m_viewportR.TopLeftY == 0.0f
++        && m_viewportL.Width == m_viewportR.Width && m_viewportL.Height == m_viewportR.Height
++        && m_viewportL.Width + m_viewportR.Width == m_viewport.Width
++        && m_viewportL.Height == m_viewport.Height;
++
++    ComPtr<ID3D11ShaderResourceView> hybridOwnedSrvs[2];
++    pico_inset::DirectBgEye hybridEyes[2] = {};
++    bool usedHybridScissor = false;
++    ID3D11PixelShader* hybridFallbackFilterL = nullptr;
++    ID3D11PixelShader* hybridFallbackFilterR = nullptr;
++    ID3D11ShaderResourceView* hybridFallbackSrvs[2] = { nullptr, nullptr };
++
++    auto isSrgb8Format = [](DXGI_FORMAT fmt) {
++        return fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
++            || fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
++            || fmt == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
++    };
++
+     for (int i = 0; i < layerCount; i++) {
+         ID3D11Texture2D* textures[2];
+         vr::VRTextureBounds_t bound[2];
+@@ -1034,6 +1085,10 @@ bool FrameRender::RenderFrame(
+ 
+         D3D11_TEXTURE2D_DESC srcDesc;
+         textures[0]->GetDesc(&srcDesc);
++        D3D11_TEXTURE2D_DESC rightDesc = srcDesc;
++        if (textures[1] != textures[0]) {
++            textures[1]->GetDesc(&rightDesc);
++        }
+ 
+         D3D11_SHADER_RESOURCE_VIEW_DESC SRVDesc = {};
+         SRVDesc.Format = srcDesc.Format;
+@@ -1063,8 +1118,10 @@ bool FrameRender::RenderFrame(
+             if (textures[1] == textures[0]) {
+                 shaderResourceView[1] = shaderResourceView[0];
+             } else {
++                D3D11_SHADER_RESOURCE_VIEW_DESC rightSrvDesc = SRVDesc;
++                rightSrvDesc.Format = rightDesc.Format;
+                 hr = m_pD3DRender->GetDevice()->CreateShaderResourceView(
+-                    textures[1], &SRVDesc, ownedSrvs[1].ReleaseAndGetAddressOf()
++                    textures[1], &rightSrvDesc, ownedSrvs[1].ReleaseAndGetAddressOf()
+                 );
+                 if (FAILED(hr)) {
+                     Error("CreateShaderResourceView %p %ls\n", hr, GetErrorStr(hr).c_str());
+@@ -1221,10 +1278,6 @@ bool FrameRender::RenderFrame(
+               1 + (inputColorAdjust * 2) },
+         };
+ 
+-        D3D11_TEXTURE2D_DESC rightDesc = srcDesc;
+-        if (textures[1] != textures[0]) {
+-            textures[1]->GetDesc(&rightDesc);
+-        }
+         auto eyeFilter = [&](int eye, const D3D11_TEXTURE2D_DESC& desc, const D3D11_VIEWPORT& viewport) {
+             if (PicoNeedsDownsample(bound[eye], desc, viewport)) {
+                 return m_pDownsamplePixelShader.Get();
+@@ -1310,9 +1363,142 @@ bool FrameRender::RenderFrame(
+         // Draw
+         //
+ 
++        // Hybrid PDF2 path: verify exact axis-aligned equal-w projection covering both eyes
++        // and valid linear-light sRGB SRVs. When eligible, scissor the FrameRender pass to
++        // only the two 2304x2304 inset centers (cutting 81.69% of intermediate staging fill)
++        // and sample the 1536x1536 backgrounds directly from the original game textures.
++        D3D11_RECT drawScissorL = m_scissorL;
++        D3D11_RECT drawScissorR = m_scissorR;
++        if (canTryHybrid && i == 0 && inputColorAdjust == 0
++            && srcDesc.SampleDesc.Count == 1 && rightDesc.SampleDesc.Count == 1
++            && shaderResourceView[0] && shaderResourceView[1]) {
++            D3D11_SHADER_RESOURCE_VIEW_DESC srvDescL{}, srvDescR{};
++            shaderResourceView[0]->GetDesc(&srvDescL);
++            shaderResourceView[1]->GetDesc(&srvDescR);
++            const int eyeW = static_cast<int>(m_viewportL.Width);
++            const int eyeH = static_cast<int>(m_viewportL.Height);
++            const bool cropsValid =
++                insetCrops[0][0] + pico_inset::Inset <= eyeW
++                && insetCrops[0][1] + pico_inset::Inset <= eyeH
++                && insetCrops[1][0] + pico_inset::Inset <= eyeW
++                && insetCrops[1][1] + pico_inset::Inset <= eyeH;
++
++            auto buildDirectEye = [&](int eye, const DirectX::XMFLOAT4 verts[4],
++                                      const D3D11_TEXTURE2D_DESC& desc,
++                                      ID3D11ShaderResourceView* srv,
++                                      pico_inset::DirectBgEye& out) -> bool {
++                float minW = verts[0].w, maxW = verts[0].w;
++                float px[4], py[4];
++                for (int k = 0; k < 4; ++k) {
++                    if (!std::isfinite(verts[k].x) || !std::isfinite(verts[k].y)
++                        || !std::isfinite(verts[k].w) || verts[k].w <= 1e-4f) {
++                        return false;
++                    }
++                    minW = std::min(minW, verts[k].w);
++                    maxW = std::max(maxW, verts[k].w);
++                    const float ndcX = verts[k].x / verts[k].w;
++                    const float ndcY = verts[k].y / verts[k].w;
++                    px[k] = (ndcX * 0.5f + 0.5f) * m_viewportL.Width;
++                    py[k] = (0.5f - ndcY * 0.5f) * m_viewportL.Height;
++                }
++                if (maxW - minW > 1e-4f * maxW) return false;
++                // v0=(uMin,vMax), v1=(uMax,vMin), v2=(uMax,vMax), v3=(uMin,vMin)
++                if (std::fabs(px[0] - px[3]) > 1e-3f || std::fabs(px[1] - px[2]) > 1e-3f
++                    || std::fabs(py[0] - py[2]) > 1e-3f || std::fabs(py[1] - py[3]) > 1e-3f) {
++                    return false;
++                }
++                const float sx_uMin = 0.5f * (px[0] + px[3]);
++                const float sx_uMax = 0.5f * (px[1] + px[2]);
++                const float sy_vMin = 0.5f * (py[1] + py[3]);
++                const float sy_vMax = 0.5f * (py[0] + py[2]);
++                const float dx = sx_uMax - sx_uMin;
++                const float dy = sy_vMax - sy_vMin;
++                if (std::fabs(dx) < 1.0f || std::fabs(dy) < 1.0f) return false;
++                if (std::min(sx_uMin, sx_uMax) > 0.5f || std::max(sx_uMin, sx_uMax) < m_viewportL.Width - 0.5f
++                    || std::min(sy_vMin, sy_vMax) > 0.5f || std::max(sy_vMin, sy_vMax) < m_viewportL.Height - 0.5f) {
++                    return false;
++                }
++                const auto& b = bound[eye];
++                if (!std::isfinite(b.uMin) || !std::isfinite(b.uMax)
++                    || !std::isfinite(b.vMin) || !std::isfinite(b.vMax)) {
++                    return false;
++                }
++                const float uLo = std::clamp(std::min(b.uMin, b.uMax), 0.0f, 1.0f);
++                const float uHi = std::clamp(std::max(b.uMin, b.uMax), 0.0f, 1.0f);
++                const float vLo = std::clamp(std::min(b.vMin, b.vMax), 0.0f, 1.0f);
++                const float vHi = std::clamp(std::max(b.vMin, b.vMax), 0.0f, 1.0f);
++                const float spanPxX = (uHi - uLo) * float(desc.Width);
++                const float spanPxY = (vHi - vLo) * float(desc.Height);
++                if (spanPxX < 1.0f || spanPxY < 1.0f || spanPxX > 8192.0f || spanPxY > 8192.0f) {
++                    return false;
++                }
++                const float invDx = 1.0f / dx;
++                const float invDy = 1.0f / dy;
++                const float uAt0 = b.uMin + (b.uMax - b.uMin) * ((0.0f - sx_uMin) * invDx);
++                const float uAtW = b.uMin + (b.uMax - b.uMin) * ((m_viewportL.Width - sx_uMin) * invDx);
++                const float vAt0 = b.vMin + (b.vMax - b.vMin) * ((0.0f - sy_vMin) * invDy);
++                const float vAtH = b.vMin + (b.vMax - b.vMin) * ((m_viewportL.Height - sy_vMin) * invDy);
++
++                out.srv = srv;
++                out.src_size[0] = static_cast<int>(desc.Width);
++                out.src_size[1] = static_cast<int>(desc.Height);
++                out.uv_origin[0] = uAt0;
++                out.uv_origin[1] = vAt0;
++                out.uv_span[0] = uAtW - uAt0;
++                out.uv_span[1] = vAtH - vAt0;
++                out.valid_min_px[0] = uLo * float(desc.Width);
++                out.valid_min_px[1] = vLo * float(desc.Height);
++                out.valid_max_px[0] = uHi * float(desc.Width);
++                out.valid_max_px[1] = vHi * float(desc.Height);
++                out.min_texel[0] = std::clamp(int(std::floor(out.valid_min_px[0] + 1e-4f)), 0, int(desc.Width) - 1);
++                out.min_texel[1] = std::clamp(int(std::floor(out.valid_min_px[1] + 1e-4f)), 0, int(desc.Height) - 1);
++                out.max_texel[0] = std::clamp(int(std::ceil(out.valid_max_px[0] - 1e-4f)) - 1, out.min_texel[0], int(desc.Width) - 1);
++                out.max_texel[1] = std::clamp(int(std::ceil(out.valid_max_px[1] - 1e-4f)) - 1, out.min_texel[1], int(desc.Height) - 1);
++                return true;
++            };
++
++            if (cropsValid
++                && srvDescL.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D && isSrgb8Format(srvDescL.Format)
++                && srvDescR.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D && isSrgb8Format(srvDescR.Format)
++                && buildDirectEye(0, vertsL, srcDesc, shaderResourceView[0], hybridEyes[0])
++                && buildDirectEye(1, vertsR, rightDesc, shaderResourceView[1], hybridEyes[1])) {
++                bool sharedOverlap = false;
++                if (textures[0] == textures[1]) {
++                    const bool xOverlap = hybridEyes[0].min_texel[0] <= hybridEyes[1].max_texel[0]
++                        && hybridEyes[1].min_texel[0] <= hybridEyes[0].max_texel[0];
++                    const bool yOverlap = hybridEyes[0].min_texel[1] <= hybridEyes[1].max_texel[1]
++                        && hybridEyes[1].min_texel[1] <= hybridEyes[0].max_texel[1];
++                    sharedOverlap = xOverlap && yOverlap;
++                }
++                if (!sharedOverlap) {
++                    usedHybridScissor = true;
++                    // Keep any frame-created SRVs alive until RenderHybrid() finishes and unbinds them.
++                    hybridOwnedSrvs[0] = ownedSrvs[0];
++                    hybridOwnedSrvs[1] = ownedSrvs[1];
++                    hybridFallbackFilterL = filterLeft;
++                    hybridFallbackFilterR = filterRight;
++                    hybridFallbackSrvs[0] = shaderResourceView[0];
++                    hybridFallbackSrvs[1] = shaderResourceView[1];
++                    drawScissorL = {
++                        static_cast<LONG>(insetCrops[0][0]),
++                        static_cast<LONG>(insetCrops[0][1]),
++                        static_cast<LONG>(insetCrops[0][0] + pico_inset::Inset),
++                        static_cast<LONG>(insetCrops[0][1] + pico_inset::Inset)
++                    };
++                    drawScissorR = {
++                        static_cast<LONG>(eyeW + insetCrops[1][0]),
++                        static_cast<LONG>(insetCrops[1][1]),
++                        static_cast<LONG>(eyeW + insetCrops[1][0] + pico_inset::Inset),
++                        static_cast<LONG>(insetCrops[1][1] + pico_inset::Inset)
++                    };
++                    m_pD3DRender->GetContext()->RSSetState(m_pScissorRasterizerState.Get());
++                }
++            }
++        }
++
+         // Left eye
+         m_pD3DRender->GetContext()->RSSetViewports(1, &m_viewportL);
+-        m_pD3DRender->GetContext()->RSSetScissorRects(1, &m_scissorL);
++        m_pD3DRender->GetContext()->RSSetScissorRects(1, &drawScissorL);
+         m_pD3DRender->GetContext()->DrawIndexed(VERTEX_INDEX_COUNT / 2, 0, 0);
+ 
+         // Right eye
+@@ -1320,11 +1506,15 @@ bool FrameRender::RenderFrame(
+             bindEyeShader(filterRight);
+         }
+         m_pD3DRender->GetContext()->RSSetViewports(1, &m_viewportR);
+-        m_pD3DRender->GetContext()->RSSetScissorRects(1, &m_scissorR);
++        m_pD3DRender->GetContext()->RSSetScissorRects(1, &drawScissorR);
+         m_pD3DRender->GetContext()->DrawIndexed(
+             VERTEX_INDEX_COUNT / 2, (VERTEX_INDEX_COUNT / 2), 0
+         );
+ 
++        if (usedHybridScissor) {
++            m_pD3DRender->GetContext()->RSSetState(nullptr);
++        }
++
+         ID3D11ShaderResourceView* clearSrvs[2] = { nullptr, nullptr };
+         m_pD3DRender->GetContext()->PSSetShaderResources(0, 2, clearSrvs);
+     }
+@@ -1353,12 +1543,58 @@ bool FrameRender::RenderFrame(
+     }
+ 
+     if (m_insetAtlas) {
+-        pico_inset::Crops crops{};
+-        static_assert(sizeof(crops) == 8);
+-        std::memcpy(crops.data(), frame.prefix + 32, sizeof(crops));
+-        const bool drawn = m_insetAtlas->Render(m_pD3DRender->GetContext(), crops);
++        auto* ctx = m_pD3DRender->GetContext();
++        bool drawn = false;
++        if (usedHybridScissor) {
++            if (!m_hybridAtlasLogged) {
++                Info("[P4PW_HYBRID] active=1 eye=%dx%d srcL=%dx%d srcR=%dx%d scissor=2x%dx%d\n",
++                     int(m_viewportL.Width), int(m_viewportL.Height),
++                     hybridEyes[0].src_size[0], hybridEyes[0].src_size[1],
++                     hybridEyes[1].src_size[0], hybridEyes[1].src_size[1],
++                     pico_inset::Inset, pico_inset::Inset);
++                m_hybridAtlasLogged = true;
++            }
++            drawn = m_insetAtlas->RenderHybrid(ctx, hybridEyes, insetCrops);
++            if (!drawn) {
++                // Full-target fallback: redraw both full eyes without scissor before Atlas::Render().
++                ctx->OMSetRenderTargets(1, m_pRenderTargetView.GetAddressOf(), NULL);
++                ctx->OMSetBlendState(m_pBlendStateFirst.Get(), NULL, 0xffffffff);
++                ctx->RSSetState(nullptr);
++                ctx->IASetInputLayout(m_pVertexLayout.Get());
++                UINT fbStride = sizeof(SimpleVertex), fbOffset = 0;
++                ctx->IASetVertexBuffers(0, 1, m_pVertexBuffer.GetAddressOf(), &fbStride, &fbOffset);
++                ctx->IASetIndexBuffer(m_pIndexBuffer.Get(), DXGI_FORMAT_R16_UINT, 0);
++                ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++                ctx->VSSetShader(m_pVertexShader.Get(), nullptr, 0);
++                ctx->PSSetConstantBuffers(0, 1, m_pFrameRenderCBuffer.GetAddressOf());
++                if (hybridFallbackFilterL || hybridFallbackFilterR) {
++                    ctx->PSSetConstantBuffers(1, 1, m_pDownsampleBoundsCBuffer.GetAddressOf());
++                    ctx->PSSetSamplers(1, 1, m_pSamplerClamp.GetAddressOf());
++                }
++                auto* fbSampler = m_pDownsamplePixelShader ? m_pSamplerClamp.Get() : m_pSamplerLinear.Get();
++                ctx->PSSetSamplers(0, 1, &fbSampler);
++                ctx->PSSetShaderResources(0, 2, hybridFallbackSrvs);
++                ctx->PSSetShader(hybridFallbackFilterL ? hybridFallbackFilterL : m_pPixelShader.Get(), nullptr, 0);
++                ctx->RSSetViewports(1, &m_viewportL);
++                ctx->RSSetScissorRects(1, &m_scissorL);
++                ctx->DrawIndexed(VERTEX_INDEX_COUNT / 2, 0, 0);
++                ctx->PSSetShader(hybridFallbackFilterR ? hybridFallbackFilterR : m_pPixelShader.Get(), nullptr, 0);
++                ctx->RSSetViewports(1, &m_viewportR);
++                ctx->RSSetScissorRects(1, &m_scissorR);
++                ctx->DrawIndexed(VERTEX_INDEX_COUNT / 2, VERTEX_INDEX_COUNT / 2, 0);
++                ID3D11ShaderResourceView* fbNone[2] = { nullptr, nullptr };
++                ctx->PSSetShaderResources(0, 2, fbNone);
++                ctx->RSSetViewports(1, &m_viewport);
++                ctx->RSSetScissorRects(1, &m_scissor);
++                drawn = m_insetAtlas->Render(ctx, insetCrops);
++            }
++        } else {
++            drawn = m_insetAtlas->Render(ctx, insetCrops);
++        }
++        hybridOwnedSrvs[0].Reset();
++        hybridOwnedSrvs[1].Reset();
+         EndGpuTiming();
+-        m_pD3DRender->GetContext()->Flush();
++        ctx->Flush();
+         return drawn;
+     }
+ 
+diff --git a/alvr/server_openvr/cpp/platform/win32/FrameRender.h b/alvr/server_openvr/cpp/platform/win32/FrameRender.h
+index 56d2a23..028cd43 100644
+--- a/alvr/server_openvr/cpp/platform/win32/FrameRender.h
++++ b/alvr/server_openvr/cpp/platform/win32/FrameRender.h
+@@ -121,6 +121,9 @@ private:
+ 
+     D3D11_VIEWPORT m_viewportL, m_viewportR, m_viewport;
+     D3D11_RECT m_scissorL, m_scissorR, m_scissor;
++    ComPtr<ID3D11RasterizerState> m_pScissorRasterizerState;
++    bool m_hybridAtlasEnabled = true;
++    bool m_hybridAtlasLogged = false;
+ 
+     // Per-eye filters share the linear clamp sampler and submitted bounds.
+     ComPtr<ID3D11PixelShader> m_pDownsamplePixelShader;
+diff --git a/alvr/server_openvr/cpp/platform/win32/OpenXRRuntime.cpp b/alvr/server_openvr/cpp/platform/win32/OpenXRRuntime.cpp
+index 95d4e8f..05b7225 100644
+--- a/alvr/server_openvr/cpp/platform/win32/OpenXRRuntime.cpp
++++ b/alvr/server_openvr/cpp/platform/win32/OpenXRRuntime.cpp
+@@ -1864,9 +1864,14 @@ static XrResult XRAPI_CALL PpxrDestroySession(XrSession session) {
+     SessionObj* sess = AsSession(session);
+     if (!sess || !sess->instance) return XR_ERROR_HANDLE_INVALID;
+     InstanceObj* inst = sess->instance;
+-    std::lock_guard<std::mutex> lk(inst->mutex);
+-    if (inst->session.get() != sess) return XR_ERROR_HANDLE_INVALID;
+-    inst->session.reset();
++    std::unique_ptr<SessionObj> victim;
++    {
++        std::lock_guard<std::mutex> lk(inst->mutex);
++        if (inst->session.get() != sess) return XR_ERROR_HANDLE_INVALID;
++        victim = std::move(inst->session);
++    }
++    // Destroy session (including CEncoder/VideoEncoderPyroWave teardown) outside inst->mutex.
++    victim.reset();
+     return XR_SUCCESS;
+ }
+ 
+diff --git a/alvr/server_openvr/cpp/platform/win32/PicoInsetAtlas.h b/alvr/server_openvr/cpp/platform/win32/PicoInsetAtlas.h
+index cc70014..73edda4 100644
+--- a/alvr/server_openvr/cpp/platform/win32/PicoInsetAtlas.h
++++ b/alvr/server_openvr/cpp/platform/win32/PicoInsetAtlas.h
+@@ -101,6 +101,90 @@ Planes background_pixel(float4 pos : SV_Position) {
+ }
+ )";
+ 
++// Direct area-box background shader for Hybrid Atlas: samples each eye's
++// original linear-light sRGB game texture using the exact projected eye UV
++// span, while avoiding any cross-eye bleed on shared SBS textures.
++inline constexpr char DirectBgShader[] = R"(
++Texture2D<float4> Src : register(t0);
++SamplerState LinearClamp : register(s0);
++cbuffer DirectBg : register(b0) {
++    int2 tile_origin;
++    int2 src_size;
++    float2 uv_origin;
++    float2 uv_span;
++    float2 valid_min_px;
++    float2 valid_max_px;
++    int2 min_texel;
++    int2 max_texel;
++};
++struct Planes { float y : SV_Target0; float cb : SV_Target1; float cr : SV_Target2; };
++float3 srgb(float3 rgb) {
++    rgb = saturate(rgb);
++    return lerp(1.055 * pow(rgb, 1.0 / 2.4) - 0.055, 12.92 * rgb, rgb < 0.0031308);
++}
++static const float3 Luma = float3(0.2126, 0.7152, 0.0722);
++Planes convert(float3 rgb) {
++    Planes o;
++    o.y = dot(Luma, rgb);
++    o.cb = 128.0/255.0 + dot(float3(-0.1141230, -0.3839162, 0.4980392), rgb);
++    o.cr = 128.0/255.0 + dot(float3(0.4980392, -0.4523718, -0.0456674), rgb);
++    return o;
++}
++float area_weight_f(int i, float lo, float hi) {
++    return max(0.0, min(hi, float(i + 1)) - max(lo, float(i)));
++}
++float2 pair_sample_f(int i, float lo, float hi, int min_idx, int max_idx) {
++    float a = area_weight_f(i, lo, hi);
++    float b = (i + 1 <= max_idx) ? area_weight_f(i + 1, lo, hi) : 0.0;
++    float w = a + b;
++    float coord = (w > 0.0) ? (float(i) + 0.5 + b / w) : (float(i) + 0.5);
++    coord = clamp(coord, float(min_idx) + 0.5, float(max_idx) + 0.5);
++    return float2(coord, w);
++}
++Planes background_pixel_direct(float4 pos : SV_Position) {
++    int2 p = int2(pos.xy) - tile_origin;
++    float2 f0 = float2(p) * (1.0 / float(BG_SIZE));
++    float2 f1 = float2(p + 1) * (1.0 / float(BG_SIZE));
++    float2 u0 = (uv_origin + uv_span * f0) * float2(src_size);
++    float2 u1 = (uv_origin + uv_span * f1) * float2(src_size);
++    float2 lo = clamp(min(u0, u1), valid_min_px, valid_max_px);
++    float2 hi = clamp(max(u0, u1), valid_min_px, valid_max_px);
++    int2 first = clamp(int2(floor(lo)), min_texel, max_texel);
++    int2 last = clamp(int2(ceil(hi)) - 1, first, max_texel);
++    float2 inv_size = rcp(float2(src_size));
++    float3 sum = 0.0;
++    float total_w = 0.0;
++    for (int y = first.y; y <= last.y; y += 2) {
++        float2 sy = pair_sample_f(y, lo.y, hi.y, min_texel.y, max_texel.y);
++        if (sy.y <= 0.0) continue;
++        for (int x = first.x; x <= last.x; x += 2) {
++            float2 sx = pair_sample_f(x, lo.x, hi.x, min_texel.x, max_texel.x);
++            float w = sx.y * sy.y;
++            if (w <= 0.0) continue;
++            float2 uv = float2(sx.x, sy.x) * inv_size;
++            sum += w * Src.SampleLevel(LinearClamp, uv, 0).rgb;
++            total_w += w;
++        }
++    }
++    if (total_w <= 0.0) {
++        float2 mid = clamp(0.5 * (lo + hi), float2(min_texel) + 0.5, float2(max_texel) + 0.5);
++        return convert(srgb(Src.SampleLevel(LinearClamp, mid * inv_size, 0).rgb));
++    }
++    return convert(srgb(sum / total_w));
++}
++)";
++
++struct DirectBgEye {
++    ID3D11ShaderResourceView* srv = nullptr;
++    int src_size[2] = {};
++    float uv_origin[2] = {};
++    float uv_span[2] = {};
++    float valid_min_px[2] = {};
++    float valid_max_px[2] = {};
++    int min_texel[2] = {};
++    int max_texel[2] = {};
++};
++
+ class Atlas {
+     template<typename T> using Ptr = Microsoft::WRL::ComPtr<T>;
+     struct Params {
+@@ -108,11 +192,22 @@ class Atlas {
+         float sharpen_k, pad[3];
+     };
+     static_assert(sizeof(Params) == 48);
++    struct DirectBgParams {
++        int tile_origin[2];
++        int src_size[2];
++        float uv_origin[2];
++        float uv_span[2];
++        float valid_min_px[2];
++        float valid_max_px[2];
++        int min_texel[2];
++        int max_texel[2];
++    };
++    static_assert(sizeof(DirectBgParams) == 64);
+     Ptr<ID3D11ShaderResourceView> source_;
+     Ptr<ID3D11RenderTargetView> targets_[3];
+     Ptr<ID3D11VertexShader> vertex_;
+-    Ptr<ID3D11PixelShader> bg_, inset_, inset_plain_;
+-    Ptr<ID3D11Buffer> params_;
++    Ptr<ID3D11PixelShader> bg_, bg_direct_, inset_, inset_plain_;
++    Ptr<ID3D11Buffer> params_, direct_bg_params_;
+     Ptr<ID3D11SamplerState> sampler_;
+     int width_ = 0, height_ = 0;
+     float k_ = 0.f;
+@@ -165,6 +260,12 @@ public:
+         if (FAILED(hr)) return hr;
+         hr = dev->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, bg_.GetAddressOf());
+         if (FAILED(hr)) return hr;
++        hr = D3DCompile(DirectBgShader, sizeof(DirectBgShader)-1, "PicoInsetDirectBg", macros, nullptr,
++                        "background_pixel_direct", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
++                        code.ReleaseAndGetAddressOf(), shader_errors);
++        if (FAILED(hr)) return hr;
++        hr = dev->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, bg_direct_.GetAddressOf());
++        if (FAILED(hr)) return hr;
+         hr = compile("crop_pixel", "ps_5_0", code, macros);
+         if (FAILED(hr)) return hr;
+         hr = dev->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, inset_.GetAddressOf());
+@@ -179,6 +280,9 @@ public:
+         cb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+         hr = dev->CreateBuffer(&cb, nullptr, params_.GetAddressOf());
+         if (FAILED(hr)) return hr;
++        cb.ByteWidth = sizeof(DirectBgParams);
++        hr = dev->CreateBuffer(&cb, nullptr, direct_bg_params_.GetAddressOf());
++        if (FAILED(hr)) return hr;
+         D3D11_SAMPLER_DESC sampler{};
+         sampler.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+         sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+@@ -228,5 +332,84 @@ public:
+         ctx->OMSetRenderTargets(0, nullptr, nullptr);
+         return true;
+     }
++
++    // Hybrid PDF2 render: background tiles sample each eye's original game sRGB
++    // texture directly via exact area-box filtering, while inset tiles read the
++    // scissored 2304x2304 centers from the composed staging texture (0 LSB center).
++    bool RenderHybrid(ID3D11DeviceContext* ctx, const DirectBgEye eyes[2], const Crops& crops) const {
++        if (!bg_direct_ || !direct_bg_params_) return false;
++        for (int eye = 0; eye < 2; ++eye) {
++            if (crops[eye][0] + Inset > width_ || crops[eye][1] + Inset > height_) return false;
++            if (!eyes[eye].srv || eyes[eye].src_size[0] <= 0 || eyes[eye].src_size[1] <= 0) return false;
++            if (eyes[eye].min_texel[0] < 0 || eyes[eye].max_texel[0] >= eyes[eye].src_size[0]
++                || eyes[eye].min_texel[0] > eyes[eye].max_texel[0]) return false;
++            if (eyes[eye].min_texel[1] < 0 || eyes[eye].max_texel[1] >= eyes[eye].src_size[1]
++                || eyes[eye].min_texel[1] > eyes[eye].max_texel[1]) return false;
++        }
++
++        ID3D11RenderTargetView* dst[] = {targets_[0].Get(), targets_[1].Get(), targets_[2].Get()};
++        if (!skip_clear_ || !gutters_cleared_) {
++            constexpr float zero[4] = {};
++            for (auto* view : dst) ctx->ClearRenderTargetView(view, zero);
++            gutters_cleared_ = true;
++        }
++        ctx->OMSetRenderTargets(3, dst, nullptr);
++        ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
++        ctx->RSSetState(nullptr);
++        ctx->IASetInputLayout(nullptr);
++        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++        ctx->VSSetShader(vertex_.Get(), nullptr, 0);
++        ctx->PSSetSamplers(0, 1, sampler_.GetAddressOf());
++
++        // Pass 1: Background tiles straight from submitted game sRGB textures.
++        ctx->PSSetShader(bg_direct_.Get(), nullptr, 0);
++        ctx->PSSetConstantBuffers(0, 1, direct_bg_params_.GetAddressOf());
++        for (int eye = 0; eye < 2; ++eye) {
++            const auto rect = Tile(eye, false);
++            DirectBgParams data{};
++            data.tile_origin[0] = rect[0];
++            data.tile_origin[1] = rect[1];
++            data.src_size[0] = eyes[eye].src_size[0];
++            data.src_size[1] = eyes[eye].src_size[1];
++            data.uv_origin[0] = eyes[eye].uv_origin[0];
++            data.uv_origin[1] = eyes[eye].uv_origin[1];
++            data.uv_span[0] = eyes[eye].uv_span[0];
++            data.uv_span[1] = eyes[eye].uv_span[1];
++            data.valid_min_px[0] = eyes[eye].valid_min_px[0];
++            data.valid_min_px[1] = eyes[eye].valid_min_px[1];
++            data.valid_max_px[0] = eyes[eye].valid_max_px[0];
++            data.valid_max_px[1] = eyes[eye].valid_max_px[1];
++            data.min_texel[0] = eyes[eye].min_texel[0];
++            data.min_texel[1] = eyes[eye].min_texel[1];
++            data.max_texel[0] = eyes[eye].max_texel[0];
++            data.max_texel[1] = eyes[eye].max_texel[1];
++            const D3D11_VIEWPORT v{float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3]), 0.f, 1.f};
++            ID3D11ShaderResourceView* srv = eyes[eye].srv;
++            ctx->PSSetShaderResources(0, 1, &srv);
++            ctx->RSSetViewports(1, &v);
++            ctx->UpdateSubresource(direct_bg_params_.Get(), 0, nullptr, &data, 0, 0);
++            ctx->Draw(3, 0);
++        }
++
++        // Pass 2: Inset tiles 1:1 from scissored centers in the staging texture.
++        ID3D11PixelShader* inset_shader = k_ > 0.f ? inset_.Get() : inset_plain_.Get();
++        ctx->PSSetShader(inset_shader, nullptr, 0);
++        ctx->PSSetShaderResources(0, 1, source_.GetAddressOf());
++        ctx->PSSetConstantBuffers(0, 1, params_.GetAddressOf());
++        for (int eye = 0; eye < 2; ++eye) {
++            const auto rect = Tile(eye, true);
++            const Params data{{width_, height_}, {eye * width_, 0}, {rect[0], rect[1]},
++                              {crops[eye][0], crops[eye][1]}, k_, {}};
++            const D3D11_VIEWPORT v{float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3]), 0.f, 1.f};
++            ctx->RSSetViewports(1, &v);
++            ctx->UpdateSubresource(params_.Get(), 0, nullptr, &data, 0, 0);
++            ctx->Draw(3, 0);
++        }
++
++        ID3D11ShaderResourceView* none[2] = { nullptr, nullptr };
++        ctx->PSSetShaderResources(0, 2, none);
++        ctx->OMSetRenderTargets(0, nullptr, nullptr);
++        return true;
++    }
+ };
+ } // namespace pico_inset
+diff --git a/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.cpp b/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.cpp
+index 2e10ba2..bb14062 100644
+--- a/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.cpp
++++ b/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.cpp
+@@ -14,6 +14,7 @@
+ #include <dxgi1_2.h>
+ 
+ #include <chrono>
++#include <climits>
+ #include <cstdio>
+ #include <cmath>
+ #include <cstring>
+@@ -248,8 +249,15 @@ void VideoEncoderPyroWave::Initialize() {
+     const bool pdf2Format = m_renderWidth == 4928 && m_renderHeight == 4160 && denseFormat;
+     const char* fast = std::getenv("ALVR_P4PW_PC_FAST");
+     const bool fastEnabled = !fast || std::strcmp(fast, "0") != 0;
++    const char* hostLease = std::getenv("ALVR_P4PW_HOST_LEASE");
++    m_hostLeaseEnabled = !hostLease || std::strcmp(hostLease, "0") != 0;
+     m_pdf2Fast = pdf2Format && Settings::Instance().m_picoInset && fastEnabled;
+     m_denseFast = denseFormat && fastEnabled;
++
++    static std::atomic<uint64_t> s_nextLeaseGeneration{1};
++    m_leaseGate = std::make_shared<LeaseGate>();
++    m_leaseGate->generation = s_nextLeaseGeneration.fetch_add(1, std::memory_order_relaxed);
++    m_leaseGate->encoder = m_pyroEncoder;
+     auto getSemProps = reinterpret_cast<PFN_vkGetPhysicalDeviceExternalSemaphoreProperties>(
+         getProc(instance, "vkGetPhysicalDeviceExternalSemaphoreProperties"));
+     bool canImportTimeline = false;
+@@ -286,9 +294,9 @@ void VideoEncoderPyroWave::Initialize() {
+             L"Failed to create the D3D11 fence ordering render before encode."
+         );
+     }
+-    Info("[P4PW_INTEROP] texture_import=3xR8 sync=%s pdf2_fast=%d dense_fast=%d chroma=%s encoder=%dx%d\n",
++    Info("[P4PW_INTEROP] texture_import=3xR8 sync=%s pdf2_fast=%d dense_fast=%d host_lease=%d chroma=%s encoder=%dx%d\n",
+          m_planeTimeline ? "pdf2_timeline" : "cpu_event", m_pdf2Fast ? 1 : 0, m_denseFast ? 1 : 0,
+-         Chroma444() ? "444" : "420", m_renderWidth, m_renderHeight);
++         m_hostLeaseEnabled ? 1 : 0, Chroma444() ? "444" : "420", m_renderWidth, m_renderHeight);
+     m_fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+     if (m_fenceEvent == nullptr) {
+         throw MakeException("Failed to create the fence event.");
+@@ -416,9 +424,73 @@ bool VideoEncoderPyroWave::WaitForPlanes() {
+     return false;
+ }
+ 
++void VideoEncoderPyroWave::OnLeaseReleased(void* releaseCtx, unsigned long long token) {
++    if (!releaseCtx) return;
++    std::unique_ptr<std::shared_ptr<LeaseGate>> holder(
++        static_cast<std::shared_ptr<LeaseGate>*>(releaseCtx)
++    );
++    auto gate = *holder;
++    if (!gate) return;
++
++    pyrowave_encoder enc = nullptr;
++    {
++        std::lock_guard<std::mutex> lk(gate->mutex);
++        enc = gate->encoder;
++    }
++    if (enc && token != 0) {
++        pyrowave_encoder_release_pdf2_lease(enc, static_cast<uint64_t>(token));
++    }
++    {
++        std::lock_guard<std::mutex> lk(gate->mutex);
++        if (gate->activeToken == static_cast<uint64_t>(token)) {
++            gate->activeToken = 0;
++        }
++    }
++    gate->cv.notify_all();
++}
++
+ void VideoEncoderPyroWave::Shutdown() {
+     BitstreamTap::Stop();
+ 
++    bool drained = true;
++    if (m_leaseGate) {
++        uint64_t gen = 0;
++        {
++            std::lock_guard<std::mutex> lk(m_leaseGate->mutex);
++            m_leaseGate->closing = true;
++            gen = m_leaseGate->generation;
++        }
++        if (DfeFlushLeased && gen != 0) {
++            DfeFlushLeased(gen);
++        }
++        {
++            std::unique_lock<std::mutex> lk(m_leaseGate->mutex);
++            drained = m_leaseGate->cv.wait_for(lk, std::chrono::milliseconds(2000), [&]() {
++                return m_leaseGate->activeToken == 0;
++            });
++            if (drained) {
++                m_leaseGate->encoder = nullptr;
++            }
++        }
++        if (!drained) {
++            // Defensive leak over UAF if the network sender thread is wedged by OS/socket.
++            Error("[P4PW_LEASE] timed out waiting for leased host buffer release (gen=%llu); "
++                  "retaining encoder Vulkan resources to avoid UAF\n",
++                  static_cast<unsigned long long>(gen));
++            m_pyroEncoder = nullptr;
++            for (int i = 0; i < 3; i++) m_pyroImages[i] = nullptr;
++            m_planeTimeline = nullptr;
++            m_pyroDevice = nullptr;
++            if (m_fenceEvent) {
++                CloseHandle(m_fenceEvent);
++                m_fenceEvent = nullptr;
++            }
++            m_leaseGate.reset();
++            return;
++        }
++        m_leaseGate.reset();
++    }
++
+     if (m_pyroEncoder) {
+         pyrowave_encoder_destroy(m_pyroEncoder);
+         m_pyroEncoder = nullptr;
+@@ -749,6 +821,67 @@ void VideoEncoderPyroWave::Transmit(
+     }
+ 
+     if (pdf2 || dense) {
++        // Zero-copy host-buffer lease into the Rust PWS2 latest-frame slot: avoids the
++        // synchronous 2.64 MB pack_dfe memcpy while keeping at most one leased slot so the
++        // next frame always encodes into the alternate slot without blocking.
++        if (m_frameContext.cap && m_hostLeaseEnabled && DfeSendLeased && m_leaseGate) {
++            pyrowave_pdf2_lease lease{};
++            const auto lres = pyrowave_encoder_acquire_pdf2_lease(
++                m_pyroEncoder, m_frameContext.prefix, &lease
++            );
++            ticks[3] = QpcNow();
++            if (lres == PYROWAVE_SUCCESS) {
++                if (!lease.data || lease.codec_bytes < 16
++                    || lease.codec_bytes > rateControl.maximum_bitstream_size
++                    || lease.size != PYROWAVE_PDF2_LEASE_PREFIX_BYTES + lease.codec_bytes
++                    || lease.size > static_cast<size_t>(INT_MAX)) {
++                    pyrowave_encoder_release_pdf2_lease(m_pyroEncoder, lease.token);
++                    Error("[P4PW_FRAME] %s leased frame_rejected bytes=%zu budget=%zu\n",
++                          pdf2 ? "PDF2" : "DENSE", lease.codec_bytes, frameByteBudget);
++                    return;
++                }
++                ticks[4] = QpcNow();
++                bool canHandOff = false;
++                uint64_t generation = 0;
++                {
++                    std::lock_guard<std::mutex> lk(m_leaseGate->mutex);
++                    if (!m_leaseGate->closing && m_leaseGate->activeToken == 0) {
++                        m_leaseGate->activeToken = lease.token;
++                        generation = m_leaseGate->generation;
++                        canHandOff = true;
++                    }
++                }
++                if (canHandOff) {
++                    auto* holder = new std::shared_ptr<LeaseGate>(m_leaseGate);
++                    DfeSendLeased(
++                        &m_frameContext,
++                        static_cast<const unsigned char*>(lease.data),
++                        static_cast<int>(lease.size),
++                        generation,
++                        lease.token,
++                        holder,
++                        &VideoEncoderPyroWave::OnLeaseReleased
++                    );
++                    ticks[5] = QpcNow();
++                    ReportStageTiming(ticks);
++                    if (m_frameCount++ == 0)
++                        Warn("[PYROWAVE] first %s frame: zero-copy leased, %zu bytes, cap %zu\n",
++                             pdf2 ? "PDF2" : "DENSE", lease.codec_bytes, frameByteBudget);
++                    return;
++                }
++                // Closing or unexpected active token race: release and drop cleanly.
++                pyrowave_encoder_release_pdf2_lease(m_pyroEncoder, lease.token);
++                return;
++            }
++            if (lres != PYROWAVE_TIMEOUT) {
++                Error("[P4PW_FRAME] %s lease_acquire_failed result=%d budget=%zu\n",
++                      pdf2 ? "PDF2" : "DENSE", int(lres), frameByteBudget);
++                return;
++            }
++            // Alternate slot still held by network sender: fall back seamlessly to sync copy.
++            m_leaseFallbacks++;
++        }
++
+         // The Vulkan fence covers both counters and payload. DfeSend/VideoSend
+         // copies the borrowed view synchronously into the owned Rust transport buffer.
+         const void* data = nullptr;
+diff --git a/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.h b/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.h
+index f4eb2c3..a3f49bb 100644
+--- a/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.h
++++ b/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.h
+@@ -6,7 +6,9 @@
+ #include "shared/d3drender.h"
+ #include <d3d11_4.h>
+ #include <atomic>
++#include <condition_variable>
+ #include <memory>
++#include <mutex>
+ #include <string>
+ #include <vector>
+ #include <wrl.h>
+@@ -61,6 +63,22 @@ private:
+     std::atomic_bool m_interopFailed{false};
+     bool m_pdf2Fast = false;
+     bool m_denseFast = false;
++    bool m_hostLeaseEnabled = true;
++    uint64_t m_leaseFallbacks = 0;
++
++    // Heap-allocated refcounted lease gate decouples Rust async Drop callback lifetime
++    // from VideoEncoderPyroWave teardown so late releases never UAF `this`.
++    struct LeaseGate {
++        std::mutex mutex;
++        std::condition_variable cv;
++        uint64_t generation = 0;
++        pyrowave_encoder encoder = nullptr;
++        uint64_t activeToken = 0;
++        bool closing = false;
++    };
++    std::shared_ptr<LeaseGate> m_leaseGate;
++    static void OnLeaseReleased(void* releaseCtx, unsigned long long token);
++
+     pyrowave_sync_object m_planeTimeline = nullptr;
+     bool SignalPlanes();
+     bool WaitForPlanes();
+diff --git a/alvr/server_openvr/src/lib.rs b/alvr/server_openvr/src/lib.rs
+index 541cc4e..9c50a3f 100644
+--- a/alvr/server_openvr/src/lib.rs
++++ b/alvr/server_openvr/src/lib.rs
+@@ -664,6 +664,56 @@ pub(crate) extern "C" fn dfe_send(frame: *const FfiDfeFrame, data: *const u8, le
+     }
+ }
+ 
++pub(crate) extern "C" fn dfe_send_leased(
++    frame: *const FfiDfeFrame,
++    data: *const u8,
++    len: i32,
++    generation: u64,
++    token: u64,
++    release_ctx: *mut std::ffi::c_void,
++    release_fn: FfiVideoLeaseReleaseFn,
++) -> bool {
++    let Some(release) = release_fn else {
++        return false;
++    };
++    let release_now = || unsafe { release(release_ctx, token) };
++    if frame.is_null() || data.is_null() || len <= 48 {
++        release_now();
++        return false;
++    }
++    let f = unsafe { &*frame };
++    let total_len = len as usize;
++    let codec_len = total_len - 48;
++    if codec_len == 0 || codec_len > f.cap as usize {
++        release_now();
++        return false;
++    }
++    // Wrap immediately in RAII so any early return or missing context still releases once.
++    let leased = unsafe {
++        alvr_server_core::LeasedVideoBuffer::from_raw(
++            data,
++            total_len,
++            generation,
++            token,
++            release_ctx,
++            release,
++        )
++    };
++    let ts = u64::from_le_bytes(f.prefix[24..32].try_into().unwrap());
++    if let Some(c) = SERVER_CORE_CONTEXT.read().as_ref() {
++        c.send_video_nal_leased(Duration::from_nanos(ts), leased)
++    } else {
++        drop(leased);
++        false
++    }
++}
++
++pub(crate) extern "C" fn dfe_flush_leased(generation: u64) {
++    if let Some(c) = SERVER_CORE_CONTEXT.read().as_ref() {
++        let _ = c.flush_leased_video_frames(generation);
++    }
++}
++
+ #[cfg(test)]
+ #[test]
+ fn dfe_reuse_replaces_every_prefix_and_codec_byte_and_shrinks() {
+@@ -1000,6 +1050,8 @@ pub unsafe extern "C" fn HmdDriverFactory(
+             SetVideoConfigNals = Some(set_video_config_nals);
+             DfeCompose=Some(dfe_compose);
+             DfeSend=Some(dfe_send);
++            DfeSendLeased=Some(dfe_send_leased);
++            DfeFlushLeased=Some(dfe_flush_leased);
+             VideoSend = Some(send_video);
+             GetDynamicEncoderParams = Some(get_dynamic_encoder_params);
+             ReportComposed = Some(report_composed);
+diff --git a/alvr/server_openvr/src/openxr_bridge.rs b/alvr/server_openvr/src/openxr_bridge.rs
+index 971d5a6..e3c96ea 100644
+--- a/alvr/server_openvr/src/openxr_bridge.rs
++++ b/alvr/server_openvr/src/openxr_bridge.rs
+@@ -1,5 +1,6 @@
+ use crate::{
+-    bindings::*, dfe_compose, dfe_send, eye_rotation_rows, gaze_to_center_shift,
++    bindings::*, dfe_compose, dfe_flush_leased, dfe_send, dfe_send_leased, eye_rotation_rows,
++    gaze_to_center_shift,
+     get_dynamic_encoder_params, graphics, pico_steamvr_poll, precise_sleep, props,
+     register_buttons, report_composed, report_present, send_haptics, send_video,
+     set_video_config_nals, shutdown_driver, wait_for_vsync, GAZE_CENTER_SIZE, GAZE_FOV_TAN,
+@@ -794,6 +795,8 @@ pub extern "C" fn ppxr_core_start() -> i32 {
+             SetVideoConfigNals = Some(set_video_config_nals);
+             DfeCompose = Some(dfe_compose);
+             DfeSend = Some(dfe_send);
++            DfeSendLeased = Some(dfe_send_leased);
++            DfeFlushLeased = Some(dfe_flush_leased);
+             VideoSend = Some(send_video);
+             GetDynamicEncoderParams = Some(get_dynamic_encoder_params);
+             ReportComposed = Some(report_composed);

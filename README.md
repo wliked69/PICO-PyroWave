@@ -26,8 +26,8 @@
 | 模块 | 核心能力 |
 | --- | --- |
 | 🥽 **5.6K 双投影注视点渲染（PDF2）** | 支持单眼虚拟 **5120×5120 / 5600×5176**，由中心 **2304×2304** 原生密度高清裁切区 + **1536×1536** 背景双投影组合，打包为 **4928×4160 4:4:4 全色域 CDF 5/3（mode 7）**，获眼动权限后在私有局域网自动跟随视线移动高清区。 |
-| 🚀 **头显端纯免 Root 深度加速** | 无需 Root、无需 KernelSU。Adreno 840 Vulkan 解码支持 **4 槽 `LinkedDeviceHost` 零拷贝直写上传**（UDP 接收流式校验并预建块偏移表，免整帧 `memcpy` 与二次扫描）+ **PDF2 模式 7 命令预录制（Producer Prerecord）** + 瓦片死区跳过 + 稀疏色度合成 + 批量反量化；GLES `P4PW_ATLAS_FAST_OPAQUE` 利用 `GL_EXT_sRGB_write_control` 对 **92.5% 不透明合成像素**跳过 `sRGB→Linear→sRGB` 三次 `pow(2.4)` 往返并消除动态向量索引；默认免 Root 自动相位锁定（`-500 µs`）稳满 **90.0 FPS**。 |
-| 🖥️ **跨显卡通用 PC 端深度编码与渲染提速** | 无显卡型号白名单，面向 **AMD / NVIDIA / Intel** 全系显卡：跳过每帧 293 MB 无谓 D3D11 清屏 + 绑定纹理所有者的 D3D11 SRV 缓存（免每帧重复创建/销毁 SRV）+ 无锐化零分支着色器；Vulkan 编码器采用 **16-bit RDO 代际标记**与 `block_packing` 精确尾字节补零（消灭每帧 **36.2 MB** 无效显存清零）、**CDF 5/3 窄外框（`APRON=2`）+ PDF2 L0–L3 DWT 护边跳过**（减少 36.5% 纹理采样）、**Quant Q0/整数位掩码重建 + 合并子组归约**、**32×32 细粒度死区跳过**、Vulkan `ImageView` 缓存与固定 CSF 权重预计算；传输层 **3 路并行硬件 CRC32C**（x86_64 SSE4.2 + ARM64 CRC）；控制台最小化/失焦后台零重绘零轮询。 |
+| 🚀 **头显端纯免 Root 深度加速** | 无需 Root、无需 KernelSU。Adreno 840 Vulkan 解码支持 **4 槽 `LinkedDeviceHost` 零拷贝直写上传**（UDP 接收流式校验并预建块偏移表，免整帧 `memcpy` 与二次扫描）+ **PDF2 模式 7 命令预录制（Producer Prerecord）** + 瓦片死区跳过 + 稀疏色度合成 + 批量反量化；GLES `P4PW_ATLAS_FAST_OPAQUE` 利用 `GL_EXT_sRGB_write_control` 对 **92.5% 不透明合成像素**跳过 `sRGB→Linear→sRGB` 三次 `pow(2.4)` 往返并消除动态向量索引；内置同设备原生 Vulkan PDF2 合成引擎（`pyroclient_create_vk_present` / `vk_atlas_present` SPIR-V，无 AHB/GLES，默认保持安全极速 GLES，支持 `debug.p4pw.vk_present=1` 实机 `XR_KHR_vulkan_enable2` 探针）；默认免 Root 自动相位锁定（`-500 µs`）稳满 **90.0 FPS**。 |
+| 🖥️ **跨显卡通用 PC 端深度编码与渲染提速** | 无显卡型号白名单，面向 **AMD / NVIDIA / Intel** 全系显卡：**FrameRender 混合裁剪（Hybrid Atlas）**利用精确 Scissor 仅渲染 2 个 `2304×2304` 中心高清区（砍掉 **81.69%** 11200×5176 中间绘制面积与 ~189 MB/帧写带宽，中心 0 LSB），外围 `1536×1536` 背景直接在线性光下按精确投影顶点面积盒滤采样原始游戏纹理（零串眼、支持翻转/SBS/独立双眼）；**Host 双槽 RAII 零拷贝交接**（`pyrowave_encoder_acquire_pdf2_lease` + `VideoPayload::Leased`）消灭每帧 2.64 MB 同步 `pack_dfe` `memcpy`；跳过每帧 293 MB 无谓 D3D11 清屏 + 绑定纹理所有者的 D3D11 SRV 缓存 + 无锐化零分支着色器；Vulkan 编码器采用 **16-bit RDO 代际标记**与精确尾字节补零（消灭每帧 **36.2 MB** 无效显存清零）、**CDF 5/3 窄外框（`APRON=2`）+ PDF2 L0–L3 DWT 护边跳过**、**Quant 整数位掩码重建 + 合并子组归约**、**32×32 细粒度死区跳过**、Vulkan `ImageView` 缓存与固定 CSF 权重预计算；传输层 **3 路并行硬件 CRC32C**；控制台最小化/失焦后台零重绘零轮询。 |
 | 📡 **高带宽低延迟传输（PWS2）** | UDP 帧级 pacing + Windows UDP 分段批量发送（GSO）+ O(1) `Protection::Off` 快速通道 + 4 槽接收端帧缓冲池；固定码率可调 **100–4000 Mbps**，实测在 Wi-Fi 7 6 GHz 320 MHz 下稳定跑满 **2200 Mbps**。 |
 | 🔌 **SteamVR 默认推荐 + 可选独立 OpenXR（PPXR）** | 默认推荐通过 **SteamVR OpenXR** 游玩（兼容性最佳，覆盖全部 SteamVR / OpenVR 与 OpenXR 游戏）；同时内置独立 PC 端 OpenXR 运行时 **PPXR**（`driver_alvr_server.dll` 导出 `xrNegotiateLoaderRuntimeInterface` + `ppxr_openxr.json`），支持 **D3D11 / D3D12 / Vulkan** 原生 OpenXR 游戏免 SteamVR 直连 PyroWave 90 Hz / 5.6K 4:4:4 管线，控制台支持可靠提权、回读核验与一键切回 SteamVR / 恢复原运行时。 |
 | 🪟 **待机透视大厅（Passthrough Lobby）** | 未进入 VR 串流时，头显端自动启用 OpenXR `ALPHA_BLEND` 真实环境透视（无 `ALPHA_BLEND` 时自动回退独立透视层）+ 悬浮深色毛玻璃中文提示卡片，彻底告别待机黑屏；进入 VR 游戏串流后无缝切回不透明低延迟画面。 |
@@ -113,7 +113,9 @@ Windows 端控制台已移除全部非 PICO Space Pro 的串流选项与有线�
 | **每帧无效显存清零** | `~330 MB/帧` | `36.2 MB/帧` | **`~0.25 MB/帧`** | 消灭 293 MB D3D11 清屏 + 36.2 MB Vulkan 清零 |
 | **Atlas 渲染 → 整帧出包（p50 / p90）** | `2.624 ms` | `2.163 / 2.441 ms` | **`2.019 / 2.235 ms`** | **−23.1%（−0.61 ms）**（较 `f07a03d` 再降 **−0.14 ms / p90 −0.21 ms**） |
 | **含传输层拷贝总耗时（p50 / p90）** | `2.721 ms` | `2.297 / 2.562 ms` | **`2.148 / 2.363 ms`** | **−21.1%（−0.57 ms）**（另附 3 路并行硬件 CRC32C 加速发包与收包） |
-| **像素零差异门禁** | Timeline & `cpu_event` | 8/8 PASS + 4/4 ABBA | **8/8 PASS + 4/4 ABBA** | 全部 **46,006,272 样本 0 LSB 差异，PSNR +∞** |
+| **Host 双槽 RAII 零拷贝交接（2.64 MB / 90 Hz ABBA）** | `133.0 / 237.0 µs`（同步 `memcpy`） | `133.0 / 237.0 µs` | **`6.1 / 8.7 µs`** | **−95.4%（−126.9 µs）**；全编码+交接 `1.865 → 1.702 ms`（**−0.163 ms**），0 字节差异 |
+| **D3D11 合成 + Atlas 构建（Hybrid Scissor ABBA）** | `0.956 ms`（5.6K 1:1）<br/>`1.210 ms`（4K 5-tap 升采样） | 同左 | **`0.626 ms`**（5.6K 1:1）<br/>**`0.442 ms`**（4K 5-tap 升采样） | **−34.5%（−0.330 ms）** / **−63.5%（−0.768 ms）**；中心 `2×2304×2304` **0 LSB**，SBS **0 串眼** |
+| **像素零差异门禁** | Timeline & `cpu_event` | 8/8 PASS + 4/4 ABBA | **8/8 PASS + 4/4 ABBA + SPIR-V 验证** | 全部 **46,006,272 样本 0 LSB 差异，PSNR +∞** |
 
 > 完整实验记录与复现命令见 [docs/HANDOFF.md](docs/HANDOFF.md)、[docs/PICO-DUAL-INSET.md](docs/PICO-DUAL-INSET.md) 与 [docs/PICO-PHASE-B.md](docs/PICO-PHASE-B.md)。
 

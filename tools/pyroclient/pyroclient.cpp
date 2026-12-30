@@ -34,6 +34,8 @@
 #include "convert_frag_spv.h"
 #include "fuse_color_frag_spv.h"
 #include "fuse_color_fp16_frag_spv.h"
+#include "vk_atlas_present_vert_spv.h"
+#include "vk_atlas_present_frag_spv.h"
 
 #define TAG "pyroclient"
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
@@ -76,11 +78,33 @@ struct Slot {
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;
     VkDescriptorSet set = VK_NULL_HANDLE;
+    VkDescriptorSet vk_present_set = VK_NULL_HANDLE;
     VkFramebuffer framebuffer = VK_NULL_HANDLE;
     bool first_use = true;
+    uint64_t generation = 0;
+    uint32_t width = 0, height = 0;
     VkSemaphore released = VK_NULL_HANDLE;
     bool release_registered = false;
 };
+
+struct VkPresentTargetCache {
+    uint64_t image_handle = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkImageView view = VK_NULL_HANDLE;
+    VkFramebuffer framebuffer = VK_NULL_HANDLE;
+};
+
+struct VkAtlasPresentPushConstants {
+    int32_t tile[4];
+    float target_size[2];
+    float feather;
+    int32_t plane_half_w;
+    int32_t srgb_output;
+    int32_t pad[3];
+};
+static_assert(sizeof(VkAtlasPresentPushConstants) == 48, "push constant ABI");
 
 uint32_t find_memory_type(VkPhysicalDevice gpu, uint32_t bits, VkMemoryPropertyFlags want) {
     VkPhysicalDeviceMemoryProperties props;
@@ -108,13 +132,20 @@ struct pyroclient {
     VkInstance instance = VK_NULL_HANDLE;
     VkPhysicalDevice gpu = VK_NULL_HANDLE;
     VkDevice device = VK_NULL_HANDLE;
+    bool owns_vk_device = true;
+    bool local_vk_ring = false;
     uint32_t family = 0;
+    uint32_t queue_index = 0;
     VkQueue queue = VK_NULL_HANDLE;
     double ns_per_tick = 1.0;
 
     // The create infos must outlive the pyrowave_device.
     VkApplicationInfo app_info{};
     VkInstanceCreateInfo instance_info{};
+    std::vector<std::string> instance_ext_storage;
+    std::vector<const char *> instance_ext_ptrs;
+    std::vector<std::string> device_ext_storage;
+    pyrowave_device_create_queue_info borrowed_queue_info{};
     float queue_priority = 1.0f;
     VkDeviceQueueGlobalPriorityCreateInfoKHR queue_global_priority{};
     // [0] the graphics family (Granite requires one); [1] the LPAC family when debug.q3pw.lpac applies.
@@ -203,6 +234,20 @@ struct pyroclient {
 
     std::vector<Slot> ring;
     uint32_t next_slot = 0;
+    uint64_t next_slot_generation = 1;
+
+    // Same-device native Vulkan PDF2 composite pipeline (used when local_vk_ring == true).
+    VkFormat vk_present_format = VK_FORMAT_UNDEFINED;
+    VkSampler vk_present_sampler = VK_NULL_HANDLE;
+    VkDescriptorSetLayout vk_present_set_layout = VK_NULL_HANDLE;
+    VkDescriptorPool vk_present_desc_pool = VK_NULL_HANDLE;
+    VkPipelineLayout vk_present_pipeline_layout = VK_NULL_HANDLE;
+    VkRenderPass vk_present_render_pass = VK_NULL_HANDLE;
+    VkPipeline vk_present_pipeline = VK_NULL_HANDLE;
+    VkCommandBuffer vk_present_cmd = VK_NULL_HANDLE;
+    VkFence vk_present_fence = VK_NULL_HANDLE;
+    VkQueryPool vk_present_queries = VK_NULL_HANDLE;
+    std::vector<VkPresentTargetCache> vk_present_targets;
 
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
@@ -235,9 +280,13 @@ struct pyroclient {
     bool abandon_prepared(uint64_t generation);
 
     bool create_device();
+    bool create_borrowed_vk_device(const pyroclient_vk_present_create_info &info);
     bool create_planes();
     bool create_convert();
     bool create_fragment_convert();
+    bool create_vk_present_pipeline();
+    bool create_local_vk_slot(Slot &s);
+    VkPresentTargetCache *get_or_create_vk_target(uint64_t image_handle, uint32_t w, uint32_t h, VkFormat fmt);
     bool create_fuse_color();
     void destroy_fuse_color();
     bool create_slot(Slot &s);
@@ -1066,11 +1115,23 @@ bool pyroclient::record_commands(Slot &s) {
     vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queries, 0);
     pyrowave_gpu_buffers frame_buffers = buffers;
     if (present_ycbcr) {
-        // PyroWave writes this slot directly: take it back from GLES before the decode.
-        image_barrier(cmd, s.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT,
-                      VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                      s.first_use ? VK_QUEUE_FAMILY_IGNORED : VK_QUEUE_FAMILY_FOREIGN_EXT,
-                      s.first_use ? VK_QUEUE_FAMILY_IGNORED : family);
+        if (local_vk_ring) {
+            // Same-device local mode-7 ring: zero AHB, zero FOREIGN queue transfer.
+            image_barrier(cmd, s.image,
+                          s.first_use ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                          VK_IMAGE_LAYOUT_GENERAL,
+                          s.first_use ? 0 : VK_ACCESS_SHADER_READ_BIT,
+                          VK_ACCESS_SHADER_WRITE_BIT,
+                          s.first_use ? (VkPipelineStageFlags)VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
+                                      : (VkPipelineStageFlags)VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        } else {
+            // PyroWave writes this slot directly: take it back from GLES before the decode.
+            image_barrier(cmd, s.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT,
+                          VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                          s.first_use ? VK_QUEUE_FAMILY_IGNORED : VK_QUEUE_FAMILY_FOREIGN_EXT,
+                          s.first_use ? VK_QUEUE_FAMILY_IGNORED : family);
+        }
         s.first_use = false;
         for (int i = 0; i < (present_444 ? 3 : 2); i++) {
             pyrowave_image_view &v = frame_buffers.planes[i];
@@ -1085,9 +1146,15 @@ bool pyroclient::record_commands(Slot &s) {
     vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries, 1);
     if (present_ycbcr) {
         vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries, 2);
-        image_barrier(cmd, s.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT, 0,
-                      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, family,
-                      VK_QUEUE_FAMILY_FOREIGN_EXT);
+        if (local_vk_ring) {
+            image_barrier(cmd, s.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                          VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+        } else {
+            image_barrier(cmd, s.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT, 0,
+                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, family,
+                          VK_QUEUE_FAMILY_FOREIGN_EXT);
+        }
         VK_TRY(vkEndCommandBuffer(cmd));
         return true;
     }
@@ -1302,12 +1369,33 @@ void pyroclient::destroy_slot(Slot &s) {
 }
 
 void pyroclient::destroy() {
-    if (device) vkDeviceWaitIdle(device);
+    if (device) {
+        if (owns_vk_device) {
+            vkDeviceWaitIdle(device);
+        } else if (queue) {
+            vkQueueWaitIdle(queue);
+        }
+    }
     // B has never been submitted. Reset its borrowed command before Granite can
     // advance/destruct its retained staging context. No unexecuted Granite GPU
     // queries exist: the prototype disabled those before the first recording.
     if (prerecord_enabled && prerecord.prepared.slot < 3 && spare_cmd) {
         vkResetCommandBuffer(spare_cmd, 0);
+    }
+    if (device) {
+        for (auto &t : vk_present_targets) {
+            if (t.framebuffer) vkDestroyFramebuffer(device, t.framebuffer, nullptr);
+            if (t.view) vkDestroyImageView(device, t.view, nullptr);
+        }
+        vk_present_targets.clear();
+        if (vk_present_pipeline) vkDestroyPipeline(device, vk_present_pipeline, nullptr);
+        if (vk_present_render_pass) vkDestroyRenderPass(device, vk_present_render_pass, nullptr);
+        if (vk_present_pipeline_layout) vkDestroyPipelineLayout(device, vk_present_pipeline_layout, nullptr);
+        if (vk_present_desc_pool) vkDestroyDescriptorPool(device, vk_present_desc_pool, nullptr);
+        if (vk_present_set_layout) vkDestroyDescriptorSetLayout(device, vk_present_set_layout, nullptr);
+        if (vk_present_sampler) vkDestroySampler(device, vk_present_sampler, nullptr);
+        if (vk_present_queries) vkDestroyQueryPool(device, vk_present_queries, nullptr);
+        if (vk_present_fence) vkDestroyFence(device, vk_present_fence, nullptr);
     }
     if (ready_semaphore) vkDestroySemaphore(device, ready_semaphore, nullptr);
     if (decoder) pyrowave_decoder_destroy(decoder);
@@ -1331,8 +1419,312 @@ void pyroclient::destroy() {
     if (fence) vkDestroyFence(device, fence, nullptr);
     if (pool) vkDestroyCommandPool(device, pool, nullptr);
     if (pyro) pyrowave_device_destroy(pyro);
-    if (device) vkDestroyDevice(device, nullptr);
-    if (instance) vkDestroyInstance(instance, nullptr);
+    if (owns_vk_device) {
+        if (device) vkDestroyDevice(device, nullptr);
+        if (instance) vkDestroyInstance(instance, nullptr);
+    }
+}
+
+bool pyroclient::create_borrowed_vk_device(const pyroclient_vk_present_create_info &info) {
+    owns_vk_device = false;
+    local_vk_ring = true;
+    instance = reinterpret_cast<VkInstance>(info.vk_instance);
+    gpu = reinterpret_cast<VkPhysicalDevice>(info.vk_physical_device);
+    device = reinterpret_cast<VkDevice>(info.vk_device);
+    family = info.queue_family_index;
+    queue_index = info.queue_index;
+    queue = reinterpret_cast<VkQueue>(info.vk_queue);
+    if (!instance || !gpu || !device || !queue) {
+        LOGE("[P4PW_VK_PRESENT] missing external Vulkan handles");
+        return false;
+    }
+
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(gpu, &props);
+    max_image_dim_2d = props.limits.maxImageDimension2D;
+    ns_per_tick = props.limits.timestampPeriod;
+    if (!fits_image(width, height)) {
+        LOGE("[P4PW_VK_PRESENT] geometry %ux%u exceeds Vulkan 2D limit %u", width, height, max_image_dim_2d);
+        return false;
+    }
+
+    uint32_t fc = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(gpu, &fc, nullptr);
+    if (family >= fc) {
+        LOGE("[P4PW_VK_PRESENT] invalid queue family %u (count=%u)", family, fc);
+        return false;
+    }
+    std::vector<VkQueueFamilyProperties> fams(fc);
+    vkGetPhysicalDeviceQueueFamilyProperties(gpu, &fc, fams.data());
+    const VkQueueFlags need = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+    if ((fams[family].queueFlags & need) != need) {
+        LOGE("[P4PW_VK_PRESENT] queue family %u lacks graphics+compute flags (0x%x)", family, unsigned(fams[family].queueFlags));
+        return false;
+    }
+
+    // Deep-copy create infos and feature chain so all pointers stay alive for Granite's Context lifetime.
+    app_info = { VK_STRUCTURE_TYPE_APPLICATION_INFO };
+    app_info.pApplicationName = "pyroclient-vk-present";
+    app_info.apiVersion = info.api_version ? info.api_version : VK_API_VERSION_1_3;
+
+    instance_ext_storage.clear();
+    instance_ext_ptrs.clear();
+    for (uint32_t i = 0; i < info.instance_extension_count; ++i) {
+        if (info.instance_extensions && info.instance_extensions[i]) {
+            instance_ext_storage.emplace_back(info.instance_extensions[i]);
+        }
+    }
+    for (const auto &s : instance_ext_storage) instance_ext_ptrs.push_back(s.c_str());
+
+    instance_info = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
+    instance_info.pApplicationInfo = &app_info;
+    instance_info.enabledExtensionCount = uint32_t(instance_ext_ptrs.size());
+    instance_info.ppEnabledExtensionNames = instance_ext_ptrs.empty() ? nullptr : instance_ext_ptrs.data();
+
+    device_ext_storage.clear();
+    device_extensions.clear();
+    for (uint32_t i = 0; i < info.device_extension_count; ++i) {
+        if (info.device_extensions && info.device_extensions[i]) {
+            device_ext_storage.emplace_back(info.device_extensions[i]);
+        }
+    }
+    for (const auto &s : device_ext_storage) device_extensions.push_back(s.c_str());
+
+    queue_priority = 1.0f;
+    queue_infos[0] = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
+    queue_infos[0].queueFamilyIndex = family;
+    queue_infos[0].queueCount = queue_index + 1;
+    queue_infos[0].pQueuePriorities = &queue_priority;
+
+    f13 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
+    f12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+    f11 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES };
+    f2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+    f2.pNext = &f11; f11.pNext = &f12; f12.pNext = &f13;
+    vkGetPhysicalDeviceFeatures2(gpu, &f2);
+
+    device_info = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
+    device_info.pNext = &f2;
+    device_info.queueCreateInfoCount = 1;
+    device_info.pQueueCreateInfos = queue_infos;
+    device_info.enabledExtensionCount = uint32_t(device_extensions.size());
+    device_info.ppEnabledExtensionNames = device_extensions.empty() ? nullptr : device_extensions.data();
+
+    borrowed_queue_info.queue = queue;
+    borrowed_queue_info.familyIndex = family;
+    borrowed_queue_info.index = queue_index;
+
+    pyrowave_device_create_info pi = {};
+    pi.GetInstanceProcAddr = info.vk_get_instance_proc_addr
+        ? reinterpret_cast<PFN_vkGetInstanceProcAddr>(info.vk_get_instance_proc_addr)
+        : vkGetInstanceProcAddr;
+    pi.instance = instance;
+    pi.physical_device = gpu;
+    pi.device = device;
+    pi.instance_create_info = &instance_info;
+    pi.device_create_info = &device_info;
+    pi.queue_info = &borrowed_queue_info;
+    pi.queue_info_count = 1;
+    PW_TRY(pyrowave_create_device(&pi, &pyro));
+
+    fragment_path = false;
+    PW_TRY(pyrowave_device_set_queue_type(pyro, VK_QUEUE_COMPUTE_BIT));
+
+    VkCommandPoolCreateInfo pool_info = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+    pool_info.queueFamilyIndex = family;
+    pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    VK_TRY(vkCreateCommandPool(device, &pool_info, nullptr, &pool));
+    VkCommandBufferAllocateInfo ca = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+    ca.commandPool = pool; ca.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ca.commandBufferCount = 1;
+    VK_TRY(vkAllocateCommandBuffers(device, &ca, &cmd));
+    VK_TRY(vkAllocateCommandBuffers(device, &ca, &vk_present_cmd));
+    VkFenceCreateInfo fi = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    VK_TRY(vkCreateFence(device, &fi, nullptr, &fence));
+    VK_TRY(vkCreateFence(device, &fi, nullptr, &vk_present_fence));
+    VkQueryPoolCreateInfo qi = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+    qi.queryType = VK_QUERY_TYPE_TIMESTAMP; qi.queryCount = 3;
+    VK_TRY(vkCreateQueryPool(device, &qi, nullptr, &queries));
+    qi.queryCount = 2;
+    VK_TRY(vkCreateQueryPool(device, &qi, nullptr, &vk_present_queries));
+    return true;
+}
+
+bool pyroclient::create_vk_present_pipeline() {
+    if (vk_present_format == VK_FORMAT_UNDEFINED) vk_present_format = VK_FORMAT_R8G8B8A8_SRGB;
+
+    VkSamplerCreateInfo si = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+    si.magFilter = si.minFilter = VK_FILTER_NEAREST;
+    si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    VK_TRY(vkCreateSampler(device, &si, nullptr, &vk_present_sampler));
+
+    VkDescriptorSetLayoutBinding binding = {};
+    binding.binding = 0;
+    binding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    binding.descriptorCount = 1;
+    binding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    VkDescriptorSetLayoutCreateInfo dsl = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+    dsl.bindingCount = 1; dsl.pBindings = &binding;
+    VK_TRY(vkCreateDescriptorSetLayout(device, &dsl, nullptr, &vk_present_set_layout));
+
+    VkPushConstantRange pc = { VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(VkAtlasPresentPushConstants) };
+    VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+    pli.setLayoutCount = 1; pli.pSetLayouts = &vk_present_set_layout;
+    pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &pc;
+    VK_TRY(vkCreatePipelineLayout(device, &pli, nullptr, &vk_present_pipeline_layout));
+
+    VkAttachmentDescription att = {};
+    att.format = vk_present_format;
+    att.samples = VK_SAMPLE_COUNT_1_BIT;
+    att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    att.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    att.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    VkAttachmentReference ref = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+    VkSubpassDescription subpass = {};
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.colorAttachmentCount = 1; subpass.pColorAttachments = &ref;
+    VkRenderPassCreateInfo rp = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
+    rp.attachmentCount = 1; rp.pAttachments = &att;
+    rp.subpassCount = 1; rp.pSubpasses = &subpass;
+    VK_TRY(vkCreateRenderPass(device, &rp, nullptr, &vk_present_render_pass));
+
+    VkShaderModule modules[2] = {};
+    VkShaderModuleCreateInfo sm = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+    sm.codeSize = sizeof(VK_ATLAS_PRESENT_VERT_SPV); sm.pCode = VK_ATLAS_PRESENT_VERT_SPV;
+    VK_TRY(vkCreateShaderModule(device, &sm, nullptr, &modules[0]));
+    sm.codeSize = sizeof(VK_ATLAS_PRESENT_FRAG_SPV); sm.pCode = VK_ATLAS_PRESENT_FRAG_SPV;
+    if (vkCreateShaderModule(device, &sm, nullptr, &modules[1]) != VK_SUCCESS) {
+        vkDestroyShaderModule(device, modules[0], nullptr);
+        return false;
+    }
+
+    VkPipelineShaderStageCreateInfo stages[2] = {};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT; stages[0].module = modules[0]; stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; stages[1].module = modules[1]; stages[1].pName = "main";
+
+    VkPipelineVertexInputStateCreateInfo vertex = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+    VkPipelineInputAssemblyStateCreateInfo assembly = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
+    assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo vp = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
+    vp.viewportCount = 1; vp.scissorCount = 1;
+    VkDynamicState dyn_states[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+    VkPipelineDynamicStateCreateInfo dyn = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
+    dyn.dynamicStateCount = 2; dyn.pDynamicStates = dyn_states;
+    VkPipelineRasterizationStateCreateInfo raster = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
+    raster.polygonMode = VK_POLYGON_MODE_FILL; raster.cullMode = VK_CULL_MODE_NONE; raster.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo samples = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
+    samples.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendAttachmentState blend = {};
+    blend.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
+                         | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    VkPipelineColorBlendStateCreateInfo blends = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
+    blends.attachmentCount = 1; blends.pAttachments = &blend;
+
+    VkGraphicsPipelineCreateInfo gp = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
+    gp.stageCount = 2; gp.pStages = stages;
+    gp.pVertexInputState = &vertex;
+    gp.pInputAssemblyState = &assembly;
+    gp.pViewportState = &vp;
+    gp.pRasterizationState = &raster;
+    gp.pMultisampleState = &samples;
+    gp.pColorBlendState = &blends;
+    gp.pDynamicState = &dyn;
+    gp.layout = vk_present_pipeline_layout;
+    gp.renderPass = vk_present_render_pass;
+    VkResult res = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gp, nullptr, &vk_present_pipeline);
+    vkDestroyShaderModule(device, modules[0], nullptr);
+    vkDestroyShaderModule(device, modules[1], nullptr);
+    if (res != VK_SUCCESS) {
+        LOGE("[P4PW_VK_PRESENT] vkCreateGraphicsPipelines failed: %d", int(res));
+        return false;
+    }
+
+    VkDescriptorPoolSize pool_size = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, uint32_t(ring.size()) };
+    VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+    dpi.maxSets = uint32_t(ring.size());
+    dpi.poolSizeCount = 1; dpi.pPoolSizes = &pool_size;
+    VK_TRY(vkCreateDescriptorPool(device, &dpi, nullptr, &vk_present_desc_pool));
+    return true;
+}
+
+bool pyroclient::create_local_vk_slot(Slot &s) {
+    const uint32_t slot_w = present_width();
+    const uint32_t slot_h = height / 2;
+    if (!fits_image(slot_w, slot_h)) return false;
+    Plane img{};
+    if (!create_plain_image(gpu, device, VK_FORMAT_R8G8B8A8_UNORM, slot_w, slot_h,
+                            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, img)) {
+        return false;
+    }
+    s.ahb = nullptr;
+    s.image = img.image;
+    s.memory = img.memory;
+    s.view = img.view;
+    s.width = slot_w;
+    s.height = slot_h;
+    s.first_use = true;
+    s.generation = 0;
+
+    VkDescriptorSetAllocateInfo sa = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    sa.descriptorPool = vk_present_desc_pool;
+    sa.descriptorSetCount = 1;
+    sa.pSetLayouts = &vk_present_set_layout;
+    VK_TRY(vkAllocateDescriptorSets(device, &sa, &s.vk_present_set));
+    VkDescriptorImageInfo di = {};
+    di.sampler = vk_present_sampler;
+    di.imageView = s.view;
+    di.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkWriteDescriptorSet w = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+    w.dstSet = s.vk_present_set;
+    w.dstBinding = 0;
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    w.pImageInfo = &di;
+    vkUpdateDescriptorSets(device, 1, &w, 0, nullptr);
+    return true;
+}
+
+VkPresentTargetCache *pyroclient::get_or_create_vk_target(uint64_t image_handle, uint32_t w, uint32_t h, VkFormat fmt) {
+    for (auto &t : vk_present_targets) {
+        if (t.image_handle == image_handle && t.width == w && t.height == h && t.format == fmt)
+            return &t;
+    }
+    if (vk_present_targets.size() >= 32) {
+        for (auto &t : vk_present_targets) {
+            if (t.framebuffer) vkDestroyFramebuffer(device, t.framebuffer, nullptr);
+            if (t.view) vkDestroyImageView(device, t.view, nullptr);
+        }
+        vk_present_targets.clear();
+    }
+    VkPresentTargetCache entry{};
+    entry.image_handle = image_handle;
+    entry.width = w;
+    entry.height = h;
+    entry.format = fmt;
+    VkImage img = reinterpret_cast<VkImage>(static_cast<uintptr_t>(image_handle));
+    VkImageViewCreateInfo vi = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+    vi.image = img;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = fmt;
+    vi.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+    if (vkCreateImageView(device, &vi, nullptr, &entry.view) != VK_SUCCESS) return nullptr;
+    VkFramebufferCreateInfo fb = { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
+    fb.renderPass = vk_present_render_pass;
+    fb.attachmentCount = 1;
+    fb.pAttachments = &entry.view;
+    fb.width = w;
+    fb.height = h;
+    fb.layers = 1;
+    if (vkCreateFramebuffer(device, &fb, nullptr, &entry.framebuffer) != VK_SUCCESS) {
+        vkDestroyImageView(device, entry.view, nullptr);
+        return nullptr;
+    }
+    vk_present_targets.push_back(entry);
+    return &vk_present_targets.back();
 }
 
 static_assert(sizeof(pyroclient_frame_info) == 48, "native frame timing ABI size");
@@ -1683,7 +2075,192 @@ extern "C" int pyroclient_vk_present_capabilities(pyroclient *c, uint32_t *out_q
     if (!c || !c->device) return -1;
     if (out_queue_family) *out_queue_family = c->family;
     if (out_present_layout) *out_present_layout = uint32_t(pyroclient_present_layout(c));
-    return c->present_ycbcr ? 1 : 0;
+    return c->present_ycbcr ? (c->local_vk_ring ? 2 : 1) : 0;
+}
+
+extern "C" pyroclient *pyroclient_create_vk_present(const pyroclient_vk_present_create_info *info) {
+    if (!info || info->struct_size != sizeof(*info)) return nullptr;
+    if (!info->width || !info->height || info->width > 16384 || info->height > 16384 || !info->chroma444
+        || info->wavelet != 53) {
+        LOGE("[P4PW_VK_PRESENT] requires 4:4:4 CDF 5/3 geometry");
+        return nullptr;
+    }
+    pyroclient *c = new pyroclient();
+    c->width = info->width;
+    c->height = info->height;
+    c->chroma444 = true;
+    c->full_range = info->full_range != 0;
+    c->legall53 = true;
+    c->haar = false;
+    c->decode_path_hint = 2; // compute
+    c->pico_baseline = true;
+    c->pico_space_pro = true;
+    c->swan_fast_path = true;
+    c->cdf53v2_requested = 7;
+    c->vk_present_format = info->swapchain_vk_format
+        ? static_cast<VkFormat>(info->swapchain_vk_format)
+        : VK_FORMAT_R8G8B8A8_SRGB;
+    const uint32_t ring_size = info->ring_size < 3 ? 3 : info->ring_size;
+    c->ring.resize(ring_size);
+
+    if (!c->create_borrowed_vk_device(*info) || !c->create_planes()) {
+        c->destroy(); delete c; return nullptr;
+    }
+    if (c->cdf53v2_mode != 7) {
+        LOGE("[P4PW_VK_PRESENT] decoder did not enter mode 7 (got %d)", c->cdf53v2_mode);
+        c->destroy(); delete c; return nullptr;
+    }
+    c->present_ycbcr = true;
+    c->present_444 = true;
+    c->chroma_pairs = false;
+
+    if (!c->create_vk_present_pipeline()) {
+        c->destroy(); delete c; return nullptr;
+    }
+    for (Slot &s : c->ring) {
+        if (!c->create_local_vk_slot(s)) {
+            c->destroy(); delete c; return nullptr;
+        }
+    }
+    LOGI("[P4PW_VK_PRESENT] same-device Vulkan PDF2 engine ready: %ux%u mode=7 ring=%zu fmt=%d (zero AHB/GLES)",
+         c->width, c->height, c->ring.size(), int(c->vk_present_format));
+    return c;
+}
+
+extern "C" int pyroclient_vk_decode_slot(pyroclient *c, uint32_t protected_slot_a, uint32_t protected_slot_b,
+                                         pyroclient_vk_slot_handle *out_slot, pyroclient_frame_info *info) {
+    if (!c || !out_slot || !c->local_vk_ring) return -1;
+    *out_slot = {};
+    if (c->pending_submission || c->release_poisoned || c->prerecord_enabled) return -6;
+    if (!pyrowave_decoder_decode_is_ready(c->decoder, false)) return -3;
+    if (info) { *info = pyroclient_frame_info{}; info->complete = 1; }
+
+    uint32_t attempts = 0;
+    uint32_t chosen = c->next_slot;
+    while (chosen == protected_slot_a || chosen == protected_slot_b) {
+        chosen = (chosen + 1) % uint32_t(c->ring.size());
+        if (++attempts == c->ring.size()) return -4;
+    }
+    c->next_slot = (chosen + 1) % uint32_t(c->ring.size());
+    Slot &s = c->ring[chosen];
+
+#ifdef PYROWAVE_PDF2_ZERO_COPY
+    const uint32_t used_pdf2_slot = pyrowave_decoder_active_pdf2_slot(c->decoder);
+    if (used_pdf2_slot != UINT32_MAX) {
+        pyrowave_decoder_set_pdf2_slot_gpu_busy(c->decoder, used_pdf2_slot, 1);
+        c->active_pdf2_slot = used_pdf2_slot;
+    }
+#endif
+    if (!c->record_and_submit(s, info, nullptr, false)) {
+#ifdef PYROWAVE_PDF2_ZERO_COPY
+        if (c->active_pdf2_slot != UINT32_MAX) {
+            pyrowave_decoder_set_pdf2_slot_gpu_busy(c->decoder, c->active_pdf2_slot, 0);
+            c->active_pdf2_slot = UINT32_MAX;
+        }
+#endif
+        c->release_poisoned = true;
+        return -2;
+    }
+
+    uint64_t gen = c->next_slot_generation++;
+    if (gen == 0) gen = c->next_slot_generation++;
+    s.generation = gen;
+    out_slot->slot_index = chosen;
+    out_slot->generation = gen;
+    out_slot->vk_image = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(s.image));
+    out_slot->width = s.width;
+    out_slot->height = s.height;
+    return 0;
+}
+
+extern "C" int pyroclient_vk_composite_pdf2(pyroclient *c, uint32_t slot_index, uint64_t generation,
+                                            const pyroclient_vk_composite_pass *passes, uint32_t pass_count,
+                                            double *out_composite_ms) {
+    if (out_composite_ms) *out_composite_ms = 0.0;
+    if (!c || !c->local_vk_ring || !c->vk_present_pipeline || !passes || pass_count == 0) return -1;
+    if (c->release_poisoned || slot_index >= c->ring.size() || generation == 0) return -2;
+    Slot &s = c->ring[slot_index];
+    if (s.generation != generation || !s.vk_present_set) return -3;
+
+    if (vkResetFences(c->device, 1, &c->vk_present_fence) != VK_SUCCESS) return -5;
+    if (vkResetCommandBuffer(c->vk_present_cmd, 0) != VK_SUCCESS) return -5;
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(c->vk_present_cmd, &bi) != VK_SUCCESS) return -5;
+
+    vkCmdResetQueryPool(c->vk_present_cmd, c->vk_present_queries, 0, 2);
+    vkCmdWriteTimestamp(c->vk_present_cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->vk_present_queries, 0);
+
+    const bool is_srgb_fmt = c->vk_present_format == VK_FORMAT_R8G8B8A8_SRGB
+                          || c->vk_present_format == VK_FORMAT_B8G8R8A8_SRGB;
+
+    for (uint32_t i = 0; i < pass_count; ++i) {
+        const auto &p = passes[i];
+        const VkFormat fmt = p.target_vk_format
+            ? static_cast<VkFormat>(p.target_vk_format)
+            : c->vk_present_format;
+        if (fmt != c->vk_present_format || !p.target_vk_image || !p.target_width || !p.target_height
+            || p.tile_w <= 0 || p.tile_h <= 0) {
+            return -4;
+        }
+        VkPresentTargetCache *target = c->get_or_create_vk_target(
+            p.target_vk_image, p.target_width, p.target_height, fmt);
+        if (!target) return -6;
+
+        VkImage dst_img = reinterpret_cast<VkImage>(static_cast<uintptr_t>(p.target_vk_image));
+        const VkImageLayout init_layout = static_cast<VkImageLayout>(p.target_initial_layout);
+        if (init_layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
+            image_barrier(c->vk_present_cmd, dst_img,
+                          init_layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                          0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                          VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+        }
+
+        VkRenderPassBeginInfo rpb = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+        rpb.renderPass = c->vk_present_render_pass;
+        rpb.framebuffer = target->framebuffer;
+        rpb.renderArea.extent = { p.target_width, p.target_height };
+        vkCmdBeginRenderPass(c->vk_present_cmd, &rpb, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(c->vk_present_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, c->vk_present_pipeline);
+        VkViewport vp = { 0.0f, 0.0f, float(p.target_width), float(p.target_height), 0.0f, 1.0f };
+        VkRect2D sc = { {0, 0}, {p.target_width, p.target_height} };
+        vkCmdSetViewport(c->vk_present_cmd, 0, 1, &vp);
+        vkCmdSetScissor(c->vk_present_cmd, 0, 1, &sc);
+        vkCmdBindDescriptorSets(c->vk_present_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                c->vk_present_pipeline_layout, 0, 1, &s.vk_present_set, 0, nullptr);
+        VkAtlasPresentPushConstants pc{};
+        pc.tile[0] = p.tile_x; pc.tile[1] = p.tile_y;
+        pc.tile[2] = p.tile_w; pc.tile[3] = p.tile_h;
+        pc.target_size[0] = float(p.target_width);
+        pc.target_size[1] = float(p.target_height);
+        pc.feather = p.feather_px;
+        pc.plane_half_w = int32_t(c->width >> 1);
+        pc.srgb_output = is_srgb_fmt ? 1 : 0;
+        vkCmdPushConstants(c->vk_present_cmd, c->vk_present_pipeline_layout,
+                           VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
+        vkCmdDraw(c->vk_present_cmd, 3, 1, 0, 0);
+        vkCmdEndRenderPass(c->vk_present_cmd);
+    }
+
+    vkCmdWriteTimestamp(c->vk_present_cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->vk_present_queries, 1);
+    if (vkEndCommandBuffer(c->vk_present_cmd) != VK_SUCCESS) return -5;
+
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &c->vk_present_cmd;
+    if (vkQueueSubmit(c->queue, 1, &si, c->vk_present_fence) != VK_SUCCESS) return -7;
+    if (vkWaitForFences(c->device, 1, &c->vk_present_fence, VK_TRUE, 1000ull * 1000 * 1000) != VK_SUCCESS) {
+        c->release_poisoned = true;
+        return -8;
+    }
+    if (out_composite_ms) {
+        uint64_t t[2] = {};
+        if (vkGetQueryPoolResults(c->device, c->vk_present_queries, 0, 2, sizeof(t), t, sizeof(uint64_t),
+                                  VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
+            *out_composite_ms = double(t[1] - t[0]) * c->ns_per_tick / 1e6;
+        }
+    }
+    return 0;
 }
 
 extern "C" int pyroclient_is_ready(pyroclient *c, int allow_partial) {

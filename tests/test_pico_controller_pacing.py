@@ -24,7 +24,7 @@ def test_checked_controller_gso_quality_ui_and_latency_patches_finish_the_pico_a
              "pico-pc-encode-fast-alvr.patch", "pico-psp-presets-only-alvr.patch",
              "pico-lobby-passthrough-alvr.patch", "pico-ppxr-openxr-alvr.patch",
              "pico-modern-ui-alvr.patch", "pico-perf-deep-alvr.patch",
-             "pico-pc-perf-v2-alvr.patch")
+             "pico-pc-perf-v2-alvr.patch", "pico-arch-v3-alvr.patch")
     assert applies[-2 * len(tails) - 1].endswith('/pico-gaze-auto-diag-alvr.patch"')
     assert applies[-2 * len(tails):] == [
         f'git -C "$dest/ALVR-20.13.0" apply {flag}--binary --whitespace=error "$repo/patches/{name}"'

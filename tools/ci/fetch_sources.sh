@@ -84,6 +84,8 @@ if [ "${P4PW_PICO:-0}" = 1 ]; then
     git -C "$dest/ALVR-20.13.0" apply --binary --whitespace=error "$repo/patches/pico-perf-deep-alvr.patch"
     git -C "$dest/ALVR-20.13.0" apply --check --binary --whitespace=error "$repo/patches/pico-pc-perf-v2-alvr.patch"
     git -C "$dest/ALVR-20.13.0" apply --binary --whitespace=error "$repo/patches/pico-pc-perf-v2-alvr.patch"
+    git -C "$dest/ALVR-20.13.0" apply --check --binary --whitespace=error "$repo/patches/pico-arch-v3-alvr.patch"
+    git -C "$dest/ALVR-20.13.0" apply --binary --whitespace=error "$repo/patches/pico-arch-v3-alvr.patch"
     cp "$repo/tools/pico/phase_b_vectors.json" "$dest/ALVR-20.13.0/alvr/packets/src/phase_b_vectors.json"
     cp -R "$repo/runtime/third_party/openxr/include/openxr" "$dest/ALVR-20.13.0/alvr/server_openvr/cpp/platform/win32/"
 fi
@@ -138,6 +140,8 @@ if [ "${P4PW_PICO:-0}" = 1 ]; then
     git -C "$dest/pyrowave" apply --binary --whitespace=error "$repo/patches/pico-perf-deep-pyrowave.patch"
     git -C "$dest/pyrowave" apply --check --binary --whitespace=error "$repo/patches/pico-pc-perf-v2-pyrowave.patch"
     git -C "$dest/pyrowave" apply --binary --whitespace=error "$repo/patches/pico-pc-perf-v2-pyrowave.patch"
+    git -C "$dest/pyrowave" apply --check --binary --whitespace=error "$repo/patches/pico-arch-v3-pyrowave.patch"
+    git -C "$dest/pyrowave" apply --binary --whitespace=error "$repo/patches/pico-arch-v3-pyrowave.patch"
 fi
 
 [ "$pyrowave_only" != 1 ] || { echo "pyrowave-only sources ready in $dest/pyrowave (${PYROWAVE_BASE%${PYROWAVE_BASE#???????}})"; exit 0; }
