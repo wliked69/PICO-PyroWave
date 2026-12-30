@@ -1,0 +1,2894 @@
+diff --git a/alvr/client_core/src/connection.rs b/alvr/client_core/src/connection.rs
+index a1c2b2d..6baeab3 100644
+--- a/alvr/client_core/src/connection.rs
++++ b/alvr/client_core/src/connection.rs
+@@ -90,6 +90,7 @@ pub struct ConnectionContext {
+     pub statistics_sender: Mutex<Option<StreamSender<ClientStatistics>>>,
+     pub statistics_manager: Mutex<Option<StatisticsManager>>,
+     pub(crate) decoder_callback: Mutex<Option<Box<DecoderHandler>>>,
++    pub(crate) direct_upload: Arc<crate::wired_video::DirectUploadHub>,
+     /// Head motion per sent timestamp, after prediction, with its velocities: the server may
+     /// render a frame from one of these extrapolated (see `alvr_packets::extrapolated_timestamp`).
+     pub head_pose_queue: RwLock<VecDeque<(Duration, DeviceMotion)>>,
+@@ -148,6 +149,7 @@ impl ConnectionContext {
+         // Its sink feeds the decoder of the stream that ended. Leaving it set also stops the
+         // video thread of the next stream from asking for a DecoderConfig.
+         *self.decoder_callback.lock() = None;
++        self.direct_upload.detach();
+     }
+ }
+ 
+diff --git a/alvr/client_core/src/lib.rs b/alvr/client_core/src/lib.rs
+index e8cdab6..ec21a98 100644
+--- a/alvr/client_core/src/lib.rs
++++ b/alvr/client_core/src/lib.rs
+@@ -538,6 +538,7 @@ impl ClientCoreContext {
+     }
+ 
+     pub fn set_decoder_sink(&self, mut sink: video_decoder::VideoDecoderSink) {
++        sink.attach_direct_upload(Arc::clone(&self.connection_context.direct_upload));
+         self.set_decoder_handler(Box::new(move |t, data, meta| sink.push_input(t, data, meta)));
+     }
+ 
+diff --git a/alvr/client_core/src/video_decoder/mod.rs b/alvr/client_core/src/video_decoder/mod.rs
+index a378304..b51a48d 100644
+--- a/alvr/client_core/src/video_decoder/mod.rs
++++ b/alvr/client_core/src/video_decoder/mod.rs
+@@ -599,12 +599,25 @@ enum SinkInner {
+ #[derive(Clone,Copy)]
+ pub struct ReadyFrame {pub pose_ts:Duration,pub lease:*mut std::ffi::c_void,pub pairs_444:bool,pub meta:Option<alvr_packets::pws2::FrameMeta>}
+ 
++/// Pre-validated PWS2 frame with optional pre-built block offsets and optional
++/// zero-copy GPU upload slot lease.
++#[derive(Default)]
++pub struct PreparedVideoFrame {
++    pub bytes: bytes::Bytes,
++    pub block_offsets: Option<std::sync::Arc<[u32]>>,
++    pub block_count: u32,
++    pub seq_header: Option<[u8; 8]>,
++    pub direct_slot: Option<crate::wired_video::DirectSlotLease>,
++}
++
+ /// Legacy video borrows a transport buffer. PWS2 transfers a verified codec
+ /// view, which the PyroWave worker can hold after the callback returns.
+ pub(crate) enum DecoderInput<'a> {
+     Borrowed(&'a [u8]),
+     #[cfg(any(test, target_os = "android", target_os = "linux"))]
+     Owned(bytes::Bytes),
++    #[cfg(any(test, target_os = "android", target_os = "linux"))]
++    Prepared(PreparedVideoFrame),
+ }
+ 
+ impl DecoderInput<'_> {
+@@ -613,6 +626,8 @@ impl DecoderInput<'_> {
+             Self::Borrowed(data) => data,
+             #[cfg(any(test, target_os = "android", target_os = "linux"))]
+             Self::Owned(data) => data,
++            #[cfg(any(test, target_os = "android", target_os = "linux"))]
++            Self::Prepared(frame) => &frame.bytes,
+         }
+     }
+ 
+@@ -621,6 +636,22 @@ impl DecoderInput<'_> {
+         match self {
+             Self::Borrowed(data) => bytes::Bytes::copy_from_slice(data),
+             Self::Owned(data) => data,
++            Self::Prepared(frame) => frame.bytes,
++        }
++    }
++
++    #[cfg(any(test, target_os = "android"))]
++    pub fn into_prepared(self) -> PreparedVideoFrame {
++        match self {
++            Self::Borrowed(data) => PreparedVideoFrame {
++                bytes: bytes::Bytes::copy_from_slice(data),
++                ..Default::default()
++            },
++            Self::Owned(data) => PreparedVideoFrame {
++                bytes: data,
++                ..Default::default()
++            },
++            Self::Prepared(frame) => frame,
+         }
+     }
+ }
+@@ -631,6 +662,18 @@ pub struct VideoDecoderSink {
+ }
+ 
+ impl VideoDecoderSink {
++    pub(crate) fn attach_direct_upload(
++        &self,
++        hub: std::sync::Arc<crate::wired_video::DirectUploadHub>,
++    ) {
++        #[cfg(target_os = "android")]
++        if let SinkInner::PyroWave(sink) = &self.inner {
++            sink.attach_direct_upload(hub);
++        }
++        #[cfg(not(target_os = "android"))]
++        let _ = hub;
++    }
++
+     // returns true if frame has been successfully enqueued
+     pub fn push_nal(&mut self, timestamp: Duration, nal: &[u8]) -> bool {self.push_frame(timestamp,nal,None)}
+     pub fn push_frame(&mut self,timestamp:Duration,nal:&[u8],meta:Option<alvr_packets::pws2::FrameMeta>)->bool {
+@@ -647,7 +690,7 @@ impl VideoDecoderSink {
+         {
+             let result = match &mut self.inner {
+                 SinkInner::MediaCodec(sink) => sink.push_frame_nal(timestamp, nal.as_slice()),
+-                SinkInner::PyroWave(sink) => sink.push_frame_nal(timestamp, nal.into_bytes(), meta),
++                SinkInner::PyroWave(sink) => sink.push_frame_nal(timestamp, nal.into_prepared(), meta),
+             };
+             alvr_common::show_err(result).unwrap_or(false)
+         }
+diff --git a/alvr/client_core/src/video_decoder/pyrowave.rs b/alvr/client_core/src/video_decoder/pyrowave.rs
+index 6336ff8..e7a9291 100644
+--- a/alvr/client_core/src/video_decoder/pyrowave.rs
++++ b/alvr/client_core/src/video_decoder/pyrowave.rs
+@@ -5,7 +5,8 @@
+ //! intra-only (every frame stands alone, so "latest frame wins" is always safe) and that each
+ //! independent worker owns its Vulkan decoder and output ring. The experimental
+ //! two-worker path overlaps CPU recording/fence waits without sharing mutable GPU state.
+-use super::{parse_pyrowave_config, FrameSlot, VideoDecoderConfig};
++use super::{parse_pyrowave_config, FrameSlot, PreparedVideoFrame, VideoDecoderConfig};
++use crate::wired_video::{DirectSlotBackend, DirectSlotLease, DirectUploadHub};
+ use alvr_common::{
+     anyhow::{bail, Result},
+     parking_lot::{Condvar, Mutex},
+@@ -22,6 +23,22 @@ use std::{
+     os::fd::{FromRawFd, OwnedFd},
+ };
+ 
++fn zero_copy_upload_property() -> bool {
++    let mut value = [0u8; 92];
++    let len = unsafe {
++        libc::__system_property_get(c"debug.p4pw.zero_copy_upload".as_ptr(), value.as_mut_ptr().cast())
++    };
++    &value[..len.max(0) as usize] != b"0"
++}
++
++fn pdf2_prerecord_property() -> String {
++    let mut value = [0u8; 92];
++    let len = unsafe {
++        libc::__system_property_get(c"debug.p4pw.pdf2_prerecord".as_ptr(), value.as_mut_ptr().cast())
++    };
++    String::from_utf8_lossy(&value[..len.max(0) as usize]).into_owned()
++}
++
+ /// `debug.q3pw.ready_fd_active`, polled about once per second when ready publication
+ /// was enabled at startup: `0` uses synchronous publication on the same decoder, so an
+ /// A/B comparison can alternate within one session. Anything else keeps early publication.
+@@ -68,6 +85,30 @@ extern "C" {
+     ) -> *mut PyroClient;
+     fn pyroclient_push_packet(c: *mut PyroClient, data: *const u8, size: usize) -> i32;
+     fn pyroclient_push_pdf2(c: *mut PyroClient, data: *const u8, size: usize) -> i32;
++    fn pyroclient_acquire_pdf2_slot(
++        c: *mut PyroClient,
++        slot_id: *mut u32,
++        mapped_ptr: *mut *mut c_void,
++        capacity: *mut usize,
++    ) -> i32;
++    fn pyroclient_release_pdf2_slot(c: *mut PyroClient, slot_id: u32);
++    fn pyroclient_push_pdf2_slot(
++        c: *mut PyroClient,
++        slot_id: u32,
++        size: usize,
++        seq_header_8: *const u8,
++        offsets: *const u32,
++        num_offsets: usize,
++        total_blocks: u32,
++    ) -> i32;
++    fn pyroclient_push_pdf2_indexed(
++        c: *mut PyroClient,
++        data: *const u8,
++        size: usize,
++        offsets: *const u32,
++        num_offsets: usize,
++        total_blocks: u32,
++    ) -> i32;
+     fn pyroclient_clear(c: *mut PyroClient);
+     fn pyroclient_present_layout(c: *mut PyroClient) -> i32;
+     fn pyroclient_decode_guarded(
+@@ -86,9 +127,36 @@ extern "C" {
+     fn pyroclient_prerecord_enable(c: *mut PyroClient) -> i32;
+     fn pyroclient_prerecord_start(c: *mut PyroClient, data: *const u8, size: usize,
+         out: *mut *mut c_void, info: *mut FrameInfo, a: *mut c_void, b: *mut c_void) -> i32;
++    fn pyroclient_prerecord_start_pdf2(
++        c: *mut PyroClient,
++        data: *const u8,
++        size: usize,
++        slot_id: u32,
++        seq_header_8: *const u8,
++        offsets: *const u32,
++        num_offsets: usize,
++        total_blocks: u32,
++        out: *mut *mut c_void,
++        info: *mut FrameInfo,
++        a: *mut c_void,
++        b: *mut c_void,
++    ) -> i32;
+     fn pyroclient_prerecord_pending_status(c: *mut PyroClient) -> i32;
+     fn pyroclient_prerecord_prepare(c: *mut PyroClient, data: *const u8, size: usize,
+         a: *mut c_void, b: *mut c_void, generation: *mut u64) -> i32;
++    fn pyroclient_prerecord_prepare_pdf2(
++        c: *mut PyroClient,
++        data: *const u8,
++        size: usize,
++        slot_id: u32,
++        seq_header_8: *const u8,
++        offsets: *const u32,
++        num_offsets: usize,
++        total_blocks: u32,
++        a: *mut c_void,
++        b: *mut c_void,
++        generation: *mut u64,
++    ) -> i32;
+     fn pyroclient_prerecord_cancel(c: *mut PyroClient, generation: u64) -> i32;
+     fn pyroclient_prerecord_submit(c: *mut PyroClient, generation: u64,
+         out: *mut *mut c_void, info: *mut FrameInfo) -> i32;
+@@ -97,10 +165,58 @@ extern "C" {
+     fn pyroclient_attach_release_fd(buffer: *mut c_void, token: u64, fd: i32) -> i32;
+ }
+ 
++/// Ref-counted native owner so any outstanding `DirectSlotLease` held by the UDP
++/// reassembly thread keeps the Vulkan device and mapped memory alive until dropped.
++struct PyroClientOwner {
++    ptr: *mut PyroClient,
++    _allocation_env: Option<super::producer_prerecord::AllocationEnvironment>,
++}
++
++// SAFETY: Decode calls stay exclusively on the worker thread; only thread-safe
++// `acquire/release_pdf2_slot` and final teardown (once all leases drop) touch `ptr`.
++unsafe impl Send for PyroClientOwner {}
++unsafe impl Sync for PyroClientOwner {}
++
++impl Drop for PyroClientOwner {
++    fn drop(&mut self) {
++        if !self.ptr.is_null() {
++            unsafe { pyroclient_destroy(self.ptr) };
++        }
++    }
++}
++
++struct DirectPdf2Backend {
++    owner: Arc<PyroClientOwner>,
++}
++
++impl DirectSlotBackend for DirectPdf2Backend {
++    fn acquire(&self) -> Option<DirectSlotLease> {
++        let mut slot_id = u32::MAX;
++        let mut mapped_ptr: *mut c_void = std::ptr::null_mut();
++        let mut capacity = 0usize;
++        let rc = unsafe {
++            pyroclient_acquire_pdf2_slot(self.owner.ptr, &mut slot_id, &mut mapped_ptr, &mut capacity)
++        };
++        if rc != 0 || mapped_ptr.is_null() || capacity == 0 {
++            return None;
++        }
++        let owner = Arc::clone(&self.owner);
++        Some(DirectSlotLease::new(slot_id, mapped_ptr.cast(), capacity, move |id| {
++            unsafe { pyroclient_release_pdf2_slot(owner.ptr, id) };
++        }))
++    }
++}
++
++#[derive(Default)]
++struct DirectUploadBinding {
++    hub: Option<Arc<DirectUploadHub>>,
++    backend: Option<Arc<dyn DirectSlotBackend>>,
++}
++
+ /// One pending frame, latest wins. Intra-only, so skipping a frame costs nothing downstream.
+ type PendingFrame = (
+     Duration,
+-    bytes::Bytes,
++    PreparedVideoFrame,
+     u64,
+     Option<Instant>,
+     Option<alvr_packets::pws2::FrameMeta>,
+@@ -114,23 +230,33 @@ struct Pending {
+ 
+ pub struct VideoDecoderSink {
+     pending: Arc<Pending>,
++    direct_binding: Arc<Mutex<DirectUploadBinding>>,
+     next_order: u64,
+     producer_probe: bool,
+ }
+ 
+ impl VideoDecoderSink {
++    pub(crate) fn attach_direct_upload(&self, hub: Arc<DirectUploadHub>) {
++        let mut binding = self.direct_binding.lock();
++        if let Some(backend) = binding.backend.as_ref() {
++            hub.attach(Arc::clone(backend));
++        }
++        binding.hub = Some(hub);
++    }
++
+     pub fn push_frame_nal(
+         &mut self,
+         timestamp: Duration,
+-        data: bytes::Bytes,
++        data: PreparedVideoFrame,
+         meta: Option<alvr_packets::pws2::FrameMeta>,
+     ) -> Result<bool> {
+         let received_at = self.producer_probe.then(Instant::now);
++        let payload_len = data.direct_slot.as_ref().map_or(data.bytes.len(), |s| s.payload_len);
+         crate::frame_trace::record(
+             b'P',
+             timestamp.as_nanos() as u64,
+             self.next_order as i64,
+-            data.len() as i64,
++            payload_len as i64,
+         );
+         // Only swap owners under the slot lock. No Vulkan, allocation, logging
+         // or destruction of a superseded frame while blocking the worker.
+@@ -273,15 +399,31 @@ pub fn video_decoder_split(
+     );
+     super::logcat_info("PYROWAVE", &format!("[Q3PW_PRIORITY] policy refresh_hz={refresh_hz} chroma444={} low={low_priority} frame={}x{}", cfg.chroma444, cfg.width, cfg.height));
+     let prerecord_len = unsafe { libc::__system_property_get(c"debug.q3pw.prerecord_mode".as_ptr(), property.as_mut_ptr().cast()) };
+-    let prerecord_requested = !swan && prerecord_len == 1 && property[0] == b'1';
++    let quest_prerecord_requested = !swan && prerecord_len == 1 && property[0] == b'1';
+     let other_mode = handoff || ready_requested || release_requested || async_requested || producer_probe ||
+         [c"debug.q3pw.frame_wait_event", c"debug.q3pw.decode_stages", c"debug.q3pw.surface_probe", c"debug.q3pw.surface_chart"].iter().any(|name| {
+             let n=unsafe { libc::__system_property_get(name.as_ptr(),property.as_mut_ptr().cast()) }; n==1 && property[0]==b'1'
+         });
+-    let prerecord_requested = super::producer_prerecord::allowed(prerecord_requested, workers,
++    let quest_prerecord = super::producer_prerecord::allowed(quest_prerecord_requested, workers,
+         cfg.width==4160 && cfg.height==2208 && !cfg.chroma444 && cfg.wavelet==2 && cfg.decode_path==2,
+         low_priority, other_mode);
+-    super::logcat_info("PYROWAVE", &format!("[Q3PW_PRERECORD_POLICY] eligible={} native420_single_low_worker=true", prerecord_requested as u8));
++    // PICO Space Pro 5.6K PDF2 mode-7 prerecord uses independent LinkedDeviceHost slots and
++    // is compatible with async eye copy + publication events; only exclude ready_fd / stage probes.
++    let pdf2_other_mode = handoff || ready_requested || release_requested || producer_probe ||
++        [c"debug.q3pw.decode_stages", c"debug.q3pw.surface_probe", c"debug.q3pw.surface_chart"].iter().any(|name| {
++            let n=unsafe { libc::__system_property_get(name.as_ptr(),property.as_mut_ptr().cast()) }; n==1 && property[0]==b'1'
++        });
++    let pdf2_prerecord_prop = pdf2_prerecord_property();
++    let pdf2_prerecord_requested = super::producer_prerecord::pdf2_allowed(
++        &pdf2_prerecord_prop, workers, swan && atlas, pdf2_other_mode,
++    );
++    let prerecord_requested = quest_prerecord || pdf2_prerecord_requested;
++    let zero_copy_requested = swan && atlas && zero_copy_upload_property();
++    super::logcat_info("PYROWAVE", &format!(
++        "[Q3PW_PRERECORD_POLICY] eligible={} quest_native420={} pico_pdf2={} zero_copy_upload={}",
++        prerecord_requested as u8, quest_prerecord as u8, pdf2_prerecord_requested as u8, zero_copy_requested as u8
++    ));
++    let direct_binding = Arc::new(Mutex::new(DirectUploadBinding::default()));
+     // debug.q3pw.frame_hold_us (opt-in): keep one older decoded frame for the next display period
+     // instead of superseding it, if it is still that young when selected (FrameSlot::set_hold).
+     // Only on the plain synchronous single-decoder path; it needs a fourth output buffer.
+@@ -301,13 +443,12 @@ pub fn video_decoder_split(
+         let totals = Arc::clone(&totals);
+         let telemetry_started = Arc::clone(&telemetry_started);
+         let report_frame_decoded = Arc::clone(&report_frame_decoded);
++        let direct_binding = Arc::clone(&direct_binding);
+         move || {
+             crate::thread_hints::publish_current(crate::thread_hints::ThreadRole::RendererWorker, "pyrowave_decode");
+-            // Must precede native allocation, not merely prerecord_enable. The
+-            // standalone exact-pixel proofs used the same setting. Scope drops
+-            // AFTER the later-declared NativeOwner drains, including Rust unwind.
+-            let _allocation_environment = prerecord_requested.then(super::producer_prerecord::AllocationEnvironment::enable);
+-            if prerecord_requested { super::logcat_info("PYROWAVE", "[Q3PW_PRERECORD_ALLOCATION] PYROWAVE_NO_LINEAR_TEX=1 scoped_single_decoder=1"); }
++            // Must precede native allocation for Quest 3 Haar prerecord.
++            let allocation_environment = quest_prerecord.then(super::producer_prerecord::AllocationEnvironment::enable);
++            if quest_prerecord { super::logcat_info("PYROWAVE", "[Q3PW_PRERECORD_ALLOCATION] PYROWAVE_NO_LINEAR_TEX=1 scoped_single_decoder=1"); }
+             // Created here so every Vulkan call the library makes stays on this thread.
+             let client = unsafe {
+                 pyroclient_create_prioritized(
+@@ -322,6 +463,7 @@ pub fn video_decoder_split(
+                 )
+             };
+             if client.is_null() {
++                drop(allocation_environment);
+                 report_frame_decoded(Err(alvr_common::anyhow::anyhow!(
+                     "pyroclient_create_ex failed for {}x{} (see logcat pyroclient)",
+                     cfg.width,
+@@ -329,22 +471,54 @@ pub fn video_decoder_split(
+                 )));
+                 return;
+             }
++            let owner = Arc::new(PyroClientOwner {
++                ptr: client,
++                _allocation_env: allocation_environment,
++            });
+             // Haar mode 8 (4:4:4 chroma pairs) shares mode 7's buffer size; tell the eye shader.
+             let layout = unsafe { pyroclient_present_layout(client) };
++            let pdf2_layout_ready = swan && atlas && layout == 7;
++            if zero_copy_requested && pdf2_layout_ready {
++                let backend: Arc<dyn DirectSlotBackend> = Arc::new(DirectPdf2Backend {
++                    owner: Arc::clone(&owner),
++                });
++                let mut binding = direct_binding.lock();
++                if let Some(hub) = binding.hub.as_ref() {
++                    hub.attach(Arc::clone(&backend));
++                }
++                binding.backend = Some(backend);
++                super::logcat_info("PYROWAVE", "[P4PW_ZERO_COPY] active=1 slots=4 layout=7");
++            } else if swan && atlas {
++                super::logcat_info("PYROWAVE", &format!("[P4PW_ZERO_COPY] active=0 requested={} layout={layout}", zero_copy_requested as u8));
++            }
+             if swan { super::logcat_info("PYROWAVE", &format!(
+                 "[P4PW_FRAME] decoder=PyroWave geometry={}x{} chroma444={} full_range={} wavelet={} layout={} ring=3 producer_fence={}",
+                 cfg.width, cfg.height, cfg.chroma444, cfg.full_range, cfg.wavelet, layout, if swan_ready && layout == 7 { "pdf2_ready_fd" } else { "cpu" })); }
+-            let _native_owner = super::producer_prerecord::NativeOwner::new(|| {
+-                decoded.clear_in_flight();
+-                unsafe { pyroclient_destroy(client) };
++            let direct_cleanup = Arc::clone(&direct_binding);
++            let pending_cleanup = Arc::clone(&pending);
++            let decoded_cleanup = Arc::clone(&decoded);
++            let _native_owner = super::producer_prerecord::NativeOwner::new(move || {
++                let mut binding = direct_cleanup.lock();
++                if let Some(hub) = binding.hub.as_ref() {
++                    hub.detach();
++                }
++                binding.backend = None;
++                drop(binding);
++                // Drop any queued DirectSlotLease before releasing our Arc<PyroClientOwner>.
++                pending_cleanup.frame.lock().take();
++                decoded_cleanup.clear_in_flight();
++                drop(owner);
+             });
+-            if prerecord_requested { super::logcat_info("PYROWAVE", "[Q3PW_PRERECORD_OWNER] rust_unwind_cleanup=1 environment_after_destroy=1"); }
++            if quest_prerecord { super::logcat_info("PYROWAVE", "[Q3PW_PRERECORD_OWNER] rust_unwind_cleanup=1 environment_after_destroy=1"); }
+             let mut opportunities = super::producer_opportunity::Opportunity::default();
+             let mut warmed = Vec::with_capacity(3);
+             let mut prerecord_enabled = false;
+-            let mut prerecord_disabled = !prerecord_requested;
++            let mut pdf2_prerecord_active = false;
++            let mut prerecord_disabled = !(quest_prerecord || (pdf2_prerecord_requested && pdf2_layout_ready));
+             let mut prepared_meta=None;
+             let mut prepared: Option<super::producer_prerecord::Prepared> = None;
++            let mut active_slot_lease: Option<DirectSlotLease> = None;
++            let mut prepared_slot_lease: Option<DirectSlotLease> = None;
+             let mut prepared_count = 0u64;
+             let mut prepared_submitted = 0u64;
+             let mut prepared_canceled = 0u64;
+@@ -371,27 +545,32 @@ pub fn video_decoder_split(
+                 if !prerecord_disabled && !prerecord_enabled && warmed.len()==3 {
+                     if unsafe { pyroclient_prerecord_enable(client) } == 0 {
+                         prerecord_enabled=true;
+-                        super::logcat_info("PYROWAVE", "[Q3PW_PRERECORD_WORKER] enabled=1 warmed_slots=3 max_gpu=1 max_prepared=1 completion_queries=1 stage_queries=0 wait_preserved=1");
++                        pdf2_prerecord_active = pdf2_prerecord_requested && pdf2_layout_ready;
++                        super::logcat_info("PYROWAVE", &format!(
++                            "[Q3PW_PRERECORD_WORKER] enabled=1 pdf2_mode7={} warmed_slots=3 max_gpu=1 max_prepared=1 completion_queries=1 stage_queries=0 wait_preserved=1",
++                            pdf2_prerecord_active as u8
++                        ));
+                     } else {
+                         // Enable failure precedes any experimental start; preserve baseline.
+                         prerecord_disabled=true;
+                         super::logcat_info("PYROWAVE", "[Q3PW_PRERECORD_WORKER] enabled=0 native_gate_rejected=1");
+                     }
+                 }
+-                let active = prerecord_enabled && prerecord_active_property();
++                let active = prerecord_enabled && (pdf2_prerecord_active || prerecord_active_property());
+                 // Recheck while holding the ingress lock AFTER the ordinary publication wait.
+                 // New arrival cancels B, even across receive-order wrap. No FIFO growth.
+                 let cancel = super::producer_prerecord::cancel_before_submit(prepared,
+                     pending.frame.lock().is_some(),active);
+                 if let Some(old)=cancel {
+                     if unsafe { pyroclient_prerecord_cancel(client,old.generation) } != 0 {
++                        drop(prepared_slot_lease.take());
+                         report_frame_decoded(Err(alvr_common::anyhow::anyhow!("PyroWave prepared cancellation failed"))); break;
+                     }
+-                    prepared=None; prepared_canceled+=1; pending.skipped.fetch_add(1,Ordering::Relaxed);
++                    prepared=None; drop(prepared_slot_lease.take()); prepared_canceled+=1; pending.skipped.fetch_add(1,Ordering::Relaxed);
+                 }
+                 let submitting_prepared=prepared.take();
+                 let next = if let Some(p)=submitting_prepared {
+-                    Some((p.timestamp, bytes::Bytes::new(), p.order, None, prepared_meta.take()))
++                    Some((p.timestamp, PreparedVideoFrame::default(), p.order, None, prepared_meta.take()))
+                 } else {
+                     let mut slot = pending.frame.lock();
+                     while slot.is_none() && running.load(Ordering::Relaxed) {
+@@ -426,7 +605,7 @@ pub fn video_decoder_split(
+                         alvr_common::info!("[Q3PW_READY_FD] active={active}");
+                     }
+                 }
+-                // TCP restores one whole codec frame. Do not carry any rejected frame's
++                // TCP/PWS2 restores one whole codec frame. Do not carry any rejected frame's
+                 // state into the next submission, including sequence-counter wraparound.
+                 if !prerecord_enabled { unsafe { pyroclient_clear(client) }; }
+                 // Same-size non-inset streams must reconstruct every pixel.
+@@ -435,12 +614,41 @@ pub fn video_decoder_split(
+                 let pushed = if prerecord_enabled {
+                     1
+                 } else if pdf2 {
+-                    unsafe { pyroclient_push_pdf2(client, data.as_ptr(), data.len()) }
++                    if let (Some(slot), Some(seq_hdr), Some(offsets)) = (
++                        data.direct_slot.as_ref(),
++                        data.seq_header.as_ref(),
++                        data.block_offsets.as_ref(),
++                    ) {
++                        unsafe {
++                            pyroclient_push_pdf2_slot(
++                                client,
++                                slot.slot_id,
++                                slot.payload_len,
++                                seq_hdr.as_ptr(),
++                                offsets.as_ptr(),
++                                offsets.len(),
++                                data.block_count,
++                            )
++                        }
++                    } else if let Some(offsets) = data.block_offsets.as_ref() {
++                        unsafe {
++                            pyroclient_push_pdf2_indexed(
++                                client,
++                                data.bytes.as_ptr(),
++                                data.bytes.len(),
++                                offsets.as_ptr(),
++                                offsets.len(),
++                                data.block_count,
++                            )
++                        }
++                    } else {
++                        unsafe { pyroclient_push_pdf2(client, data.bytes.as_ptr(), data.bytes.len()) }
++                    }
+                 } else {
+-                    unsafe { pyroclient_push_packet(client, data.as_ptr(), data.len()) }
++                    unsafe { pyroclient_push_packet(client, data.bytes.as_ptr(), data.bytes.len()) }
+                 };
+                 if pushed != 1 {
+-                    warn!("PyroWave: complete TCP frame rejected by codec ({pushed})");
++                    warn!("PyroWave: complete frame rejected by codec ({pushed})");
+                     decoded.clear_in_flight();
+                     totals.lock().1 += 1;
+                     continue;
+@@ -455,13 +663,13 @@ pub fn video_decoder_split(
+                         dump_seen = value;
+                     }
+                 }
+-                if dump_left > 0 && !data.is_empty() {
++                if dump_left > 0 && !data.bytes.is_empty() {
+                     dump_left -= 1;
+                     let file = format!("p4pw_frame_{order}.pw");
+                     if let Some(dir) = alvr_system_info::private_files_dir() {
+-                        if let Err(e) = std::fs::write(dir.join(&file), &data) {
++                        if let Err(e) = std::fs::write(dir.join(&file), &data.bytes) {
+                             warn!("PyroWave: writing {file} failed: {e}");
+-                        } else { super::logcat_info("PYROWAVE", &format!("[Q3PW_DUMP_FRAME] file={file} bytes={}", data.len())); }
++                        } else { super::logcat_info("PYROWAVE", &format!("[Q3PW_DUMP_FRAME] file={file} bytes={}", data.bytes.len())); }
+                     } else { warn!("PyroWave: private files directory unavailable"); }
+                 }
+                 let mut out: *mut c_void = std::ptr::null_mut();
+@@ -475,10 +683,59 @@ pub fn video_decoder_split(
+                 let native_start = producer_probe.then(Instant::now);
+                 let rc = unsafe {
+                     if let Some(p)=submitting_prepared {
++                        active_slot_lease = prepared_slot_lease.take();
+                         pyroclient_prerecord_submit(client,p.generation,&mut out,&mut info)
+                     } else if prerecord_enabled {
+-                        pyroclient_prerecord_start(client,data.as_ptr(),data.len(),&mut out,&mut info,
+-                            protected[0] as *mut c_void,protected[1] as *mut c_void)
++                        if pdf2_prerecord_active {
++                            let (data_ptr, data_len, slot_id, seq_ptr, off_ptr, off_len, blk_cnt) =
++                                if let (Some(slot), Some(seq_hdr), Some(offsets)) = (
++                                    data.direct_slot.as_ref(),
++                                    data.seq_header.as_ref(),
++                                    data.block_offsets.as_ref(),
++                                ) {
++                                    (
++                                        std::ptr::null(),
++                                        slot.payload_len,
++                                        slot.slot_id,
++                                        seq_hdr.as_ptr(),
++                                        offsets.as_ptr(),
++                                        offsets.len(),
++                                        data.block_count,
++                                    )
++                                } else if let Some(offsets) = data.block_offsets.as_ref() {
++                                    (
++                                        data.bytes.as_ptr(),
++                                        data.bytes.len(),
++                                        u32::MAX,
++                                        std::ptr::null(),
++                                        offsets.as_ptr(),
++                                        offsets.len(),
++                                        data.block_count,
++                                    )
++                                } else {
++                                    (
++                                        data.bytes.as_ptr(),
++                                        data.bytes.len(),
++                                        u32::MAX,
++                                        std::ptr::null(),
++                                        std::ptr::null(),
++                                        0,
++                                        0,
++                                    )
++                                };
++                            let r = pyroclient_prerecord_start_pdf2(
++                                client, data_ptr, data_len, slot_id, seq_ptr, off_ptr, off_len,
++                                blk_cnt, &mut out, &mut info,
++                                protected[0] as *mut c_void, protected[1] as *mut c_void,
++                            );
++                            if r == 0 {
++                                active_slot_lease = data.direct_slot.take();
++                            }
++                            r
++                        } else {
++                            pyroclient_prerecord_start(client,data.bytes.as_ptr(),data.bytes.len(),&mut out,&mut info,
++                                protected[0] as *mut c_void,protected[1] as *mut c_void)
++                        }
+                     } else if ready_active && (!swan || pdf2) { pyroclient_submit_guarded(client, &mut out, &mut info,
+                         protected[0] as *mut c_void, protected[1] as *mut c_void, &mut ready_fd) }
+                     else if hold.is_some() { pyroclient_decode_guarded3(client, &mut out, &mut info,
+@@ -498,18 +755,81 @@ pub fn video_decoder_split(
+                     let mut status=unsafe { pyroclient_prerecord_pending_status(client) };
+                     while status==0 && running.load(Ordering::Relaxed) && wait_begin.elapsed()<Duration::from_secs(1) {
+                         if active && !attempted && prepared.is_none() {
+-                            // Release the ingress mutex BEFORE native recording or restoration.
+-                            let candidate = { let mut slot=pending.frame.lock(); slot.take() };
+-                            if let Some(packet)=candidate {
++                            // Wait briefly on the ingress condvar so arrival triggers prerecord
++                            // immediately without busy-spinning CPU while A executes on GPU.
++                            let candidate = {
++                                let mut slot = pending.frame.lock();
++                                if slot.is_none() {
++                                    pending.ready.wait_for(&mut slot, Duration::from_micros(150));
++                                }
++                                slot.take()
++                            };
++                            if let Some(mut packet)=candidate {
+                                 attempted=true;
+                                 let guard=decoded.protected_buffers();
+                                 let mut generation=0;
+-                                let result=unsafe { pyroclient_prerecord_prepare(client,packet.1.as_ptr(),packet.1.len(),
+-                                    guard[0] as *mut c_void,guard[1] as *mut c_void,&mut generation) };
++                                let result = if pdf2_prerecord_active {
++                                    let (data_ptr, data_len, slot_id, seq_ptr, off_ptr, off_len, blk_cnt) =
++                                        if let (Some(slot), Some(seq_hdr), Some(offsets)) = (
++                                            packet.1.direct_slot.as_ref(),
++                                            packet.1.seq_header.as_ref(),
++                                            packet.1.block_offsets.as_ref(),
++                                        ) {
++                                            (
++                                                std::ptr::null(),
++                                                slot.payload_len,
++                                                slot.slot_id,
++                                                seq_hdr.as_ptr(),
++                                                offsets.as_ptr(),
++                                                offsets.len(),
++                                                packet.1.block_count,
++                                            )
++                                        } else if let Some(offsets) = packet.1.block_offsets.as_ref() {
++                                            (
++                                                packet.1.bytes.as_ptr(),
++                                                packet.1.bytes.len(),
++                                                u32::MAX,
++                                                std::ptr::null(),
++                                                offsets.as_ptr(),
++                                                offsets.len(),
++                                                packet.1.block_count,
++                                            )
++                                        } else {
++                                            (
++                                                packet.1.bytes.as_ptr(),
++                                                packet.1.bytes.len(),
++                                                u32::MAX,
++                                                std::ptr::null(),
++                                                std::ptr::null(),
++                                                0,
++                                                0,
++                                            )
++                                        };
++                                    unsafe {
++                                        pyroclient_prerecord_prepare_pdf2(
++                                            client, data_ptr, data_len, slot_id, seq_ptr,
++                                            off_ptr, off_len, blk_cnt,
++                                            guard[0] as *mut c_void, guard[1] as *mut c_void,
++                                            &mut generation,
++                                        )
++                                    }
++                                } else {
++                                    unsafe {
++                                        pyroclient_prerecord_prepare(
++                                            client, packet.1.bytes.as_ptr(), packet.1.bytes.len(),
++                                            guard[0] as *mut c_void, guard[1] as *mut c_void,
++                                            &mut generation,
++                                        )
++                                    }
++                                };
+                                 if result==1 {
+                                     prepared_meta=packet.4;
++                                    prepared_slot_lease=packet.1.direct_slot.take();
+                                     prepared=Some(super::producer_prerecord::Prepared { timestamp:packet.0,order:packet.2,generation });
+                                     prepared_count+=1;
++                                    // B is already recorded: hand straight over to blocking fence wait.
++                                    status = 1;
++                                    break;
+                                 } else if matches!(result,0|-4|-7) {
+                                     prepare_deferred+=1;
+                                     let mut slot=pending.frame.lock();
+@@ -522,18 +842,26 @@ pub fn video_decoder_split(
+                                     status=-2; break;
+                                 }
+                             }
++                        } else {
++                            // Already attempted/disabled: block directly in finish_pending.
++                            status = 1;
++                            break;
+                         }
+-                        thread::sleep(Duration::from_micros(100));
+                         status=unsafe { pyroclient_prerecord_pending_status(client) };
+                     }
+                     // Fence status alone is insufficient: query collection releases native ownership.
+                     let finished=unsafe { pyroclient_finish_pending(client,&mut info) };
++                    drop(active_slot_lease.take());
+                     if status<0 || status==0 || finished!=0 || !running.load(Ordering::Relaxed) {
+                         decoded.clear_in_flight();
+                         if running.load(Ordering::Relaxed) { report_frame_decoded(Err(alvr_common::anyhow::anyhow!("PyroWave prerecord completion stopped"))); }
+                         break;
+                     }
+                 }
++                if !prerecord_enabled && ready_fd < 0 {
++                    // Synchronous decode completed; release direct upload slot immediately.
++                    drop(data.direct_slot.take());
++                }
+                 let native_end = producer_probe.then(Instant::now);
+                 // Wrap immediately: rejection, superseding and teardown all close.
+                 let ready_fd = (ready_fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(ready_fd) });
+@@ -569,9 +897,11 @@ pub fn video_decoder_split(
+                     // Frame is fenced, not completed. No packet/codec/context reuse
+                     // or completion counter may precede this verified CPU observation.
+                     if unsafe { pyroclient_finish_pending(client, &mut info) } != 0 {
++                        drop(data.direct_slot.take());
+                         report_frame_decoded(Err(alvr_common::anyhow::anyhow!("PyroWave queued completion failed; decoder stopped")));
+                         break;
+                     }
++                    drop(data.direct_slot.take());
+                     completed_early += 1;
+                     if completed_early <= 3 || completed_early % 120 == 0 {
+                         alvr_common::info!("[Q3PW_READY_FD] submitted={submitted_early} completed={completed_early} max_inflight=1");
+@@ -629,8 +959,10 @@ pub fn video_decoder_split(
+                 }
+             }
+             if let Some(p)=prepared.take() { unsafe { pyroclient_prerecord_cancel(client,p.generation) }; }
+-            // NativeOwner clears in-flight state and destroys before the
+-            // allocation environment drops on normal exit or Rust unwind.
++            drop(prepared_slot_lease.take());
++            drop(active_slot_lease.take());
++            // NativeOwner detaches direct upload, clears in-flight state and destroys before
++            // the allocation environment drops on normal exit or Rust unwind.
+         }
+         }));
+     }
+@@ -638,6 +970,7 @@ pub fn video_decoder_split(
+     Ok((
+         VideoDecoderSink {
+             pending: Arc::clone(&pending),
++            direct_binding,
+             next_order: 0,
+             producer_probe,
+         },
+diff --git a/alvr/client_core/src/wired_video.rs b/alvr/client_core/src/wired_video.rs
+index f1fa7d2..d342a6a 100644
+--- a/alvr/client_core/src/wired_video.rs
++++ b/alvr/client_core/src/wired_video.rs
+@@ -18,6 +18,72 @@ use std::{
+     time::{Duration, Instant},
+ };
+ 
++/// Exclusive CPU-write lease to one mapped GPU-visible LinkedDeviceHost PDF2 upload slot.
++/// Dropping the lease releases the slot back to the decoder pool via the captured closure,
++/// which holds an `Arc` keeping the underlying Vulkan memory alive (zero-UAF guarantee).
++pub struct DirectSlotLease {
++    pub slot_id: u32,
++    pub ptr: *mut u8,
++    pub capacity: usize,
++    pub payload_len: usize,
++    release: Option<Box<dyn FnOnce(u32) + Send>>,
++}
++
++// SAFETY: DirectSlotLease grants exclusive CPU write ownership of its mapped slot until
++// dropped or handed to the decoder; the release closure keeps the Vulkan device alive.
++unsafe impl Send for DirectSlotLease {}
++
++impl DirectSlotLease {
++    pub fn new(
++        slot_id: u32,
++        ptr: *mut u8,
++        capacity: usize,
++        release: impl FnOnce(u32) + Send + 'static,
++    ) -> Self {
++        Self {
++            slot_id,
++            ptr,
++            capacity,
++            payload_len: 0,
++            release: Some(Box::new(release)),
++        }
++    }
++}
++
++impl Drop for DirectSlotLease {
++    fn drop(&mut self) {
++        if let Some(release) = self.release.take() {
++            release(self.slot_id);
++        }
++    }
++}
++
++pub trait DirectSlotBackend: Send + Sync {
++    fn acquire(&self) -> Option<DirectSlotLease>;
++}
++
++/// Shared registry linking the active PyroWave decoder's zero-copy upload pool to the
++/// UDP PWS2 reassembly thread.
++#[derive(Default)]
++pub struct DirectUploadHub {
++    backend: Mutex<Option<Arc<dyn DirectSlotBackend>>>,
++}
++
++impl DirectUploadHub {
++    pub fn attach(&self, backend: Arc<dyn DirectSlotBackend>) {
++        *self.backend.lock() = Some(backend);
++    }
++
++    pub fn detach(&self) {
++        *self.backend.lock() = None;
++    }
++
++    pub fn acquire(&self) -> Option<DirectSlotLease> {
++        let backend = self.backend.lock().clone()?;
++        backend.acquire()
++    }
++}
++
+ #[cfg(any(test, target_os = "android", target_os = "linux"))]
+ mod assembler_v2;
+ #[cfg(any(target_os = "android", target_os = "linux"))]
+@@ -369,7 +435,8 @@ mod udp {
+     /// Receives datagrams in batches (one system call for up to 64) until the stream ends.
+     pub fn receive(ctx: &ConnectionContext, socket: UdpSocket) {
+         use crate::thread_hints::{publish_current, ThreadRole};
+-        let mut v2 = (*ctx.dfe_stream.lock()).map(FrameAssemblerV2::new);
++        let mut v2 = (*ctx.dfe_stream.lock())
++            .map(|s| FrameAssemblerV2::new_with_direct(s, Some(Arc::clone(&ctx.direct_upload))));
+         if v2.is_some() {
+             #[cfg(target_os = "android")]
+             crate::thread_hints::prioritize_pws2_receiver();
+@@ -457,7 +524,18 @@ mod udp {
+                             stats.report_video_packet_received(t);
+                         }
+                         if let Some(dec) = ctx.decoder_callback.lock().as_mut() {
+-                            dec(t, DecoderInput::Owned(frame.bytes), Some(frame.meta));
++                            let input = if frame.direct_slot.is_some() || frame.block_offsets.is_some() {
++                                DecoderInput::Prepared(crate::video_decoder::PreparedVideoFrame {
++                                    bytes: frame.bytes,
++                                    block_offsets: frame.block_offsets,
++                                    block_count: frame.block_count,
++                                    seq_header: frame.seq_header,
++                                    direct_slot: frame.direct_slot,
++                                })
++                            } else {
++                                DecoderInput::Owned(frame.bytes)
++                            };
++                            dec(t, input, Some(frame.meta));
+                         }
+                     }
+                     continue;
+diff --git a/alvr/client_core/src/wired_video/assembler_v2.rs b/alvr/client_core/src/wired_video/assembler_v2.rs
+index fcbf0ff..137fc1d 100644
+--- a/alvr/client_core/src/wired_video/assembler_v2.rs
++++ b/alvr/client_core/src/wired_video/assembler_v2.rs
+@@ -1,16 +1,27 @@
++use super::{DirectSlotLease, DirectUploadHub};
+ use alvr_packets::{
+-    pws2::{crc32c_extend, BlockValidator, FrameMeta, Slice, StreamV2, FRAME_META_BYTES, HEADER},
++    pws2::{
++        crc32c, crc32c_extend, BlockValidator, FrameMeta, Protection, Slice, StreamV2,
++        FRAME_META_BYTES, HEADER,
++    },
+ };
+ use std::{
+     collections::BTreeMap,
+     ops::{Deref, DerefMut},
+-    sync::mpsc::{sync_channel, Receiver, SyncSender},
++    sync::{
++        mpsc::{sync_channel, Receiver, SyncSender},
++        Arc,
++    },
+     time::{Duration, Instant},
+ };
+ 
+ pub struct EncodedFrame {
+     pub meta: FrameMeta,
+     pub bytes: bytes::Bytes,
++    pub block_offsets: Option<Arc<[u32]>>,
++    pub block_count: u32,
++    pub seq_header: Option<[u8; 8]>,
++    pub direct_slot: Option<DirectSlotLease>,
+ }
+ const DEADLINE: Duration = Duration::from_micros(22_222);
+ const MAX_PENDING: usize = 3;
+@@ -97,10 +108,89 @@ impl Drop for FrameBuffer {
+     }
+ }
+ 
++const MAX_DIRECT_OOO_SHARDS: usize = 256;
++
++struct DirectFrameStorage {
++    lease: DirectSlotLease,
++    meta_head: [u8; FRAME_META_BYTES],
++    total: usize,
++    shard_crcs: Vec<u32>,
++    ooo_shards: BTreeMap<usize, Vec<u8>>,
++}
++
++impl DirectFrameStorage {
++    fn write_contiguous_shard(
++        &mut self,
++        start: usize,
++        data: &[u8],
++        crc_state: &mut u32,
++        crc_pos: &mut usize,
++        validator: Option<&mut BlockValidator>,
++    ) {
++        let end = start + data.len();
++        debug_assert_eq!(start, *crc_pos);
++        debug_assert!(end <= self.total);
++
++        // 1. Copy leading header bytes into L1 host array (never read back from WC).
++        if start < FRAME_META_BYTES {
++            let head_end = end.min(FRAME_META_BYTES);
++            self.meta_head[start..head_end].copy_from_slice(&data[..head_end - start]);
++        }
++
++        // 2. Stream codec payload bytes unidirectionally into write-combined GPU slot.
++        if end > FRAME_META_BYTES {
++            let src_off = FRAME_META_BYTES.saturating_sub(start);
++            let dst_off = start.saturating_sub(FRAME_META_BYTES);
++            let copy_len = data.len() - src_off;
++            debug_assert!(dst_off + copy_len <= self.lease.capacity);
++            // SAFETY: DirectSlotLease grants exclusive write access to [0..capacity)
++            // and bounds are enforced by `total - FRAME_META_BYTES <= lease.capacity`.
++            unsafe {
++                std::ptr::copy_nonoverlapping(
++                    data.as_ptr().add(src_off),
++                    self.lease.ptr.add(dst_off),
++                    copy_len,
++                );
++            }
++        }
++
++        // 3. Run CRC32C and BlockValidator directly on the L1-hot slice (zero WC reads).
++        *crc_state = crc32c_extend(*crc_state, data);
++        *crc_pos = end;
++        if let Some(validator) = validator {
++            validator.advance_chunk(data);
++        }
++    }
++}
++
++enum FrameStorage {
++    Ram(FrameBuffer),
++    Direct(DirectFrameStorage),
++}
++
++impl FrameStorage {
++    fn len(&self) -> usize {
++        match self {
++            Self::Ram(buf) => buf.len(),
++            Self::Direct(direct) => direct.total,
++        }
++    }
++
++    fn charge_bytes(&self) -> usize {
++        match self {
++            Self::Ram(buf) => buf.data.len(),
++            Self::Direct(direct) => {
++                direct.shard_crcs.len() * std::mem::size_of::<u32>()
++                    + direct.ooo_shards.values().map(|v| v.len() + 64).sum::<usize>()
++            }
++        }
++    }
++}
++
+ struct Pending {
+     first: Instant,
+     h: Slice,
+-    bytes: FrameBuffer,
++    storage: FrameStorage,
+     have: Vec<bool>,
+     left: usize,
+     parity: BTreeMap<u32, Vec<u8>>,
+@@ -113,28 +203,48 @@ struct Pending {
+ impl Pending {
+     fn advance_prefix(&mut self) {
+         let stride = self.h.stride as usize;
+-        while self.contig_shards < self.have.len() && self.have[self.contig_shards] {
+-            self.contig_shards += 1;
+-        }
+-        let valid_len = (self.contig_shards * stride).min(self.bytes.len());
+-        if valid_len > self.crc_pos {
+-            self.crc_state = crc32c_extend(self.crc_state, &self.bytes[self.crc_pos..valid_len]);
+-            self.crc_pos = valid_len;
+-            if let Some(validator) = &mut self.validator {
+-                validator.advance(&self.bytes, valid_len);
++        match &mut self.storage {
++            FrameStorage::Ram(bytes) => {
++                while self.contig_shards < self.have.len() && self.have[self.contig_shards] {
++                    self.contig_shards += 1;
++                }
++                let valid_len = (self.contig_shards * stride).min(bytes.len());
++                if valid_len > self.crc_pos {
++                    self.crc_state = crc32c_extend(self.crc_state, &bytes[self.crc_pos..valid_len]);
++                    self.crc_pos = valid_len;
++                    if let Some(validator) = &mut self.validator {
++                        validator.advance(bytes, valid_len);
++                    }
++                }
++            }
++            FrameStorage::Direct(direct) => {
++                while let Some(ooo_data) = direct.ooo_shards.remove(&self.contig_shards) {
++                    let start = self.contig_shards * stride;
++                    direct.write_contiguous_shard(
++                        start,
++                        &ooo_data,
++                        &mut self.crc_state,
++                        &mut self.crc_pos,
++                        self.validator.as_mut(),
++                    );
++                    self.contig_shards += 1;
++                }
+             }
+         }
+     }
+     fn charge(&self) -> usize {
+-        self.bytes.data.len()
++        self.storage.charge_bytes()
+             + self.have.len()
+             + self.parity.len() * parity_charge(self.h.stride as usize)
+     }
+     fn range(&self, index: usize) -> std::ops::Range<usize> {
+         let s = self.h.stride as usize;
+-        index * s..((index + 1) * s).min(self.bytes.len())
++        index * s..((index + 1) * s).min(self.storage.len())
+     }
+     fn recover(&mut self, first: usize, k: usize) -> bool {
++        let FrameStorage::Ram(bytes) = &mut self.storage else {
++            return true;
++        };
+         let Some(p) = self.parity.get(&(first as u32)) else {
+             return true;
+         };
+@@ -144,21 +254,24 @@ impl Pending {
+         if missing.next().is_some() {
+             return true;
+         }
++        let s = self.h.stride as usize;
++        let total = bytes.len();
++        let range_of = |idx: usize| idx * s..((idx + 1) * s).min(total);
+         let mut buffer = p.clone();
+         for i in first..end {
+             if self.have[i] {
+-                for (x, &v) in buffer.iter_mut().zip(&self.bytes[self.range(i)]) {
++                for (x, &v) in buffer.iter_mut().zip(&bytes[range_of(i)]) {
+                     *x ^= v
+                 }
+             }
+         }
+         if let Some(i) = index {
+-            let range = self.range(i);
++            let range = range_of(i);
+             let len = range.len();
+             if buffer[len..].iter().any(|&v| v != 0) {
+                 return false;
+             }
+-            self.bytes[range].copy_from_slice(&buffer[..len]);
++            bytes[range].copy_from_slice(&buffer[..len]);
+             self.have[i] = true;
+             self.left -= 1;
+             self.recovered += 1;
+@@ -176,6 +289,7 @@ pub struct FrameAssemblerV2 {
+     stream: StreamV2,
+     byte_limit: usize,
+     pool: FramePool,
++    direct_upload: Option<Arc<DirectUploadHub>>,
+     frames: BTreeMap<u64, Pending>,
+     retired: u64,
+     stream_verify: bool,
+@@ -183,10 +297,15 @@ pub struct FrameAssemblerV2 {
+ }
+ impl FrameAssemblerV2 {
+     pub fn new(stream: StreamV2) -> Self {
++        Self::new_with_direct(stream, None)
++    }
++
++    pub fn new_with_direct(stream: StreamV2, direct_upload: Option<Arc<DirectUploadHub>>) -> Self {
+         Self {
+             stream,
+             byte_limit: pending_byte_limit(stream),
+             pool: FramePool::new(stream.budget().map_or(0, |b| b.frame_cap())),
++            direct_upload,
+             frames: BTreeMap::new(),
+             retired: 0,
+             stream_verify: streaming_verify_default(),
+@@ -235,7 +354,14 @@ impl FrameAssemblerV2 {
+         }
+         let n = (h.total as usize).div_ceil(h.stride as usize);
+         if !self.frames.contains_key(&h.seq) {
+-            let needed = self.pool.cap + n;
++            let total_len = h.total as usize;
++            let is_inset = self.stream.geometry.inset().is_some();
++            let try_direct = is_inset
++                && self.stream.mode == Protection::Off
++                && self.stream_verify
++                && total_len >= FRAME_META_BYTES + 8
++                && self.direct_upload.is_some();
++            let needed = if try_direct { n * 5 } else { self.pool.cap + n };
+             if needed > self.byte_limit {
+                 self.counts.buffer_drops += 1;
+                 return None;
+@@ -251,14 +377,62 @@ impl FrameAssemblerV2 {
+                 self.retire(old);
+                 self.counts.expired += 1;
+             }
++            let direct_storage = if try_direct {
++                let payload_len = total_len - FRAME_META_BYTES;
++                self.direct_upload
++                    .as_ref()
++                    .and_then(|hub| hub.acquire())
++                    .and_then(|mut lease| {
++                        if payload_len <= lease.capacity {
++                            lease.payload_len = payload_len;
++                            Some(FrameStorage::Direct(DirectFrameStorage {
++                                lease,
++                                meta_head: [0u8; FRAME_META_BYTES],
++                                total: total_len,
++                                shard_crcs: vec![0u32; n],
++                                ooo_shards: BTreeMap::new(),
++                            }))
++                        } else {
++                            None
++                        }
++                    })
++            } else {
++                None
++            };
++            let storage = match direct_storage {
++                Some(direct) => direct,
++                None => {
++                    let ram_needed = self.pool.cap + n;
++                    if ram_needed > self.byte_limit {
++                        self.counts.buffer_drops += 1;
++                        return None;
++                    }
++                    while self.frames.values().map(Pending::charge).sum::<usize>() + ram_needed
++                        > self.byte_limit
++                    {
++                        let &old = self.frames.keys().next()?;
++                        if h.seq < old {
++                            return None;
++                        }
++                        self.retire(old);
++                        self.counts.expired += 1;
++                    }
++                    // Only have[] shards may be read. Every range is overwritten
++                    // before marking it present, including the short XOR tail.
++                    FrameStorage::Ram(self.pool.take(total_len)?)
++                }
++            };
++            let validator = if is_inset {
++                BlockValidator::new_indexed(self.stream.geometry, total_len)
++            } else {
++                BlockValidator::new(self.stream.geometry, total_len)
++            };
+             self.frames.insert(
+                 h.seq,
+                 Pending {
+                     first: now,
+                     h,
+-                    // Only have[] shards may be read. Every range is overwritten
+-                    // before marking it present, including the short XOR tail.
+-                    bytes: self.pool.take(h.total as usize)?,
++                    storage,
+                     have: vec![false; n],
+                     left: n,
+                     parity: BTreeMap::new(),
+@@ -266,7 +440,7 @@ impl FrameAssemblerV2 {
+                     contig_shards: 0,
+                     crc_state: !0u32,
+                     crc_pos: 0,
+-                    validator: BlockValidator::new(self.stream.geometry, h.total as usize),
++                    validator,
+                 },
+             );
+         }
+@@ -299,16 +473,54 @@ impl FrameAssemblerV2 {
+         } else {
+             let i = h.index as usize;
+             let r = p.range(i);
+-            if p.have[i] {
+-                if &p.bytes[r] != data {
+-                    return self.conflict(h.seq);
++            let mut ooo_overflow = false;
++            match &mut p.storage {
++                FrameStorage::Ram(bytes) => {
++                    if p.have[i] {
++                        if &bytes[r] != data {
++                            return self.conflict(h.seq);
++                        }
++                        self.counts.duplicates += 1;
++                        return None;
++                    }
++                    bytes[r].copy_from_slice(data);
++                    p.have[i] = true;
++                    p.left -= 1;
+                 }
+-                self.counts.duplicates += 1;
++                FrameStorage::Direct(direct) => {
++                    let shard_crc = crc32c(data);
++                    if p.have[i] {
++                        if direct.shard_crcs[i] != shard_crc {
++                            return self.conflict(h.seq);
++                        }
++                        self.counts.duplicates += 1;
++                        return None;
++                    }
++                    direct.shard_crcs[i] = shard_crc;
++                    p.have[i] = true;
++                    p.left -= 1;
++                    if i == p.contig_shards {
++                        direct.write_contiguous_shard(
++                            r.start,
++                            data,
++                            &mut p.crc_state,
++                            &mut p.crc_pos,
++                            p.validator.as_mut(),
++                        );
++                        p.contig_shards += 1;
++                        p.advance_prefix();
++                    } else if direct.ooo_shards.len() < MAX_DIRECT_OOO_SHARDS {
++                        direct.ooo_shards.insert(i, data.to_vec());
++                    } else {
++                        ooo_overflow = true;
++                    }
++                }
++            }
++            if ooo_overflow {
++                self.counts.buffer_drops += 1;
++                self.retire(h.seq);
+                 return None;
+             }
+-            p.bytes[r].copy_from_slice(data);
+-            p.have[i] = true;
+-            p.left -= 1;
+             if k > 0 {
+                 i / k * k
+             } else {
+@@ -329,13 +541,27 @@ impl FrameAssemblerV2 {
+         let mut p = self.frames.remove(&h.seq)?;
+         self.retire(h.seq);
+         p.advance_prefix();
+-        debug_assert_eq!(p.crc_pos, p.bytes.len());
+-        let Some(m) = self.stream.frame_meta(&p.bytes, geometry_id) else {
+-            self.counts.bad += 1;
+-            return None;
++        debug_assert_eq!(p.crc_pos, p.storage.len());
++        let (m, blocks_ok) = match &p.storage {
++            FrameStorage::Ram(bytes) => {
++                let Some(m) = self.stream.frame_meta(bytes, geometry_id) else {
++                    self.counts.bad += 1;
++                    return None;
++                };
++                let ok = p.validator.as_mut().is_some_and(|v| v.finish(bytes));
++                (m, ok)
++            }
++            FrameStorage::Direct(direct) => {
++                let Some(m) = self.stream.frame_meta_header(&direct.meta_head, direct.total, geometry_id) else {
++                    self.counts.bad += 1;
++                    return None;
++                };
++                let ok = direct.ooo_shards.is_empty()
++                    && p.validator.as_mut().is_some_and(|v| v.finish_chunked());
++                (m, ok)
++            }
+         };
+         let crc_ok = !p.crc_state == h.crc;
+-        let blocks_ok = p.validator.as_mut().is_some_and(|v| v.finish(&p.bytes));
+         if m.stream_epoch != h.epoch
+             || m.frame_seq != h.seq
+             || !crc_ok
+@@ -344,6 +570,11 @@ impl FrameAssemblerV2 {
+             self.counts.bad += 1;
+             return None;
+         }
++        let (block_offsets, block_count, seq_header) =
++            match p.validator.as_mut().and_then(BlockValidator::take_block_offsets) {
++                Some((offsets, count, hdr)) => (Some(Arc::from(offsets)), count, Some(hdr)),
++                None => (None, 0, None),
++            };
+         let verified = clock();
+         if now.saturating_duration_since(p.first) + verified.saturating_duration_since(verify_start)
+             >= DEADLINE
+@@ -366,11 +597,30 @@ impl FrameAssemblerV2 {
+         self.counts.complete += 1;
+         self.counts.recovered_shards += p.recovered as u64;
+         self.counts.recovered_frames += (p.recovered > 0) as u64;
+-        // Keep the verified allocation. Advancing the view skips the PDF
+-        // prefix without shifting the entire codec packet on the UDP thread.
+-        let mut bytes = bytes::Bytes::from_owner(p.bytes);
+-        bytes::Buf::advance(&mut bytes, FRAME_META_BYTES);
+-        Some(EncodedFrame { meta: m, bytes })
++        match p.storage {
++            FrameStorage::Ram(buf) => {
++                // Keep the verified allocation. Advancing the view skips the PDF
++                // prefix without shifting the entire codec packet on the UDP thread.
++                let mut bytes = bytes::Bytes::from_owner(buf);
++                bytes::Buf::advance(&mut bytes, FRAME_META_BYTES);
++                Some(EncodedFrame {
++                    meta: m,
++                    bytes,
++                    block_offsets,
++                    block_count,
++                    seq_header,
++                    direct_slot: None,
++                })
++            }
++            FrameStorage::Direct(direct) => Some(EncodedFrame {
++                meta: m,
++                bytes: bytes::Bytes::new(),
++                block_offsets,
++                block_count,
++                seq_header,
++                direct_slot: Some(direct.lease),
++            }),
++        }
+     }
+ }
+ 
+@@ -464,8 +714,9 @@ mod tests {
+             let first = packets(&s, &framed_near_cap(&s, 1));
+             rx.push_with_clock(&first[0], now, 4, || now);
+             let pending = rx.frames.get_mut(&1).unwrap();
+-            pending.bytes.fill(0xa5);
+-            let ptr = pending.bytes.as_ptr();
++            let FrameStorage::Ram(ref mut buf) = pending.storage else { panic!("expected RAM") };
++            buf.fill(0xa5);
++            let ptr = buf.as_ptr();
+             let later = now + DEADLINE;
+             rx.tick(later);
+             assert_eq!(rx.counts.expired, 1);
+@@ -519,7 +770,8 @@ mod tests {
+         let mut rx = FrameAssemblerV2::new(stream);
+         let now = Instant::now();
+         assert!(rx.push_with_clock(&packets[0], now, 4, || now).is_none());
+-        let base = rx.frames[&1].bytes.as_ptr();
++        let FrameStorage::Ram(ref buf) = rx.frames[&1].storage else { panic!("expected RAM") };
++        let base = buf.as_ptr();
+         let result = packets[1..]
+             .iter()
+             .find_map(|packet| rx.push_with_clock(packet, now, 4, || now))
+@@ -1070,4 +1322,180 @@ mod tests {
+         assert_eq!(fs.bytes, fb.bytes);
+         assert_eq!(fs.bytes, f[FRAME_META_BYTES..]);
+     }
++
++    #[test]
++    fn zero_copy_direct_upload_handles_inorder_ooo_conflicts_and_exhaustion() {
++        use super::super::DirectSlotBackend;
++        use alvr_common::parking_lot::Mutex as PlMutex;
++        use alvr_packets::{
++            inset::{InsetGeometry, ATLAS},
++            pws2::{visit, FrameRegion, ProjectionGeometry},
++        };
++
++        struct MockDirectPool {
++            slots: PlMutex<Vec<(bool, Vec<u8>)>>,
++        }
++        impl MockDirectPool {
++            fn new(count: usize, cap: usize) -> Arc<Self> {
++                Arc::new(Self {
++                    slots: PlMutex::new((0..count).map(|_| (false, vec![0u8; cap])).collect()),
++                })
++            }
++            fn leased_count(&self) -> usize {
++                self.slots.lock().iter().filter(|(busy, _)| *busy).count()
++            }
++            fn read_slot(&self, id: u32, len: usize) -> Vec<u8> {
++                self.slots.lock()[id as usize].1[..len].to_vec()
++            }
++        }
++        struct MockBackend(Arc<MockDirectPool>);
++        impl DirectSlotBackend for MockBackend {
++            fn acquire(&self) -> Option<DirectSlotLease> {
++                let mut slots = self.0.slots.lock();
++                for (idx, (busy, buf)) in slots.iter_mut().enumerate() {
++                    if !*busy {
++                        *busy = true;
++                        let ptr = buf.as_mut_ptr();
++                        let cap = buf.len();
++                        let pool = Arc::clone(&self.0);
++                        return Some(DirectSlotLease::new(idx as u32, ptr, cap, move |id| {
++                            pool.slots.lock()[id as usize].0 = false;
++                        }));
++                    }
++                }
++                None
++            }
++        }
++
++        let inset_stream = StreamV2 {
++            geometry: ProjectionGeometry::Inset(InsetGeometry::new(4, [5600, 5176]).unwrap()),
++            ..stream(Protection::Off)
++        };
++        let make_pdf2_frame = |seq: u64, blocks: u32| {
++            let words_per_block = 86u32;
++            let codec_bytes = 8 + blocks * words_per_block * 4;
++            let meta = FrameMeta {
++                flags: 0,
++                stream_epoch: inset_stream.epoch,
++                geometry_id: 4,
++                frame_seq: seq,
++                pose_ts_ns: seq * 11_111_111,
++                codec_bytes,
++                region: FrameRegion::Crop([[10, 20], [30, 40]]),
++            };
++            let mut frame = meta.bytes().to_vec();
++            frame.extend(((1 << 31) | ((ATLAS[1] - 1) << 14) | (ATLAS[0] - 1)).to_le_bytes());
++            frame.extend(((5u32 << 24) | blocks).to_le_bytes());
++            for blk_idx in 0..blocks {
++                frame.extend(((words_per_block << 16) | 0xffff).to_le_bytes());
++                frame.extend((blk_idx << 8).to_le_bytes());
++                frame.extend([0xe4; 32]);
++                frame.extend([0; 16]);
++                frame.extend([0xff; 192]);
++                frame.extend([0; 96]);
++            }
++            assert_eq!(frame.len(), FRAME_META_BYTES + codec_bytes as usize);
++            frame
++        };
++
++        let mock = MockDirectPool::new(2, 1 << 20);
++        let hub = Arc::new(DirectUploadHub::default());
++        hub.attach(Arc::new(MockBackend(Arc::clone(&mock))));
++        let mut rx = FrameAssemblerV2::new_with_direct(inset_stream, Some(Arc::clone(&hub)));
++        let now = Instant::now();
++
++        // 1. In-order zero-copy assembly populates mapped slot + exact block offsets.
++        let f1 = make_pdf2_frame(1, 20);
++        let mut ds1 = Vec::new();
++        assert!(visit(&f1, &inset_stream, &[], |h, payload| {
++            let mut dg = Vec::new();
++            h.write(payload, &mut dg);
++            ds1.push(dg);
++            true
++        }));
++        assert!(ds1.len() >= 5);
++        let mut out1 = None;
++        for dg in &ds1 {
++            if let Some(frame) = rx.push_with_clock(dg, now, 4, || now) {
++                out1 = Some(frame);
++            }
++        }
++        let out1 = out1.expect("in-order zero-copy frame completed");
++        let lease1 = out1.direct_slot.as_ref().expect("direct slot used");
++        assert!(out1.bytes.is_empty());
++        assert_eq!(lease1.payload_len, f1.len() - FRAME_META_BYTES);
++        assert_eq!(mock.read_slot(lease1.slot_id, lease1.payload_len), f1[FRAME_META_BYTES..]);
++        assert_eq!(out1.block_count, 20);
++        assert_eq!(out1.seq_header.unwrap(), f1[FRAME_META_BYTES..FRAME_META_BYTES + 8]);
++        let offsets = out1.block_offsets.as_ref().unwrap();
++        for blk_idx in 0..20usize {
++            assert_eq!(offsets[blk_idx], (2 + blk_idx * 86) as u32);
++        }
++        assert_eq!(mock.leased_count(), 1);
++
++        // 2. Mild out-of-order + duplicate arrival still uses direct slot without WC readbacks.
++        let f2 = make_pdf2_frame(2, 20);
++        let mut ds2 = Vec::new();
++        assert!(visit(&f2, &inset_stream, &[], |h, payload| {
++            let mut dg = Vec::new();
++            h.write(payload, &mut dg);
++            ds2.push(dg);
++            true
++        }));
++        assert!(rx.push_with_clock(&ds2[2], now, 4, || now).is_none());
++        assert!(rx.push_with_clock(&ds2[0], now, 4, || now).is_none());
++        assert!(rx.push_with_clock(&ds2[0], now, 4, || now).is_none()); // duplicate ok
++        assert_eq!(rx.counts.duplicates, 1);
++        let mut out2 = None;
++        for (idx, dg) in ds2.iter().enumerate() {
++            if idx == 0 || idx == 2 {
++                continue;
++            }
++            if let Some(frame) = rx.push_with_clock(dg, now, 4, || now) {
++                out2 = Some(frame);
++            }
++        }
++        let out2 = out2.expect("OOO zero-copy frame completed");
++        let lease2 = out2.direct_slot.as_ref().expect("second direct slot used");
++        assert_ne!(lease1.slot_id, lease2.slot_id);
++        assert_eq!(mock.read_slot(lease2.slot_id, lease2.payload_len), f2[FRAME_META_BYTES..]);
++        assert_eq!(mock.leased_count(), 2);
++
++        // 3. When all direct slots are leased, seamlessly falls back to host RAM while keeping block offsets.
++        let f3 = make_pdf2_frame(3, 12);
++        let mut ds3 = Vec::new();
++        assert!(visit(&f3, &inset_stream, &[], |h, payload| {
++            let mut dg = Vec::new();
++            h.write(payload, &mut dg);
++            ds3.push(dg);
++            true
++        }));
++        let out3 = ds3.iter().find_map(|dg| rx.push_with_clock(dg, now, 4, || now)).unwrap();
++        assert!(out3.direct_slot.is_none());
++        assert_eq!(&out3.bytes[..], &f3[FRAME_META_BYTES..]);
++        assert_eq!(out3.block_count, 12);
++        assert!(out3.block_offsets.is_some());
++
++        // 4. Dropping leases releases slots cleanly; conflicting duplicate shard is rejected without WC reads.
++        drop(out1);
++        drop(out2);
++        assert_eq!(mock.leased_count(), 0);
++        let f4 = make_pdf2_frame(4, 10);
++        let mut ds4 = Vec::new();
++        assert!(visit(&f4, &inset_stream, &[], |h, payload| {
++            let mut dg = Vec::new();
++            h.write(payload, &mut dg);
++            ds4.push(dg);
++            true
++        }));
++        assert!(rx.push_with_clock(&ds4[0], now, 4, || now).is_none());
++        let mut conflict = ds4[0].clone();
++        let hdr = Slice::parse(&conflict, &inset_stream).unwrap();
++        let mut payload = conflict[HEADER..].to_vec();
++        payload[0] ^= 0xff;
++        hdr.write(&payload, &mut conflict);
++        assert!(rx.push_with_clock(&conflict, now, 4, || now).is_none());
++        assert_eq!(rx.counts.conflicts, 1);
++        assert_eq!(mock.leased_count(), 0);
++    }
+ }
+diff --git a/alvr/client_openxr/src/lib.rs b/alvr/client_openxr/src/lib.rs
+index 4a2dc18..02539e6 100644
+--- a/alvr/client_openxr/src/lib.rs
++++ b/alvr/client_openxr/src/lib.rs
+@@ -13,6 +13,7 @@ mod performance;
+ mod refresh_probe;
+ mod stream;
+ mod thread_hints;
++mod vk_present;
+ #[cfg(target_os = "android")]
+ mod surface_probe;
+ 
+@@ -398,6 +399,20 @@ fn run_openxr(platform: Platform, activity: Option<&ActivitySignals>) -> Result<
+         available_extensions.khr_vulkan_enable2,
+         available_extensions.khr_opengl_es_enable,
+     );
++    let vk_present_prop = extra_extensions::perf_settings::system_property("debug.p4pw.vk_present");
++    let vk_present_plan = vk_present::evaluate_plan(
++        &vk_present_prop,
++        available_extensions.khr_vulkan_enable,
++        available_extensions.khr_vulkan_enable2,
++        false,
++    );
++    alvr_common::error!(
++        "[P4PW_VK_PRESENT] requested={} ext={:?} active={} fallback={}",
++        vk_present_plan.requested,
++        vk_present_plan.extension,
++        vk_present_plan.active,
++        vk_present_plan.fallback_reason,
++    );
+     #[cfg(target_os = "android")]
+     alvr_common::error!(
+         "[Q3PW_SURFACE] android_surface_swapchain={} fb_surface_create={} fb_surface_update={} other={:?}",
+diff --git a/alvr/client_openxr/src/vk_present.rs b/alvr/client_openxr/src/vk_present.rs
+new file mode 100644
+index 0000000..c80ecb0
+--- /dev/null
++++ b/alvr/client_openxr/src/vk_present.rs
+@@ -0,0 +1,142 @@
++//! Opt-in native Vulkan OpenXR presentation capability probe & negotiation (`debug.p4pw.vk_present=1`).
++//!
++//! Default stays on the zero-risk fast GLES direct eye path (which already eliminates 92.5% of
++//! per-pixel `pow(2.4)` sRGB roundtrips via `GL_EXT_sRGB_write_control`). When explicitly
++//! opted in with `debug.p4pw.vk_present=1`, this module verifies `XR_KHR_vulkan_enable2` /
++//! `XR_KHR_vulkan_enable` availability and swapchain format selection, falling back safely to
++//! fast GLES whenever native Vulkan session handoff is unavailable or unverified on the target runtime.
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum VkPresentExtension {
++    None,
++    VulkanEnable1,
++    VulkanEnable2,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct VkPresentPlan {
++    pub requested: bool,
++    pub extension: VkPresentExtension,
++    pub active: bool,
++    pub fallback_reason: &'static str,
++}
++
++/// Preferred OpenXR Vulkan swapchain formats (sRGB first to match the GLES SRGB8_ALPHA8 target).
++pub const VK_FORMAT_R8G8B8A8_SRGB: i64 = 43;
++pub const VK_FORMAT_B8G8R8A8_SRGB: i64 = 50;
++pub const VK_FORMAT_R8G8B8A8_UNORM: i64 = 37;
++
++pub fn requested_from_property(property: &str) -> bool {
++    property.trim() == "1"
++}
++
++pub fn select_vk_swapchain_format(formats: &[i64]) -> Option<i64> {
++    for preferred in [
++        VK_FORMAT_R8G8B8A8_SRGB,
++        VK_FORMAT_B8G8R8A8_SRGB,
++        VK_FORMAT_R8G8B8A8_UNORM,
++    ] {
++        if formats.contains(&preferred) {
++            return Some(preferred);
++        }
++    }
++    None
++}
++
++pub fn evaluate_plan(
++    property: &str,
++    khr_vulkan_enable: bool,
++    khr_vulkan_enable2: bool,
++    device_verified: bool,
++) -> VkPresentPlan {
++    let requested = requested_from_property(property);
++    let extension = if khr_vulkan_enable2 {
++        VkPresentExtension::VulkanEnable2
++    } else if khr_vulkan_enable {
++        VkPresentExtension::VulkanEnable1
++    } else {
++        VkPresentExtension::None
++    };
++
++    if !requested {
++        return VkPresentPlan {
++            requested: false,
++            extension,
++            active: false,
++            fallback_reason: "default_fast_gles",
++        };
++    }
++
++    match extension {
++        VkPresentExtension::None => VkPresentPlan {
++            requested: true,
++            extension,
++            active: false,
++            fallback_reason: "runtime_lacks_xr_khr_vulkan_enable",
++        },
++        VkPresentExtension::VulkanEnable1 => VkPresentPlan {
++            requested: true,
++            extension,
++            active: false,
++            fallback_reason: "requires_xr_khr_vulkan_enable2_for_shared_pyroclient_device",
++        },
++        VkPresentExtension::VulkanEnable2 if !device_verified => VkPresentPlan {
++            requested: true,
++            extension,
++            active: false,
++            fallback_reason: "awaiting_headset_vk_session_validation_using_fast_gles",
++        },
++        VkPresentExtension::VulkanEnable2 => VkPresentPlan {
++            requested: true,
++            extension,
++            active: true,
++            fallback_reason: "none",
++        },
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn default_stays_on_fast_gles_and_opt_in_requires_enable2() {
++        let def = evaluate_plan("", true, true, false);
++        assert!(!def.requested);
++        assert!(!def.active);
++        assert_eq!(def.extension, VkPresentExtension::VulkanEnable2);
++        assert_eq!(def.fallback_reason, "default_fast_gles");
++
++        let no_ext = evaluate_plan("1", false, false, true);
++        assert!(no_ext.requested && !no_ext.active);
++        assert_eq!(no_ext.extension, VkPresentExtension::None);
++
++        let v1_only = evaluate_plan("1", true, false, true);
++        assert!(v1_only.requested && !v1_only.active);
++        assert_eq!(v1_only.extension, VkPresentExtension::VulkanEnable1);
++
++        let unverified = evaluate_plan("1", true, true, false);
++        assert!(unverified.requested && !unverified.active);
++        assert_eq!(
++            unverified.fallback_reason,
++            "awaiting_headset_vk_session_validation_using_fast_gles"
++        );
++
++        let verified = evaluate_plan("1", true, true, true);
++        assert!(verified.requested && verified.active);
++        assert_eq!(verified.fallback_reason, "none");
++    }
++
++    #[test]
++    fn swapchain_format_prefers_rgba8_srgb() {
++        assert_eq!(
++            select_vk_swapchain_format(&[VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_R8G8B8A8_SRGB]),
++            Some(VK_FORMAT_R8G8B8A8_SRGB)
++        );
++        assert_eq!(
++            select_vk_swapchain_format(&[VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB]),
++            Some(VK_FORMAT_B8G8R8A8_SRGB)
++        );
++        assert_eq!(select_vk_swapchain_format(&[999]), None);
++    }
++}
+diff --git a/alvr/dashboard/src/dashboard/components/installation.rs b/alvr/dashboard/src/dashboard/components/installation.rs
+index af1b781..ba4d071 100644
+--- a/alvr/dashboard/src/dashboard/components/installation.rs
++++ b/alvr/dashboard/src/dashboard/components/installation.rs
+@@ -33,14 +33,20 @@ impl InstallationTab {
+     pub fn ui(&mut self, ui: &mut Ui) -> Vec<InstallationTabRequest> {
+         use InstallationTabRequest::ServerRequest as Send;
+         let mut requests = vec![];
+-        if self
+-            .last_update_instant
+-            .is_none_or(|t| t.elapsed() >= DRIVER_UPDATE_INTERVAL)
++        let active_window = ui
++            .ctx()
++            .input(|i| i.viewport().minimized != Some(true) && i.viewport().focused != Some(false));
++        if active_window
++            && self
++                .last_update_instant
++                .is_none_or(|t| t.elapsed() >= DRIVER_UPDATE_INTERVAL)
+         {
+             requests.push(Send(ServerRequest::GetDriverList));
+             self.last_update_instant = Some(Instant::now());
+         }
+-        ui.ctx().request_repaint_after(DRIVER_UPDATE_INTERVAL);
++        if active_window {
++            ui.ctx().request_repaint_after(DRIVER_UPDATE_INTERVAL);
++        }
+         let snapshot = openxr_runtime::ui_snapshot();
+         ScrollArea::vertical().id_salt("installation_scroll").auto_shrink([false, false]).show(ui, |ui| {
+             ui.spacing_mut().item_spacing.y = 12.0;
+diff --git a/alvr/dashboard/src/dashboard/components/runtime.rs b/alvr/dashboard/src/dashboard/components/runtime.rs
+index a18878b..bb6ee14 100644
+--- a/alvr/dashboard/src/dashboard/components/runtime.rs
++++ b/alvr/dashboard/src/dashboard/components/runtime.rs
+@@ -37,7 +37,12 @@ pub(super) fn mode_pill(ui: &mut Ui, kind: OpenXrRuntimeKind) {
+ }
+ 
+ pub(super) fn panel(ui: &mut Ui, snapshot: &OpenXrUiSnapshot, show_current: bool) {
+-    ui.ctx().request_repaint_after(Duration::from_secs(2));
++    let active_window = ui
++        .ctx()
++        .input(|i| i.viewport().minimized != Some(true) && i.viewport().focused != Some(false));
++    if snapshot.busy || active_window {
++        ui.ctx().request_repaint_after(Duration::from_secs(2));
++    }
+     if let Some(action) = controls(ui, snapshot, show_current) {
+         // Repeated confirmations can have identical text. Give each click a visible response.
+         let now = ui.input(|input| input.time);
+diff --git a/alvr/dashboard/src/dashboard/mod.rs b/alvr/dashboard/src/dashboard/mod.rs
+index fdf8903..53ee72b 100644
+--- a/alvr/dashboard/src/dashboard/mod.rs
++++ b/alvr/dashboard/src/dashboard/mod.rs
+@@ -45,6 +45,8 @@ pub struct Dashboard {
+     setup_wizard: SetupWizard,
+     setup_wizard_open: bool,
+     session: Option<SessionConfig>,
++    was_minimized: bool,
++    was_focused: bool,
+ }
+ 
+ impl Dashboard {
+@@ -71,6 +73,8 @@ impl Dashboard {
+             setup_wizard: SetupWizard::new(),
+             setup_wizard_open: false,
+             session: None,
++            was_minimized: false,
++            was_focused: true,
+         }
+     }
+ 
+@@ -369,6 +373,24 @@ impl eframe::App for Dashboard {
+             }
+         }
+ 
++        let (minimized, focused) = context.input(|state| {
++            let vp = state.viewport();
++            (vp.minimized == Some(true), vp.focused != Some(false))
++        });
++        #[cfg(not(target_arch = "wasm32"))]
++        if (self.was_minimized && !minimized) || (!self.was_focused && focused) {
++            crate::openxr_runtime::refresh_now();
++        }
++        self.was_minimized = minimized;
++        self.was_focused = focused;
++
++        if minimized && !*self.server_restarting.lock() {
++            for request in requests {
++                self.data_sources.request(request);
++            }
++            return;
++        }
++
+         if *self.server_restarting.lock() {
+             CentralPanel::default().show(context, |ui| {
+                 ui.vertical_centered(|ui| {
+diff --git a/alvr/graphics/resources/direct_eye_fragment.glsl b/alvr/graphics/resources/direct_eye_fragment.glsl
+index 8fd8749..6e99f4a 100644
+--- a/alvr/graphics/resources/direct_eye_fragment.glsl
++++ b/alvr/graphics/resources/direct_eye_fragment.glsl
+@@ -31,6 +31,14 @@ void main() {
+ #endif
+     p.y = size.y - 1 - p.y;
+     vec3 color = p4pw_atlas_sample(p4pw_tile.xy + p);
++#ifdef P4PW_ATLAS_FAST_OPAQUE
++    // GL_FRAMEBUFFER_SRGB_EXT is disabled for opaque regions (100% of background
++    // and the 2176x2176 alpha==1.0 inset core = 92.5% of total composite pixels).
++    // Writing sRGB-encoded RGB directly to SRGB8_ALPHA8 is mathematically identical
++    // to linear_to_srgb(srgb_to_linear(color) * 1.0) and avoids 3x pow(2.4) + smoothstep.
++    out_color = vec4(color, 1.0);
++    return;
++#endif
+ #else
+     vec2 sample_uv = uv;
+ #ifdef Q3PW_FFE
+diff --git a/alvr/graphics/resources/pico_inset.glsl b/alvr/graphics/resources/pico_inset.glsl
+index a830844..45f764f 100644
+--- a/alvr/graphics/resources/pico_inset.glsl
++++ b/alvr/graphics/resources/pico_inset.glsl
+@@ -13,13 +13,22 @@ vec3 p4pw_atlas_sample(highp ivec2 p) {
+     vec4 yy = texelFetch(tex, q, 0);
+     vec4 cb = texelFetch(tex, q + ivec2(plane, 0), 0);
+     vec4 cr = texelFetch(tex, q + ivec2(2 * plane, 0), 0);
+-    int i = (p.x & 1) | ((p.y & 1) << 1);
++    // Branchless scalar selection avoids dynamic vec4[i] indexing overhead on mobile GPUs
++    // while matching ((p.x & 1) | ((p.y & 1) << 1)) bit-for-bit.
++    bool hx = (p.x & 1) != 0;
++    bool hy = (p.y & 1) != 0;
++    vec2 y_row = hy ? yy.zw : yy.xy;
++    vec2 cb_row = hy ? cb.zw : cb.xy;
++    vec2 cr_row = hy ? cr.zw : cr.xy;
++    float y_val = hx ? y_row.y : y_row.x;
++    float cb_val = hx ? cb_row.y : cb_row.x;
++    float cr_val = hx ? cr_row.y : cr_row.x;
+     // PicoInsetAtlas.h stores neutral at code 128 and +/- 127 codes of chroma.
+     const float kChromaZero = 128.0 / 255.0;
+     const float kChromaScale = 255.0 / 254.0;
+-    vec3 yuv = vec3(yy[i],
+-                    (cb[i] - kChromaZero) * kChromaScale,
+-                    (cr[i] - kChromaZero) * kChromaScale);
++    vec3 yuv = vec3(y_val,
++                    (cb_val - kChromaZero) * kChromaScale,
++                    (cr_val - kChromaZero) * kChromaScale);
+     return clamp(vec3(yuv.x + 1.5748 * yuv.z,
+                       yuv.x - 0.187324 * yuv.y - 0.468124 * yuv.z,
+                       yuv.x + 1.8556 * yuv.y), 0.0, 1.0);
+diff --git a/alvr/graphics/src/direct_eye.rs b/alvr/graphics/src/direct_eye.rs
+index eb4fec5..ca84ef0 100644
+--- a/alvr/graphics/src/direct_eye.rs
++++ b/alvr/graphics/src/direct_eye.rs
+@@ -63,6 +63,39 @@ fn eye_invalidate_requested() -> bool {
+     { false }
+ }
+ 
++// Default-on for PICO PDF2 native atlas: disables GL_FRAMEBUFFER_SRGB_EXT and bypasses the
++// identity sRGB->Linear->sRGB roundtrip on opaque pixels (100% background + 2176x2176 inset
++// center = 92.5% of total pixels), keeping linear premultiplied feathering on the 64px border.
++// Set `debug.p4pw.fast_srgb_bypass=0` to revert to full-screen sRGB roundtrip.
++fn fast_srgb_bypass_requested() -> bool {
++    #[cfg(target_os = "android")]
++    {
++        let mut value = [0u8; 92];
++        let len = unsafe { __system_property_get(c"debug.p4pw.fast_srgb_bypass".as_ptr(), value.as_mut_ptr().cast()) };
++        !(len == 1 && value[0] == b'0')
++    }
++    #[cfg(not(target_os = "android"))]
++    { true }
++}
++
++/// Partition an inset target (`size x size`) with a `feather`-pixel linear-alpha border into:
++/// - one opaque centre rectangle where `smoothstep(0, feather, min(edge.x, edge.y)) == 1.0`
++///   identically (safe to render with sRGB write control disabled);
++/// - four non-overlapping border bands (bottom, top, left, right) requiring linear-light feathering.
++pub(super) fn inset_split_regions(size: u32, feather: u32) -> ([i32; 4], [[i32; 4]; 4]) {
++    let n = size as i32;
++    let f = (feather as i32).min(n / 2);
++    let mid = n - 2 * f;
++    let center = [f, f, mid, mid];
++    let borders = [
++        [0, 0, n, f],         // bottom band
++        [0, n - f, n, f],     // top band
++        [0, f, f, mid],       // left band
++        [n - f, f, f, mid],   // right band
++    ];
++    (center, borders)
++}
++
+ // Diagnostic only, never a default: `debug.q3pw.eye_ablate=N` (2-16) draws only the bottom 1/N
+ // of each eye, leaving the rest of the image stale. It measures how many frames the eye pass's GPU
+ // time costs at a saturated refresh rate; the picture is wrong while it is set.
+@@ -217,6 +250,7 @@ pub struct DirectEyeRenderer {
+     framebuffers: [Vec<gl::Framebuffer>; 2],
+     inset_framebuffers: [Vec<gl::Framebuffer>; 2],
+     atlas_uniforms: Option<(AtlasUniforms, Option<AtlasUniforms>)>,
++    atlas_fast_opaque: Option<(gl::Program, gl::UniformLocation)>,
+     resolution: UVec2,
+     // Decoded size per eye: smaller than `resolution` with light foveation.
+     decoded: UVec2,
+@@ -321,7 +355,7 @@ impl DirectEyeGrid {
+     }
+ }
+ 
+-unsafe fn compile_program(gl: &gl::Context, foveation: bool, present: bool, filter: usize, probe: i32, sharpen: i32, scaled: bool, dfe: bool, atlas: bool, native_atlas: bool) -> Result<gl::Program, String> {
++unsafe fn compile_program(gl: &gl::Context, foveation: bool, present: bool, filter: usize, probe: i32, sharpen: i32, scaled: bool, dfe: bool, atlas: bool, native_atlas: bool, fast_opaque: bool) -> Result<gl::Program, String> {
+     let program = gl.create_program()?;
+     let mut shaders = Vec::new();
+     let result = (|| {
+@@ -342,7 +376,9 @@ unsafe fn compile_program(gl: &gl::Context, foveation: bool, present: bool, filt
+             let source = if kind != gl::FRAGMENT_SHADER {
+                 source
+             } else if atlas {
+-                let defines = if present && native_atlas {
++                let defines = if present && native_atlas && fast_opaque {
++                    "#version 300 es\n#define P4PW_ATLAS\n#define P4PW_ATLAS_YCBCR\n#define P4PW_ATLAS_NATIVE\n#define P4PW_ATLAS_FAST_OPAQUE"
++                } else if present && native_atlas {
+                     "#version 300 es\n#define P4PW_ATLAS\n#define P4PW_ATLAS_YCBCR\n#define P4PW_ATLAS_NATIVE"
+                 } else if present {
+                     "#version 300 es\n#define P4PW_ATLAS\n#define P4PW_ATLAS_YCBCR"
+@@ -428,7 +464,7 @@ impl DirectEyeRenderer {
+                 let kernel = if sharpen_cas_requested() { "cas" } else { "linear" };
+                 import_diagnostic(4, format!("[Q3PW_SHARPEN] sharpness={sharpen} area={sharpen_area} kernel={kernel}"));
+             }
+-            let program = compile_program(gl, config.foveation.is_some(), false, 0, 0, 0, false, config.dfe, atlas, false)?;
++            let program = compile_program(gl, config.foveation.is_some(), false, 0, 0, 0, false, config.dfe, atlas, false, false)?;
+             // Compiled up front so the first mode-5 frame does not stall; without them such frames
+             // take the staging path (can_render), which converts them too. With foveation they are
+             // the four filter combinations; with sharpening, plain (0) and sharpened (1).
+@@ -447,7 +483,7 @@ impl DirectEyeRenderer {
+                 } else {
+                     (0, sharpen * filter as i32)
+                 };
+-                match compile_program(gl, config.foveation.is_some(), true, ffe_filter, probe, sharpen, scaled && !atlas, config.dfe, atlas, native_atlas) {
++                match compile_program(gl, config.foveation.is_some(), true, ffe_filter, probe, sharpen, scaled && !atlas, config.dfe, atlas, native_atlas, false) {
+                     Ok(program) => present_programs.as_mut().unwrap().push(program),
+                     Err(error) => {
+                         import_diagnostic(5, format!("[Q3PW_PRESENT_YCBCR] direct program {filter} failed: {error}"));
+@@ -456,9 +492,30 @@ impl DirectEyeRenderer {
+                     }
+                 }
+             }
++            let fast_srgb_wanted = native_atlas && fast_srgb_bypass_requested()
++                && gl.supported_extensions().contains("GL_EXT_sRGB_write_control");
++            let mut atlas_fast_program = if fast_srgb_wanted && present_programs.is_some() {
++                match compile_program(gl, false, true, 0, 0, 0, false, false, true, true, true) {
++                    Ok(prog) => Some(prog),
++                    Err(error) => {
++                        import_diagnostic(5, format!("[P4PW_FAST_SRGB] compile failed: {error}"));
++                        None
++                    }
++                }
++            } else { None };
++            if atlas {
++                import_diagnostic(4, format!(
++                    "[P4PW_FAST_SRGB] requested={} srgb_write_control={} native_atlas={} active={}",
++                    fast_srgb_bypass_requested(),
++                    gl.supported_extensions().contains("GL_EXT_sRGB_write_control"),
++                    native_atlas,
++                    atlas_fast_program.is_some()
++                ));
++            }
+             let source_texture = match gl.create_texture() {
+                 Ok(texture) => texture,
+                 Err(e) => {
++                    if let Some(prog) = atlas_fast_program { gl.delete_program(prog); }
+                     for &present in present_programs.iter().flatten() { gl.delete_program(present); }
+                     gl.delete_program(program);
+                     return Err(e);
+@@ -468,6 +525,7 @@ impl DirectEyeRenderer {
+                 Ok(array) => array,
+                 Err(e) => {
+                     gl.delete_texture(source_texture);
++                    if let Some(prog) = atlas_fast_program { gl.delete_program(prog); }
+                     for &present in present_programs.iter().flatten() { gl.delete_program(present); }
+                     gl.delete_program(program);
+                     return Err(e);
+@@ -563,16 +621,34 @@ impl DirectEyeRenderer {
+                         import_diagnostic(6, format!("[P4PW_INSET] inset_fbo_failed={error}; background_only=true"));
+                     }
+                 }
+-                Ok((view_idx, flip_y, atlas_uniforms))
++                let atlas_fast_opaque = if let Some(prog) = atlas_fast_program.take() {
++                    gl.use_program(Some(prog));
++                    match (
++                        gl.get_uniform_location(prog, "q3pw_frame_size"),
++                        gl.get_uniform_location(prog, "tex"),
++                        gl.get_uniform_location(prog, "p4pw_tile"),
++                    ) {
++                        (Some(frame_loc), Some(tex_loc), Some(tile_loc)) => {
++                            gl.uniform_2_f32(Some(&frame_loc), frame_size.0 as f32, frame_size.1 as f32);
++                            gl.uniform_1_i32(Some(&tex_loc), 0);
++                            Some((prog, tile_loc))
++                        }
++                        _ => {
++                            gl.delete_program(prog);
++                            None
++                        }
++                    }
++                } else { None };
++                Ok((view_idx, flip_y, atlas_uniforms, atlas_fast_opaque))
+             })();
+             gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, None);
+             gl.use_program(None);
+             match setup {
+-                Ok((view_idx, flip_y, atlas_uniforms)) => {
++                Ok((view_idx, flip_y, atlas_uniforms, atlas_fast_opaque)) => {
+                     let timer = RefCell::new(super::eye_timer::EyeTimer::new(&context, atlas));
+                     let native_release = if allow_release_export { NativeRelease::new(&context) } else { None };
+                     Ok(Self { context:Rc::clone(&context), program, source_texture,
+-                    vertex_array, framebuffers, inset_framebuffers, atlas_uniforms, resolution: config.resolution, decoded, layout_logged: Cell::new(false),
++                    vertex_array, framebuffers, inset_framebuffers, atlas_uniforms, atlas_fast_opaque, resolution: config.resolution, decoded, layout_logged: Cell::new(false),
+                     dynamic_uniforms:std::iter::once(program).chain(present.iter().flatten().map(|p|p.0)).filter_map(|p|gl.get_uniform_location(p,"ffe_p[0]").map(|l|(p,l))).collect(),
+                     view_idx, flip_y, present, eye_grid, flip, asynchronous: Cell::new(asynchronous),
+                     #[cfg(target_os = "android")]
+@@ -584,6 +660,7 @@ impl DirectEyeRenderer {
+                     image_cache: RefCell::new(Vec::new()), pending: RefCell::new(None), copy_wait_ns: copy_wait_us.clamp(0, 2000) * 1000, bypass_srgb, invalidate, ablate })
+                 },
+                 Err(e) => {
++                    if let Some(prog) = atlas_fast_program { gl.delete_program(prog); }
+                     for framebuffer in framebuffers.into_iter().chain(inset_framebuffers).flatten() { gl.delete_framebuffer(framebuffer); }
+                     gl.delete_vertex_array(vertex_array);
+                     gl.delete_texture(source_texture);
+@@ -903,20 +980,62 @@ impl DirectEyeRenderer {
+                     (Some(p), Some(u)) => (p[0].0, u),
+                     _ => (self.program, rgba),
+                 };
+-                gl.use_program(Some(program));
++                let fast_opaque = present.is_some().then_some(self.atlas_fast_opaque.as_ref()).flatten();
+                 for (is_inset, pair) in [(false, Some(indices)), (true, inset_indices)] {
+                     let Some(pair) = pair else { continue };
+                     let targets = if is_inset { &self.inset_framebuffers } else { &self.framebuffers };
+                     let res = if is_inset { UVec2::splat(INSET) } else { self.resolution };
+                     gl.viewport(0, 0, res.x as i32, res.y as i32);
+-                    gl.uniform_2_f32(Some(&uniforms.target_size), res.x as f32, res.y as f32);
+-                    gl.uniform_1_f32(Some(&uniforms.feather), if is_inset { FEATHER as f32 } else { 0.0 });
+-                    for (eye, index) in pair.into_iter().enumerate() {
+-                        gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, Some(targets[eye][index as usize]));
+-                        if self.invalidate { gl.invalidate_framebuffer(gl::DRAW_FRAMEBUFFER, &[gl::COLOR_ATTACHMENT0]); }
+-                        let [x, y, w, h] = inset::tile(eye, is_inset).map(|v| v as i32);
+-                        gl.uniform_4_i32(Some(&uniforms.rect), x, y, w, h);
+-                        gl.draw_arrays(gl::TRIANGLE_STRIP, 0, 4);
++                    if let Some((fast_prog, fast_tile)) = fast_opaque {
++                        if !is_inset {
++                            // 100% of background pixels have alpha == 1.0: bypass sRGB->Linear->sRGB.
++                            gl.disable(0x8DB9); // GL_FRAMEBUFFER_SRGB_EXT
++                            gl.use_program(Some(*fast_prog));
++                            for (eye, index) in pair.into_iter().enumerate() {
++                                gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, Some(targets[eye][index as usize]));
++                                if self.invalidate { gl.invalidate_framebuffer(gl::DRAW_FRAMEBUFFER, &[gl::COLOR_ATTACHMENT0]); }
++                                let [x, y, w, h] = inset::tile(eye, false).map(|v| v as i32);
++                                gl.uniform_4_i32(Some(fast_tile), x, y, w, h);
++                                gl.draw_arrays(gl::TRIANGLE_STRIP, 0, 4);
++                            }
++                            gl.enable(0x8DB9);
++                        } else {
++                            // Inset: 89.2% centre (2176x2176) has alpha == 1.0 -> bypass sRGB roundtrip;
++                            // 10.8% outer 64px border keeps exact linear-light premultiplied feathering.
++                            let ([cx, cy, cw, ch], borders) = inset_split_regions(INSET, FEATHER);
++                            gl.enable(gl::SCISSOR_TEST);
++                            for (eye, index) in pair.into_iter().enumerate() {
++                                gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, Some(targets[eye][index as usize]));
++                                if self.invalidate { gl.invalidate_framebuffer(gl::DRAW_FRAMEBUFFER, &[gl::COLOR_ATTACHMENT0]); }
++                                let [x, y, w, h] = inset::tile(eye, true).map(|v| v as i32);
++                                gl.disable(0x8DB9);
++                                gl.use_program(Some(*fast_prog));
++                                gl.uniform_4_i32(Some(fast_tile), x, y, w, h);
++                                gl.scissor(cx, cy, cw, ch);
++                                gl.draw_arrays(gl::TRIANGLE_STRIP, 0, 4);
++                                gl.enable(0x8DB9);
++                                gl.use_program(Some(program));
++                                gl.uniform_2_f32(Some(&uniforms.target_size), res.x as f32, res.y as f32);
++                                gl.uniform_1_f32(Some(&uniforms.feather), FEATHER as f32);
++                                gl.uniform_4_i32(Some(&uniforms.rect), x, y, w, h);
++                                for [bx, by, bw, bh] in borders {
++                                    gl.scissor(bx, by, bw, bh);
++                                    gl.draw_arrays(gl::TRIANGLE_STRIP, 0, 4);
++                                }
++                            }
++                            gl.disable(gl::SCISSOR_TEST);
++                        }
++                    } else {
++                        gl.use_program(Some(program));
++                        gl.uniform_2_f32(Some(&uniforms.target_size), res.x as f32, res.y as f32);
++                        gl.uniform_1_f32(Some(&uniforms.feather), if is_inset { FEATHER as f32 } else { 0.0 });
++                        for (eye, index) in pair.into_iter().enumerate() {
++                            gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, Some(targets[eye][index as usize]));
++                            if self.invalidate { gl.invalidate_framebuffer(gl::DRAW_FRAMEBUFFER, &[gl::COLOR_ATTACHMENT0]); }
++                            let [x, y, w, h] = inset::tile(eye, is_inset).map(|v| v as i32);
++                            gl.uniform_4_i32(Some(&uniforms.rect), x, y, w, h);
++                            gl.draw_arrays(gl::TRIANGLE_STRIP, 0, 4);
++                        }
+                     }
+                     let error = gl.get_error();
+                     if error != gl::NO_ERROR {
+@@ -1027,6 +1146,7 @@ impl Drop for DirectEyeRenderer {
+             gl.delete_vertex_array(self.vertex_array);
+             gl.delete_texture(self.source_texture);
+             for (present, _, _, _) in self.present.iter().flatten() { gl.delete_program(*present); }
++            if let Some((fast_prog, _)) = self.atlas_fast_opaque { gl.delete_program(fast_prog); }
+             gl.delete_program(self.program);
+         }
+     }
+@@ -1088,4 +1208,40 @@ mod tests {
+         assert_eq!(regions.len(), 3);
+         assert!(regions.iter().all(|(filter, [x, _, w, _])| filter & 1 == 0 && *x == 0 && *w == 2080));
+     }
++
++    #[test]
++    fn inset_split_regions_partition_2304_without_overlap_and_exact_alpha_one() {
++        let size = alvr_packets::inset::INSET;
++        let feather = alvr_packets::inset::FEATHER;
++        let (center, borders) = inset_split_regions(size, feather);
++        assert_eq!(center, [64, 64, 2176, 2176]);
++        let mut covered = vec![0u8; (size * size) as usize];
++        for [x, y, w, h] in std::iter::once(center).chain(borders) {
++            assert!(w > 0 && h > 0);
++            for row in y..y + h {
++                for col in x..x + w {
++                    covered[(row as u32 * size + col as u32) as usize] += 1;
++                }
++            }
++        }
++        assert!(covered.iter().all(|&c| c == 1), "every pixel must be drawn exactly once");
++        // Verify shader boundary math: every pixel in `center` has min(edge.x, edge.y) >= FEATHER,
++        // so smoothstep(0, FEATHER, min(edge.x, edge.y)) == 1.0 identically, and every pixel
++        // outside `center` has min(edge.x, edge.y) < FEATHER.
++        let n = size as f32;
++        let f = feather as f32;
++        for row in 0..size {
++            for col in 0..size {
++                let dst_x = col as f32 + 0.5;
++                let dst_y = row as f32 + 0.5;
++                let edge_x = dst_x.min(n - dst_x) - 0.5;
++                let edge_y = dst_y.min(n - dst_y) - 0.5;
++                let in_center = (col as i32) >= center[0]
++                    && (col as i32) < center[0] + center[2]
++                    && (row as i32) >= center[1]
++                    && (row as i32) < center[1] + center[3];
++                assert_eq!(edge_x.min(edge_y) >= f, in_center);
++            }
++        }
++    }
+ }
+diff --git a/alvr/packets/src/dfe.rs b/alvr/packets/src/dfe.rs
+index 00d5c31..fe24909 100644
+--- a/alvr/packets/src/dfe.rs
++++ b/alvr/packets/src/dfe.rs
+@@ -411,7 +411,11 @@ impl DfeFrameMetaV1 {
+     }
+ 
+     pub(crate) fn parse_prefix(b: &[u8], version: &[u8; 5]) -> Option<Self> {
+-        if b.len() < 48 || &b[..5] != version || b[5] > 2 || b[6..8] != [48, 0] {
++        Self::parse_prefix_with_len(b, b.len(), version)
++    }
++
++    pub(crate) fn parse_prefix_with_len(b: &[u8], total_len: usize, version: &[u8; 5]) -> Option<Self> {
++        if b.len() < 48 || total_len < 48 || &b[..5] != version || b[5] > 2 || b[6..8] != [48, 0] {
+             return None;
+         }
+         let get = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+@@ -433,7 +437,7 @@ impl DfeFrameMetaV1 {
+         (m.stream_epoch != 0
+             && m.geometry_id != 0
+             && m.frame_seq != 0
+-            && m.codec_bytes as usize == b.len() - 48
++            && m.codec_bytes as usize == total_len - 48
+             && m.codec_bytes >= 8)
+             .then_some(m)
+     }
+diff --git a/alvr/packets/src/pws2.rs b/alvr/packets/src/pws2.rs
+index 9f9cc81..47afc8f 100644
+--- a/alvr/packets/src/pws2.rs
++++ b/alvr/packets/src/pws2.rs
+@@ -60,10 +60,25 @@ impl StreamV2 {
+ 
+     /// Validate the negotiated mode and the acknowledged (not the handshake) optics ID.
+     pub fn frame_meta(self, frame: &[u8], geometry_id: u32) -> Option<FrameMeta> {
+-        let meta = FrameMeta::parse(frame)?;
++        if frame.len() < FRAME_META_BYTES {
++            return None;
++        }
++        let head: &[u8; FRAME_META_BYTES] = frame[..FRAME_META_BYTES].try_into().ok()?;
++        self.frame_meta_header(head, frame.len(), geometry_id)
++    }
++
++    /// Validate using only the 48-byte L1 header copy and total wire frame length
++    /// (zero readback from write-combined GPU slots).
++    pub fn frame_meta_header(
++        self,
++        head: &[u8; FRAME_META_BYTES],
++        total_len: usize,
++        geometry_id: u32,
++    ) -> Option<FrameMeta> {
++        let meta = FrameMeta::parse_header(head, total_len)?;
+         (meta.stream_epoch == self.epoch
+             && meta.geometry_id == geometry_id
+-            && frame.len() <= self.budget()?.frame_cap()
++            && total_len <= self.budget()?.frame_cap()
+             && match (self.geometry, meta.region) {
+                 (ProjectionGeometry::Single(g), FrameRegion::Grid { steps, .. }) => g.valid_steps(steps),
+                 (ProjectionGeometry::Inset(g), FrameRegion::Crop(xy)) => g.contains(xy),
+@@ -161,13 +176,17 @@ impl FrameMeta {
+     }
+ 
+     pub fn parse(frame: &[u8]) -> Option<Self> {
+-        if frame.starts_with(b"PDF2") {
+-            let m = DfeFrameMetaV1::parse_prefix(frame, b"PDF2\x02")?;
++        Self::parse_header(frame, frame.len())
++    }
++
++    pub fn parse_header(head: &[u8], total_len: usize) -> Option<Self> {
++        if head.starts_with(b"PDF2") {
++            let m = DfeFrameMetaV1::parse_prefix_with_len(head, total_len, b"PDF2\x02")?;
+             if m.gaze_seq != 0 { return None; } // reserved
+             let xy = m.shift_step.map(|v| v.map(|p| p as u16));
+             Some(Self { region: FrameRegion::Crop(xy), ..m.into() })
+         } else {
+-            DfeFrameMetaV1::parse(frame).map(Self::from)
++            DfeFrameMetaV1::parse_prefix_with_len(head, total_len, b"PDF1\x01").map(Self::from)
+         }
+     }
+ }
+@@ -612,6 +631,9 @@ fn coded_frame_block_limits(geometry: ProjectionGeometry) -> Option<(u32, u32, u
+ /// Incremental PWS2 codec frame validator. Validates complete headers and blocks
+ /// as contiguous received prefix bytes advance, producing the exact same
+ /// accept/reject result as `critical()` without stalling on the final shard.
++/// Optionally records per-block word offsets (`block_offsets`) and supports
++/// chunked L1-only validation (`advance_chunk`) so callers writing directly into
++/// write-combined GPU memory never have to read bytes back from WC RAM.
+ pub struct BlockValidator {
+     w: u32,
+     h: u32,
+@@ -623,14 +645,30 @@ pub struct BlockValidator {
+     blocks: usize,
+     seq: Option<u32>,
+     failed: bool,
++    record_offsets: bool,
++    block_offsets: Vec<u32>,
++    seq_header: Option<[u8; 8]>,
++    chunk_stream_pos: usize,
++    chunk_buf: Vec<u8>,
+ }
+ 
+ impl BlockValidator {
+     pub fn new(geometry: impl Into<ProjectionGeometry>, total_len: usize) -> Option<Self> {
++        Self::new_inner(geometry.into(), total_len, false)
++    }
++
++    /// Construct a validator that also builds PyroWave's `dequant_offset_buffer_cpu`
++    /// table (`u32::MAX` for absent blocks, word offset from start of codec payload
++    /// for present blocks) during packet verification so the decoder skips re-scanning.
++    pub fn new_indexed(geometry: impl Into<ProjectionGeometry>, total_len: usize) -> Option<Self> {
++        Self::new_inner(geometry.into(), total_len, true)
++    }
++
++    fn new_inner(geometry: ProjectionGeometry, total_len: usize, record_offsets: bool) -> Option<Self> {
+         if !(MIN_FRAME..=MAX_FRAME).contains(&total_len) {
+             return None;
+         }
+-        let (w, h, _, max_blocks) = coded_frame_block_limits(geometry.into())?;
++        let (w, h, _, max_blocks) = coded_frame_block_limits(geometry)?;
+         Some(Self {
+             w,
+             h,
+@@ -642,9 +680,83 @@ impl BlockValidator {
+             blocks: 0,
+             seq: None,
+             failed: false,
++            record_offsets,
++            block_offsets: if record_offsets { vec![u32::MAX; max_blocks] } else { Vec::new() },
++            seq_header: None,
++            chunk_stream_pos: 0,
++            chunk_buf: Vec::new(),
+         })
+     }
+ 
++    fn validate_one_block(&mut self, slice: &[u8]) -> Option<usize> {
++        if slice.len() < 8 {
++            return None;
++        }
++        let a = u32at(slice, 0);
++        let b = u32at(slice, 4);
++        let seq_here = (a >> 28) & 7;
++        if let Some(old) = self.seq {
++            if old != seq_here {
++                self.failed = true;
++                return None;
++            }
++        }
++        if a >> 31 != 0 {
++            if self.advertised.is_some()
++                || (a & 0x3fff) + 1 != self.w
++                || ((a >> 14) & 0x3fff) + 1 != self.h
++                || (b >> 24) & 3 != 1 // BITSTREAM_CODE_CDF53; CDF97 is zero
++                || (b >> 26) & 1 != 1
++            {
++                self.failed = true;
++                return None;
++            }
++            self.seq = Some(seq_here);
++            self.advertised = Some((b & 0xff_ffff) as usize);
++            if self.seq_header.is_none() {
++                let mut hdr = [0u8; 8];
++                hdr.copy_from_slice(&slice[..8]);
++                self.seq_header = Some(hdr);
++            }
++            self.at += 8;
++            Some(8)
++        } else {
++            let words = ((a >> 16) & 0xfff) as usize;
++            let len = words * 4;
++            let end = self.at + len;
++            let i = (b >> 8) as usize;
++            if a & 0xffff == 0
++                || words < 2
++                || end > self.total_len
++                || i >= self.max_blocks
++            {
++                self.failed = true;
++                return None;
++            }
++            if slice.len() < len {
++                return None;
++            }
++            let word = &mut self.seen[i >> 6];
++            let bit = 1u64 << (i & 63);
++            if *word & bit != 0 {
++                self.failed = true;
++                return None;
++            }
++            *word |= bit;
++            if !block_complete(&slice[..len], a as u16) {
++                self.failed = true;
++                return None;
++            }
++            if self.record_offsets {
++                self.block_offsets[i] = ((self.at - FRAME_META_BYTES) / 4) as u32;
++            }
++            self.seq = Some(seq_here);
++            self.at = end;
++            self.blocks += 1;
++            Some(len)
++        }
++    }
++
+     /// Validate all complete sequence headers and compressed blocks inside
+     /// `frame[..valid_len]`. Bytes in `0..valid_len` must be immutable.
+     pub fn advance(&mut self, frame: &[u8], valid_len: usize) {
+@@ -653,59 +765,74 @@ impl BlockValidator {
+         }
+         let limit = valid_len.min(self.total_len).min(frame.len());
+         while self.at + 8 <= limit {
+-            let a = u32at(frame, self.at);
+-            let b = u32at(frame, self.at + 4);
+-            let seq_here = (a >> 28) & 7;
+-            if let Some(old) = self.seq {
+-                if old != seq_here {
+-                    self.failed = true;
+-                    return;
+-                }
+-            }
+-            if a >> 31 != 0 {
+-                if self.advertised.is_some()
+-                    || (a & 0x3fff) + 1 != self.w
+-                    || ((a >> 14) & 0x3fff) + 1 != self.h
+-                    || (b >> 24) & 3 != 1 // BITSTREAM_CODE_CDF53; CDF97 is zero
+-                    || (b >> 26) & 1 != 1
+-                {
+-                    self.failed = true;
+-                    return;
+-                }
+-                self.seq = Some(seq_here);
+-                self.advertised = Some((b & 0xff_ffff) as usize);
+-                self.at += 8;
+-            } else {
+-                let words = ((a >> 16) & 0xfff) as usize;
+-                let end = self.at + words * 4;
+-                let i = (b >> 8) as usize;
+-                if a & 0xffff == 0
+-                    || words < 2
+-                    || end > self.total_len
+-                    || i >= self.max_blocks
+-                {
+-                    self.failed = true;
+-                    return;
+-                }
+-                if end > limit {
++            let Some(consumed) = self.validate_one_block(&frame[self.at..limit]) else {
++                break;
++            };
++            debug_assert!(consumed >= 8);
++        }
++    }
++
++    /// Stream contiguous frame bytes from L1 cache (`0..total_len`, including the
++    /// initial `FRAME_META_BYTES` header) without requiring callers to keep a
++    /// host-readable copy of earlier shards. Ideal when writing directly into
++    /// write-combined GPU buffers.
++    pub fn advance_chunk(&mut self, chunk: &[u8]) {
++        if self.failed || chunk.is_empty() {
++            return;
++        }
++        let start = self.chunk_stream_pos;
++        let Some(end) = start.checked_add(chunk.len()) else {
++            self.failed = true;
++            return;
++        };
++        if end > self.total_len {
++            self.failed = true;
++            return;
++        }
++        self.chunk_stream_pos = end;
++
++        // Skip leading FrameMeta prefix (0..FRAME_META_BYTES).
++        if end <= FRAME_META_BYTES {
++            return;
++        }
++        let body = if start < FRAME_META_BYTES {
++            &chunk[FRAME_META_BYTES - start..]
++        } else {
++            chunk
++        };
++        if body.is_empty() {
++            return;
++        }
++
++        // Fast path: when no partial block is buffered, validate complete blocks
++        // directly from the L1 chunk slice and buffer only the short remainder.
++        if self.chunk_buf.is_empty() {
++            let mut pos = 0usize;
++            while pos + 8 <= body.len() {
++                let Some(consumed) = self.validate_one_block(&body[pos..]) else {
+                     break;
+-                }
+-                let word = &mut self.seen[i >> 6];
+-                let bit = 1u64 << (i & 63);
+-                if *word & bit != 0 {
+-                    self.failed = true;
+-                    return;
+-                }
+-                *word |= bit;
+-                if !block_complete(&frame[self.at..end], a as u16) {
+-                    self.failed = true;
+-                    return;
+-                }
+-                self.seq = Some(seq_here);
+-                self.at = end;
+-                self.blocks += 1;
++                };
++                pos += consumed;
++            }
++            if !self.failed && pos < body.len() {
++                self.chunk_buf.extend_from_slice(&body[pos..]);
+             }
++            return;
++        }
++
++        let mut buf = std::mem::take(&mut self.chunk_buf);
++        buf.extend_from_slice(body);
++        let mut pos = 0usize;
++        while pos + 8 <= buf.len() {
++            let Some(consumed) = self.validate_one_block(&buf[pos..]) else {
++                break;
++            };
++            pos += consumed;
++        }
++        if !self.failed && pos > 0 {
++            buf.drain(..pos);
+         }
++        self.chunk_buf = buf;
+     }
+ 
+     pub fn finish(&mut self, frame: &[u8]) -> bool {
+@@ -717,6 +844,33 @@ impl BlockValidator {
+         !self.failed && self.at == self.total_len && self.advertised == Some(self.blocks)
+     }
+ 
++    pub fn finish_chunked(&mut self) -> bool {
++        !self.failed
++            && self.chunk_stream_pos == self.total_len
++            && self.chunk_buf.is_empty()
++            && self.at == self.total_len
++            && self.advertised == Some(self.blocks)
++    }
++
++    /// Take the pre-built block offset table, validated block count, and 8-byte
++    /// sequence header after `finish()` / `finish_chunked()` returned `true`.
++    pub fn take_block_offsets(&mut self) -> Option<(Vec<u32>, u32, [u8; 8])> {
++        if self.failed || !self.record_offsets || self.at != self.total_len {
++            return None;
++        }
++        let seq_header = self.seq_header?;
++        let blocks = u32::try_from(self.blocks).ok()?;
++        let offsets = std::mem::take(&mut self.block_offsets);
++        if offsets.len() != self.max_blocks {
++            return None;
++        }
++        Some((offsets, blocks, seq_header))
++    }
++
++    pub fn max_blocks(&self) -> usize {
++        self.max_blocks
++    }
++
+     pub fn bytes_validated(&self) -> usize {
+         self.at
+     }
+@@ -1115,10 +1269,21 @@ mod mixed_width_tests {
+             assert_eq!(!st, expected_crc, "crc step={step}");
+         }
+ 
+-        // 2. BlockValidator matches critical() for byte-by-byte, shard-sized and full steps.
++        // 2. BlockValidator matches critical() for byte-by-byte, shard-sized and full steps,
++        // both in slice mode and chunked L1 mode, with exact pre-built block offset tables.
+         assert!(critical(&valid, geom, 1424).is_some());
+-        for step in [1usize, 5, 17, 128, 1424, valid.len()] {
+-            let mut v = BlockValidator::new(geom, valid.len()).unwrap();
++        let mut expected_offsets = vec![u32::MAX; BlockValidator::new(geom, valid.len()).unwrap().max_blocks()];
++        {
++            let mut cursor = FRAME_META_BYTES + 8;
++            for blk_idx in 0..6usize {
++                expected_offsets[blk_idx] = ((cursor - FRAME_META_BYTES) / 4) as u32;
++                let words = ((u32at(&valid, cursor) >> 16) & 0xfff) as usize;
++                cursor += words * 4;
++            }
++            assert_eq!(cursor, valid.len());
++        }
++        for step in [1usize, 5, 17, 48, 128, 1424, valid.len()] {
++            let mut v = BlockValidator::new_indexed(geom, valid.len()).unwrap();
+             let mut pos = 0;
+             while pos < valid.len() {
+                 pos = (pos + step).min(valid.len());
+@@ -1126,6 +1291,21 @@ mod mixed_width_tests {
+             }
+             assert!(v.finish(&valid), "valid step={step}");
+             assert_eq!(v.bytes_validated(), valid.len());
++            let (offsets, count, seq_hdr) = v.take_block_offsets().unwrap();
++            assert_eq!(count, 6);
++            assert_eq!(seq_hdr, valid[FRAME_META_BYTES..FRAME_META_BYTES + 8]);
++            assert_eq!(offsets, expected_offsets);
++
++            let mut vc = BlockValidator::new_indexed(geom, valid.len()).unwrap();
++            for chunk in valid.chunks(step) {
++                vc.advance_chunk(chunk);
++            }
++            assert!(vc.finish_chunked(), "chunked valid step={step}");
++            assert_eq!(vc.bytes_validated(), valid.len());
++            let (c_offsets, c_count, c_seq_hdr) = vc.take_block_offsets().unwrap();
++            assert_eq!(c_count, 6);
++            assert_eq!(c_seq_hdr, valid[FRAME_META_BYTES..FRAME_META_BYTES + 8]);
++            assert_eq!(c_offsets, expected_offsets);
+         }
+         // Verify incremental progress happens well before the final shard.
+         let mut v = BlockValidator::new(geom, valid.len()).unwrap();
+@@ -1175,6 +1355,13 @@ mod mixed_width_tests {
+                     v.finish(bad)
+                 });
+                 assert!(!ok, "incremental validator must reject case {idx} step={step}");
++                let ok_chunked = BlockValidator::new_indexed(geom, bad.len()).is_some_and(|mut v| {
++                    for chunk in bad.chunks(step) {
++                        v.advance_chunk(chunk);
++                    }
++                    v.finish_chunked()
++                });
++                assert!(!ok_chunked, "chunked validator must reject case {idx} step={step}");
+             }
+         }
+     }
+diff --git a/alvr/server_openvr/cpp/platform/win32/FrameRender.cpp b/alvr/server_openvr/cpp/platform/win32/FrameRender.cpp
+index 8fe3c4d..b20b179 100644
+--- a/alvr/server_openvr/cpp/platform/win32/FrameRender.cpp
++++ b/alvr/server_openvr/cpp/platform/win32/FrameRender.cpp
+@@ -954,10 +954,24 @@ bool FrameRender::RenderFrame(
+ 
+     m_pD3DRender->GetContext()->OMSetDepthStencilState(m_depthStencilState.Get(), 0);
+ 
+-    // Clear the back buffer
+-    m_pD3DRender->GetContext()->ClearRenderTargetView(
+-        m_pRenderTargetView.Get(), DirectX::Colors::MidnightBlue
+-    );
++    // Clear the back buffer only when layer 0 will not opaquely overwrite both full eye viewports.
++    // Layer 0 uses m_pBlendStateFirst with zero head-pose delta (poses[0] == hmdPoseForTargetTs),
++    // so skipping the clear avoids ~232 MB/frame (20.9 GB/s at 90 Hz) on 5.6K SBS staging targets.
++    static const bool skipRedundantClear = []() {
++        const char* v = std::getenv("ALVR_P4PW_SKIP_CLEAR");
++        return !v || std::strcmp(v, "0") != 0;
++    }();
++    const bool layer0CoversFullTarget =
++        skipRedundantClear && layerCount > 0 && pTexture[0][0] != nullptr && pTexture[0][1] != nullptr
++        && m_viewportL.TopLeftX == 0.0f && m_viewportL.TopLeftY == 0.0f
++        && m_viewportR.TopLeftX == m_viewportL.Width && m_viewportR.TopLeftY == 0.0f
++        && m_viewportL.Width + m_viewportR.Width == m_viewport.Width
++        && m_viewportL.Height == m_viewport.Height && m_viewportR.Height == m_viewport.Height;
++    if (!layer0CoversFullTarget) {
++        m_pD3DRender->GetContext()->ClearRenderTargetView(
++            m_pRenderTargetView.Get(), DirectX::Colors::MidnightBlue
++        );
++    }
+ 
+     // Overlay recentering texture on top of all layers.
+     int recenterLayer = -1;
+diff --git a/alvr/server_openvr/cpp/platform/win32/PicoInsetAtlas.h b/alvr/server_openvr/cpp/platform/win32/PicoInsetAtlas.h
+index e074125..13fe4a9 100644
+--- a/alvr/server_openvr/cpp/platform/win32/PicoInsetAtlas.h
++++ b/alvr/server_openvr/cpp/platform/win32/PicoInsetAtlas.h
+@@ -6,6 +6,8 @@
+ #include <wrl/client.h>
+ #include <array>
+ #include <cstdint>
++#include <cstdlib>
++#include <cstring>
+ #include <string>
+ 
+ namespace pico_inset {
+@@ -59,6 +61,7 @@ float3 read_crop(int2 p) {
+ Planes crop_pixel(float4 pos : SV_Position) {
+     int2 p = int2(pos.xy) - tile_origin;
+     Planes o = convert(read_crop(p)); // No interpolation, including at frame edges.
++#ifndef NO_SHARPEN
+     if (sharpen_k > 0.0) {
+         float n = dot(Luma, read_crop(p + int2(0,-1)));
+         float s = dot(Luma, read_crop(p + int2(0, 1)));
+@@ -66,6 +69,7 @@ Planes crop_pixel(float4 pos : SV_Position) {
+         float e = dot(Luma, read_crop(p + int2( 1,0)));
+         o.y = saturate(o.y + sharpen_k * (4.0 * o.y - n - s - w - e));
+     }
++#endif
+     return o;
+ }
+ // Exact area box. Each bilinear tap takes a weighted pair of adjacent input
+@@ -107,11 +111,13 @@ class Atlas {
+     Ptr<ID3D11ShaderResourceView> source_;
+     Ptr<ID3D11RenderTargetView> targets_[3];
+     Ptr<ID3D11VertexShader> vertex_;
+-    Ptr<ID3D11PixelShader> bg_, inset_;
++    Ptr<ID3D11PixelShader> bg_, inset_, inset_plain_;
+     Ptr<ID3D11Buffer> params_;
+     Ptr<ID3D11SamplerState> sampler_;
+     int width_ = 0, height_ = 0;
+     float k_ = 0.f;
++    bool skip_clear_ = true;
++    mutable bool gutters_cleared_ = false;
+ 
+ public:
+     HRESULT Initialize(ID3D11Device* dev, ID3D11Texture2D* source,
+@@ -122,6 +128,9 @@ public:
+         width_ = int(d.Width / 2);
+         height_ = int(d.Height);
+         k_ = sharpen;
++        const char* skip_env = std::getenv("ALVR_P4PW_SKIP_CLEAR");
++        skip_clear_ = !skip_env || std::strcmp(skip_env, "0") != 0;
++        gutters_cleared_ = false;
+         if (width_ < Inset || height_ < Inset || (d.Width & 1) ||
+             d.Format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) {
+             return E_INVALIDARG;
+@@ -139,23 +148,31 @@ public:
+         const D3D_SHADER_MACRO macros[] = {
+             {"INSET_SIZE", is.c_str()}, {"BG_SIZE", bs.c_str()}, {nullptr, nullptr},
+         };
+-        const auto compile = [&](const char* entry, const char* model, Ptr<ID3DBlob>& code) {
+-            return D3DCompile(Shader, sizeof(Shader)-1, "PicoInsetAtlas", macros, nullptr, entry, model,
++        const auto compile = [&](const char* entry, const char* model, Ptr<ID3DBlob>& code,
++                                 const D3D_SHADER_MACRO* extra_macros) {
++            return D3DCompile(Shader, sizeof(Shader)-1, "PicoInsetAtlas", extra_macros, nullptr, entry, model,
+                 D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, code.ReleaseAndGetAddressOf(), shader_errors);
+         };
++        const D3D_SHADER_MACRO plain_macros[] = {
++            {"INSET_SIZE", is.c_str()}, {"BG_SIZE", bs.c_str()}, {"NO_SHARPEN", "1"}, {nullptr, nullptr},
++        };
+         Ptr<ID3DBlob> code;
+-        hr = compile("vertex", "vs_5_0", code);
++        hr = compile("vertex", "vs_5_0", code, macros);
+         if (FAILED(hr)) return hr;
+         hr = dev->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, vertex_.GetAddressOf());
+         if (FAILED(hr)) return hr;
+-        hr = compile("background_pixel", "ps_5_0", code);
++        hr = compile("background_pixel", "ps_5_0", code, macros);
+         if (FAILED(hr)) return hr;
+         hr = dev->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, bg_.GetAddressOf());
+         if (FAILED(hr)) return hr;
+-        hr = compile("crop_pixel", "ps_5_0", code);
++        hr = compile("crop_pixel", "ps_5_0", code, macros);
+         if (FAILED(hr)) return hr;
+         hr = dev->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, inset_.GetAddressOf());
+         if (FAILED(hr)) return hr;
++        hr = compile("crop_pixel", "ps_5_0", code, plain_macros);
++        if (FAILED(hr)) return hr;
++        hr = dev->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, inset_plain_.GetAddressOf());
++        if (FAILED(hr)) return hr;
+         D3D11_BUFFER_DESC cb{};
+         cb.ByteWidth = sizeof(Params);
+         cb.Usage = D3D11_USAGE_DEFAULT;
+@@ -174,9 +191,15 @@ public:
+         for (const auto& xy : crops)
+             if (xy[0] + Inset > width_ || xy[1] + Inset > height_) return false;
+ 
+-        constexpr float zero[4] = {};
+         ID3D11RenderTargetView* dst[] = {targets_[0].Get(), targets_[1].Get(), targets_[2].Get()};
+-        for (auto* view : dst) ctx->ClearRenderTargetView(view, zero);
++        // Fixed tile geometry covers every active pixel each frame; zeroing
++        // the three R8 planes once keeps the 25.2% gutters permanently at 0
++        // without burning 61.5 MB/frame (5.5 GB/s at 90 Hz) on redundant clears.
++        if (!skip_clear_ || !gutters_cleared_) {
++            constexpr float zero[4] = {};
++            for (auto* view : dst) ctx->ClearRenderTargetView(view, zero);
++            gutters_cleared_ = true;
++        }
+         ctx->OMSetRenderTargets(3, dst, nullptr);
+         ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+         ctx->RSSetState(nullptr);
+@@ -187,8 +210,9 @@ public:
+         ctx->PSSetSamplers(0, 1, sampler_.GetAddressOf());
+         ctx->PSSetConstantBuffers(0, 1, params_.GetAddressOf());
+ 
++        ID3D11PixelShader* inset_shader = k_ > 0.f ? inset_.Get() : inset_plain_.Get();
+         for (bool inset : {false, true}) {
+-            ctx->PSSetShader(inset ? inset_.Get() : bg_.Get(), nullptr, 0);
++            ctx->PSSetShader(inset ? inset_shader : bg_.Get(), nullptr, 0);
+             for (int eye = 0; eye < 2; ++eye) {
+                 const auto rect = Tile(eye, inset);
+                 const Params data{{width_, height_}, {eye * width_, 0}, {rect[0], rect[1]},
+diff --git a/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.cpp b/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.cpp
+index af9415d..2e10ba2 100644
+--- a/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.cpp
++++ b/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.cpp
+@@ -240,13 +240,16 @@ void VideoEncoderPyroWave::Initialize() {
+     }
+ 
+     // A shared D3D11 fence can be imported as a D3D12 timeline on any GPU
+-    // driver that advertises D3D12 fence import. Keep the original event
+-    // as a bounded health check even on the GPU path.
++    // driver that advertises D3D12 fence import across all 3xR8 formats
++    // (PDF2, 4K DFE, and 4K single-layer). Keep the original event as a
++    // bounded health check even on the GPU path.
+     const char* sync = std::getenv("ALVR_P4PW_GPU_SYNC");
+-    const bool pdf2Format =
+-        m_renderWidth == 4928 && m_renderHeight == 4160 && Chroma444() && Legall53() && !Haar();
++    const bool denseFormat = Chroma444() && Legall53() && !Haar();
++    const bool pdf2Format = m_renderWidth == 4928 && m_renderHeight == 4160 && denseFormat;
+     const char* fast = std::getenv("ALVR_P4PW_PC_FAST");
+-    m_pdf2Fast = pdf2Format && Settings::Instance().m_picoInset && (!fast || std::strcmp(fast, "0") != 0);
++    const bool fastEnabled = !fast || std::strcmp(fast, "0") != 0;
++    m_pdf2Fast = pdf2Format && Settings::Instance().m_picoInset && fastEnabled;
++    m_denseFast = denseFormat && fastEnabled;
+     auto getSemProps = reinterpret_cast<PFN_vkGetPhysicalDeviceExternalSemaphoreProperties>(
+         getProc(instance, "vkGetPhysicalDeviceExternalSemaphoreProperties"));
+     bool canImportTimeline = false;
+@@ -261,7 +264,7 @@ void VideoEncoderPyroWave::Initialize() {
+         canImportTimeline =
+             (semProps.externalSemaphoreFeatures & VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT) != 0;
+     }
+-    if (pdf2Format && canImportTimeline && (!sync || std::strcmp(sync, "0") != 0) &&
++    if (canImportTimeline && (!sync || std::strcmp(sync, "0") != 0) &&
+         SUCCEEDED(m_device5->CreateFence(0, D3D11_FENCE_FLAG_SHARED, __uuidof(ID3D11Fence),
+                                          (void**)m_fence.ReleaseAndGetAddressOf()))) {
+         HANDLE handle = nullptr;
+@@ -283,8 +286,8 @@ void VideoEncoderPyroWave::Initialize() {
+             L"Failed to create the D3D11 fence ordering render before encode."
+         );
+     }
+-    Info("[P4PW_INTEROP] texture_import=3xR8 sync=%s pdf2_fast=%d chroma=%s encoder=%dx%d\n",
+-         m_planeTimeline ? "pdf2_timeline" : "cpu_event", m_pdf2Fast ? 1 : 0,
++    Info("[P4PW_INTEROP] texture_import=3xR8 sync=%s pdf2_fast=%d dense_fast=%d chroma=%s encoder=%dx%d\n",
++         m_planeTimeline ? "pdf2_timeline" : "cpu_event", m_pdf2Fast ? 1 : 0, m_denseFast ? 1 : 0,
+          Chroma444() ? "444" : "420", m_renderWidth, m_renderHeight);
+     m_fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+     if (m_fenceEvent == nullptr) {
+@@ -684,8 +687,7 @@ void VideoEncoderPyroWave::Transmit(
+ 
+     uint64_t ticks[TimingStages + 1] = { QpcNow() };
+ 
+-    const bool overlap = m_planeTimeline && m_frameContext.cap &&
+-        std::memcmp(m_frameContext.prefix, "PDF2", 4) == 0;
++    const bool overlap = m_planeTimeline != nullptr;
+     if (!SignalPlanes() || (!overlap && !WaitForPlanes())) return;
+     ticks[1] = QpcNow();
+ 
+@@ -723,11 +725,17 @@ void VideoEncoderPyroWave::Transmit(
+     pyrowave_frame_roi_v1 roi{};
+     if (m_frameContext.roi) std::memcpy(&roi,&m_frameContext.region,sizeof(roi));
+     // Only FrameRender's validated layout-1 atlas clears the gutters.
+-    // A grid or an ordinary 4928x4160 submission must keep every pixel.
++    // A grid or an ordinary 4K/single-layer submission keeps every pixel while
++    // still using GPU-atomic dense frame packing to avoid CPU packetization.
+     const bool pdf2 = m_pdf2Fast && m_frameContext.cap && !m_frameContext.roi &&
+         std::memcmp(m_frameContext.prefix, "PDF2\x02", 5) == 0;
++    const bool dense = !pdf2 && m_denseFast;
+     auto encoded = pdf2
+         ? pyrowave_encoder_encode_gpu_pdf2(m_pyroEncoder, &acquire, &release, &m_pyroBuffers, &rateControl)
++        : dense
++        ? pyrowave_encoder_encode_gpu_dense(
++            m_pyroEncoder, &acquire, &release, &m_pyroBuffers, &rateControl,
++            m_frameContext.roi ? &roi : nullptr)
+         : m_frameContext.roi
+         ? pyrowave_encoder_encode_gpu_roi_v1(m_pyroEncoder,&acquire,&release,&m_pyroBuffers,&rateControl,&roi)
+         : pyrowave_encoder_encode_gpu_synchronous(m_pyroEncoder,&acquire,&release,&m_pyroBuffers,&rateControl);
+@@ -740,24 +748,40 @@ void VideoEncoderPyroWave::Transmit(
+         return;
+     }
+ 
+-    if (pdf2) {
+-        // The Vulkan fence covers both counters and payload. DfeSend copies
+-        // the borrowed view synchronously into the owned Rust transport buffer.
++    if (pdf2 || dense) {
++        // The Vulkan fence covers both counters and payload. DfeSend/VideoSend
++        // copies the borrowed view synchronously into the owned Rust transport buffer.
+         const void* data = nullptr;
+         size_t bytes = 0;
+         const auto result = pyrowave_encoder_get_pdf2_frame(m_pyroEncoder, &data, &bytes);
+         ticks[3] = QpcNow();
+         if (result != PYROWAVE_SUCCESS || !data || bytes < 16 || bytes > rateControl.maximum_bitstream_size) {
+-            Error("[P4PW_FRAME] PDF2 frame_rejected result=%d bytes=%zu budget=%zu\n",
+-                  int(result), bytes, frameByteBudget);
++            Error("[P4PW_FRAME] %s frame_rejected result=%d bytes=%zu budget=%zu\n",
++                  pdf2 ? "PDF2" : "DENSE", int(result), bytes, frameByteBudget);
+             return;
+         }
+         ticks[4] = QpcNow();
+-        DfeSend(&m_frameContext, static_cast<const uint8_t*>(data), static_cast<int>(bytes));
++        auto* raw = const_cast<uint8_t*>(static_cast<const uint8_t*>(data));
++        if (m_frameContext.cap) {
++            DfeSend(&m_frameContext, raw, static_cast<int>(bytes));
++        } else {
++            VideoSend(
++                targetTimestampNs,
++                raw,
++                static_cast<int>(bytes),
++                insertIDR,
++                m_frameContext.shifts[0],
++                m_frameContext.shifts[1],
++                m_frameContext.shifts[2],
++                m_frameContext.shifts[3]
++            );
++            BitstreamTap::Submit(targetTimestampNs, insertIDR, raw, static_cast<int>(bytes));
++        }
+         ticks[5] = QpcNow();
+         ReportStageTiming(ticks);
+         if (m_frameCount++ == 0)
+-            Warn("[PYROWAVE] first PDF2 frame: mapped, %zu bytes, cap %zu\n", bytes, frameByteBudget);
++            Warn("[PYROWAVE] first %s frame: mapped, %zu bytes, cap %zu\n",
++                 pdf2 ? "PDF2" : "DENSE", bytes, frameByteBudget);
+         return;
+     }
+ 
+diff --git a/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.h b/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.h
+index 3dc0b82..f4eb2c3 100644
+--- a/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.h
++++ b/alvr/server_openvr/cpp/platform/win32/VideoEncoderPyroWave.h
+@@ -60,6 +60,7 @@ private:
+     uint64_t m_fenceValue = 0;
+     std::atomic_bool m_interopFailed{false};
+     bool m_pdf2Fast = false;
++    bool m_denseFast = false;
+     pyrowave_sync_object m_planeTimeline = nullptr;
+     bool SignalPlanes();
+     bool WaitForPlanes();
+diff --git a/alvr/server_openvr/src/lib.rs b/alvr/server_openvr/src/lib.rs
+index a5f228f..541cc4e 100644
+--- a/alvr/server_openvr/src/lib.rs
++++ b/alvr/server_openvr/src/lib.rs
+@@ -641,7 +641,11 @@ pub(crate) extern "C" fn dfe_compose(pose:u64,out:*mut FfiDfeFrame){
+ }
+ fn pack_dfe(mut bytes: Vec<u8>, frame: &FfiDfeFrame, codec: &[u8]) -> Vec<u8> {
+     bytes.clear();
+-    bytes.reserve_exact(frame.prefix.len() + codec.len());
++    let needed = frame.prefix.len() + codec.len();
++    let reserve_target = needed.max(frame.prefix.len() + frame.cap as usize);
++    if bytes.capacity() < reserve_target {
++        bytes.reserve_exact(reserve_target - bytes.len());
++    }
+     bytes.extend_from_slice(&frame.prefix);
+     bytes[44..48].copy_from_slice(&(codec.len() as u32).to_le_bytes());
+     bytes.extend_from_slice(codec);

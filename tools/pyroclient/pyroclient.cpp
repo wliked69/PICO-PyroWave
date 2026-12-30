@@ -209,14 +209,20 @@ struct pyroclient {
     VkFence fence = VK_NULL_HANDLE;
     VkQueryPool queries = VK_NULL_HANDLE;
     bool planes_initialised = false;
-    // Standalone prototype only. ALVR does not call enable or these APIs yet.
+    // Standalone prototype / PICO PDF2 producer pre-record state.
     bool prerecord_enabled = false;
+    bool pdf2_prerecord = false;
+    uint32_t active_pdf2_slot = UINT32_MAX;
+    uint32_t prepared_pdf2_slot = UINT32_MAX;
     std::thread::id prerecord_owner;
     q3pw::PrerecordState prerecord;
     VkCommandBuffer spare_cmd = VK_NULL_HANDLE;
     bool prepared_first_use = false, prepared_planes_initialised = false;
     std::chrono::steady_clock::time_point prepared_begin, prepared_end, pending_record_done;
     double prepared_queue_ms = 0;
+    bool is_pdf2_mode() const {
+        return swan_fast_path && cdf53v2_mode == 7 && full_range && width == 4928 && height == 4160;
+    }
     bool prerecord_owned() const { return prerecord_enabled && prerecord_owner == std::this_thread::get_id(); }
     std::array<bool, 3> protected_slots(AHardwareBuffer *a, AHardwareBuffer *b) const {
         return {ring[0].ahb == a || ring[0].ahb == b, ring[1].ahb == a || ring[1].ahb == b,
@@ -1046,10 +1052,14 @@ bool pyroclient::record_commands(Slot &s) {
     const VkAccessFlags writeAccess = (lpac ? 0 : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT) | VK_ACCESS_SHADER_WRITE_BIT;
     const VkPipelineStageFlags readStages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | (lpac ? 0 : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
     // Planes: created UNDEFINED, the views declare GENERAL, and PyroWave transitions nothing.
-    for (int i = 0; i < 3; i++)
-        image_barrier(cmd, planes[i].image, planes_initialised ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED,
-                      VK_IMAGE_LAYOUT_GENERAL, planes_initialised ? VK_ACCESS_SHADER_READ_BIT : 0, writeAccess,
-                      planes_initialised ? readStages : (VkPipelineStageFlags)VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, writeStages);
+    // In present_ycbcr mode, PyroWave writes directly into the packed output slot and never touches
+    // the fallback R8 planes, so skip their redundant per-frame barriers.
+    if (!present_ycbcr) {
+        for (int i = 0; i < 3; i++)
+            image_barrier(cmd, planes[i].image, planes_initialised ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED,
+                          VK_IMAGE_LAYOUT_GENERAL, planes_initialised ? VK_ACCESS_SHADER_READ_BIT : 0, writeAccess,
+                          planes_initialised ? readStages : (VkPipelineStageFlags)VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, writeStages);
+    }
     planes_initialised = true;
 
     vkCmdResetQueryPool(cmd, queries, 0, 3);
@@ -1240,6 +1250,12 @@ bool pyroclient::finish_pending(pyroclient_frame_info *info) {
         info->total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pending_begin).count();
     }
     pending_submission = false;
+#ifdef PYROWAVE_PDF2_ZERO_COPY
+    if (active_pdf2_slot != UINT32_MAX) {
+        pyrowave_decoder_set_pdf2_slot_gpu_busy(decoder, active_pdf2_slot, 0);
+        active_pdf2_slot = UINT32_MAX;
+    }
+#endif
     if (prerecord_enabled && !prerecord.complete_active(true)) {
         release_poisoned = true; return false;
     }
@@ -1598,14 +1614,77 @@ extern "C" int pyroclient_push_packet(pyroclient *c, const void *data, size_t si
 extern "C" int pyroclient_push_pdf2(pyroclient *c, const void *data, size_t size) {
     if (!c || !data || !size) return -1;
     if (c->pending_submission || c->release_poisoned || c->prerecord_enabled) return -3;
-    if (!c->swan_fast_path || c->cdf53v2_mode != 7 || !c->full_range ||
-        c->width != 4928 || c->height != 4160)
+    if (!c->is_pdf2_mode())
         return pyroclient_push_packet(c, data, size);
     if (pyrowave_decoder_push_pdf2(c->decoder, data, size, c->decode_stage_probe) != PYROWAVE_SUCCESS)
         return -2;
     return pyrowave_decoder_decode_is_ready(c->decoder, false) ? 1 : 0;
 }
 #endif
+
+extern "C" int pyroclient_acquire_pdf2_slot(pyroclient *c, uint32_t *slot_id,
+                                            void **mapped_ptr, size_t *capacity) {
+#ifdef PYROWAVE_PDF2_ZERO_COPY
+    if (!c || !slot_id || !mapped_ptr || !capacity || c->release_poisoned || !c->is_pdf2_mode())
+        return -1;
+    return pyrowave_decoder_acquire_pdf2_slot(c->decoder, slot_id, mapped_ptr, capacity) == PYROWAVE_SUCCESS ? 0 : -1;
+#else
+    (void)c; (void)slot_id; (void)mapped_ptr; (void)capacity;
+    return -1;
+#endif
+}
+
+extern "C" void pyroclient_release_pdf2_slot(pyroclient *c, uint32_t slot_id) {
+#ifdef PYROWAVE_PDF2_ZERO_COPY
+    if (c && c->decoder && slot_id != UINT32_MAX)
+        pyrowave_decoder_release_pdf2_slot(c->decoder, slot_id);
+#else
+    (void)c; (void)slot_id;
+#endif
+}
+
+extern "C" int pyroclient_push_pdf2_slot(pyroclient *c, uint32_t slot_id, size_t size,
+                                         const void *seq_header_8, const uint32_t *offsets,
+                                         size_t num_offsets, uint32_t total_blocks) {
+#ifdef PYROWAVE_PDF2_ZERO_COPY
+    if (!c || !seq_header_8 || !offsets || !size) return -1;
+    if (c->pending_submission || c->release_poisoned || c->prerecord_enabled) return -3;
+    if (!c->is_pdf2_mode()) return -4;
+    if (pyrowave_decoder_push_pdf2_slot(c->decoder, slot_id, size, seq_header_8, offsets,
+                                        num_offsets, total_blocks, c->decode_stage_probe) != PYROWAVE_SUCCESS)
+        return -2;
+    return pyrowave_decoder_decode_is_ready(c->decoder, false) ? 1 : 0;
+#else
+    (void)c; (void)slot_id; (void)size; (void)seq_header_8; (void)offsets; (void)num_offsets; (void)total_blocks;
+    return -1;
+#endif
+}
+
+extern "C" int pyroclient_push_pdf2_indexed(pyroclient *c, const void *data, size_t size,
+                                            const uint32_t *offsets, size_t num_offsets,
+                                            uint32_t total_blocks) {
+#ifdef PYROWAVE_PDF2_ZERO_COPY
+    if (!c || !data || !size) return -1;
+    if (c->pending_submission || c->release_poisoned || c->prerecord_enabled) return -3;
+    if (!c->is_pdf2_mode())
+        return pyroclient_push_packet(c, data, size);
+    if (pyrowave_decoder_push_pdf2_indexed(c->decoder, data, size, offsets, num_offsets,
+                                           total_blocks, c->decode_stage_probe, nullptr) != PYROWAVE_SUCCESS)
+        return -2;
+    return pyrowave_decoder_decode_is_ready(c->decoder, false) ? 1 : 0;
+#else
+    (void)offsets; (void)num_offsets; (void)total_blocks;
+    return pyroclient_push_packet(c, data, size);
+#endif
+}
+
+extern "C" int pyroclient_vk_present_capabilities(pyroclient *c, uint32_t *out_queue_family,
+                                                  uint32_t *out_present_layout) {
+    if (!c || !c->device) return -1;
+    if (out_queue_family) *out_queue_family = c->family;
+    if (out_present_layout) *out_present_layout = uint32_t(pyroclient_present_layout(c));
+    return c->present_ycbcr ? 1 : 0;
+}
 
 extern "C" int pyroclient_is_ready(pyroclient *c, int allow_partial) {
     return c && pyrowave_decoder_decode_is_ready(c->decoder, allow_partial != 0) ? 1 : 0;
@@ -1655,7 +1734,20 @@ static int submit_guarded(pyroclient *c, AHardwareBuffer **out, pyroclient_frame
     }
     Slot &s = c->ring[c->next_slot];
     c->next_slot = (c->next_slot + 1) % (uint32_t)c->ring.size();
+#ifdef PYROWAVE_PDF2_ZERO_COPY
+    const uint32_t used_pdf2_slot = pyrowave_decoder_active_pdf2_slot(c->decoder);
+    if (used_pdf2_slot != UINT32_MAX) {
+        pyrowave_decoder_set_pdf2_slot_gpu_busy(c->decoder, used_pdf2_slot, 1);
+        c->active_pdf2_slot = used_pdf2_slot;
+    }
+#endif
     if (!c->record_and_submit(s, info, ready_fd)) {
+#ifdef PYROWAVE_PDF2_ZERO_COPY
+        if (c->active_pdf2_slot != UINT32_MAX) {
+            pyrowave_decoder_set_pdf2_slot_gpu_busy(c->decoder, c->active_pdf2_slot, 0);
+            c->active_pdf2_slot = UINT32_MAX;
+        }
+#endif
         c->release_poisoned = true;
         return -2;
     }
@@ -1688,44 +1780,105 @@ extern "C" int pyroclient_attach_release_fd(AHardwareBuffer *buffer, uint64_t to
 extern "C" void pyroclient_destroy(pyroclient *c) { if (!c) return; c->destroy(); delete c; }
 
 
-// Explicit standalone diagnostic APIs. None are invoked by the installed ALVR
-// path. Single producer owner, no early publication, exactly three output slots.
+// Explicit standalone diagnostic APIs (Quest 3 Haar 4:2:0) and PICO Space Pro PDF2 mode-7
+// producer prerecord (multi-slot LinkedDeviceHost ping-pong). Single producer owner, max 1 GPU
+// submission in flight, exactly three output slots.
 extern "C" int pyroclient_prerecord_enable(pyroclient *c) {
-    if (!c || c->pico_baseline || c->pending_submission || c->release_poisoned || c->prerecord_enabled ||
+    if (!c || c->pending_submission || c->release_poisoned || c->prerecord_enabled ||
         !c->planes_initialised || !std::all_of(c->ring.begin(), c->ring.end(), [](const Slot &s) { return !s.first_use; }) ||
-        !c->haar || c->chroma444 || c->fragment_path || c->fuse_color ||
-        c->ready_fences || c->release_fences || c->decode_stage_probe || c->ring.size()!=3 ||
-        !getenv("PYROWAVE_NO_LINEAR_TEX") || strcmp(getenv("PYROWAVE_NO_LINEAR_TEX"), "1")) return -1;
+        c->fragment_path || c->fuse_color ||
+        c->ready_fences || c->release_fences || c->decode_stage_probe || c->ring.size()!=3) return -1;
+    const bool quest3_haar = !c->pico_baseline && c->haar && !c->chroma444 &&
+        getenv("PYROWAVE_NO_LINEAR_TEX") && !strcmp(getenv("PYROWAVE_NO_LINEAR_TEX"), "1");
+    const bool pico_pdf2 = c->is_pdf2_mode() && c->present_ycbcr;
+    if (!quest3_haar && !pico_pdf2) return -1;
     VkCommandBufferAllocateInfo ca = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     ca.commandPool=c->pool; ca.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY; ca.commandBufferCount=1;
     if (vkAllocateCommandBuffers(c->device,&ca,&c->spare_cmd)!=VK_SUCCESS) return -2;
     if (pyrowave_decoder_set_timestamp_recording(c->decoder,0)!=PYROWAVE_SUCCESS) return -2;
     c->prerecord_owner=std::this_thread::get_id();
     c->prerecord_enabled=true;
-    LOGI("[Q3PW_PRERECORD_SETUP] explicit_api=1 warmed_slots=3 max_gpu=1 max_prepared=1 granite_gpu_stage_queries=0 completion_queries=1");
+    c->pdf2_prerecord=pico_pdf2;
+    if (pico_pdf2) {
+        LOGI("[P4PW_PRERECORD_SETUP] pdf2_mode7=1 warmed_slots=3 max_gpu=1 max_prepared=1 multi_slot_upload=4");
+    } else {
+        LOGI("[Q3PW_PRERECORD_SETUP] explicit_api=1 warmed_slots=3 max_gpu=1 max_prepared=1 granite_gpu_stage_queries=0 completion_queries=1");
+    }
     return 0;
+}
+
+static bool push_prerecord_payload(pyroclient *c, const void *data, size_t size,
+                                   uint32_t slot_id, const void *seq_header_8,
+                                   const uint32_t *offsets, size_t num_offsets,
+                                   uint32_t total_blocks, uint32_t *out_pdf2_slot) {
+    if (out_pdf2_slot) *out_pdf2_slot = UINT32_MAX;
+    pyrowave_decoder_clear(c->decoder);
+#ifdef PYROWAVE_PDF2_ZERO_COPY
+    if (c->pdf2_prerecord) {
+        pyrowave_result r = PYROWAVE_ERROR_INVALID_ARGUMENT;
+        uint32_t chosen = UINT32_MAX;
+        if (slot_id != UINT32_MAX && seq_header_8 && offsets) {
+            r = pyrowave_decoder_push_pdf2_slot(c->decoder, slot_id, size, seq_header_8, offsets,
+                                                num_offsets, total_blocks, 0);
+            chosen = slot_id;
+        } else if (data && size) {
+            r = pyrowave_decoder_push_pdf2_indexed(c->decoder, data, size, offsets, num_offsets,
+                                                   total_blocks, 0, &chosen);
+        }
+        if (r != PYROWAVE_SUCCESS || !pyrowave_decoder_decode_is_ready(c->decoder, false))
+            return false;
+        if (out_pdf2_slot) *out_pdf2_slot = chosen;
+        return true;
+    }
+#else
+    (void)slot_id; (void)seq_header_8; (void)offsets; (void)num_offsets; (void)total_blocks;
+#endif
+    if (!data || !size) return false;
+    return pyrowave_decoder_push_packet(c->decoder, data, size) == PYROWAVE_SUCCESS &&
+           pyrowave_decoder_decode_is_ready(c->decoder, false);
+}
+
+extern "C" int pyroclient_prerecord_start_pdf2(pyroclient *c, const void *data, size_t size,
+                                               uint32_t slot_id, const void *seq_header_8,
+                                               const uint32_t *offsets, size_t num_offsets,
+                                               uint32_t total_blocks, AHardwareBuffer **out,
+                                               pyroclient_frame_info *info,
+                                               AHardwareBuffer *a, AHardwareBuffer *b) {
+    if (out) *out=nullptr;
+    const bool has_input = (slot_id != UINT32_MAX && seq_header_8 && offsets && size) || (data && size);
+    if (!c || !out || !info || !has_input || !c->prerecord_owned() ||
+        c->release_poisoned || c->pending_submission || c->prerecord.prepared.slot<3) return -6;
+    auto ticket=c->prerecord.start(c->protected_slots(a,b));
+    if (ticket.slot==3) return -4;
+    uint32_t used_slot = UINT32_MAX;
+    if (!push_prerecord_payload(c, data, size, slot_id, seq_header_8, offsets, num_offsets, total_blocks, &used_slot)) {
+        c->prerecord.reject_unsubmitted_start(ticket);
+        return -3;
+    }
+#ifdef PYROWAVE_PDF2_ZERO_COPY
+    if (used_slot != UINT32_MAX) {
+        pyrowave_decoder_set_pdf2_slot_gpu_busy(c->decoder, used_slot, 1);
+        c->active_pdf2_slot = used_slot;
+    }
+#endif
+    *info={}; info->complete=1;
+    if (!c->record_and_submit(c->ring[ticket.slot],info,nullptr,true)) {
+#ifdef PYROWAVE_PDF2_ZERO_COPY
+        if (c->active_pdf2_slot != UINT32_MAX) {
+            pyrowave_decoder_set_pdf2_slot_gpu_busy(c->decoder, c->active_pdf2_slot, 0);
+            c->active_pdf2_slot = UINT32_MAX;
+        }
+#endif
+        c->release_poisoned=true; c->prerecord.poisoned=true; return -2;
+    }
+    *out=c->ring[ticket.slot].ahb;
+    return 0; // Output remains reserved and MUST NOT be read/published yet.
 }
 
 extern "C" int pyroclient_prerecord_start(pyroclient *c, const void *data, size_t size,
                                           AHardwareBuffer **out, pyroclient_frame_info *info,
                                           AHardwareBuffer *a, AHardwareBuffer *b) {
-    if (out) *out=nullptr;
-    if (!c || !out || !info || !data || !size || !c->prerecord_owned() ||
-        c->release_poisoned || c->pending_submission || c->prerecord.prepared.slot<3) return -6;
-    auto ticket=c->prerecord.start(c->protected_slots(a,b));
-    if (ticket.slot==3) return -4;
-    pyrowave_decoder_clear(c->decoder);
-    if (pyrowave_decoder_push_packet(c->decoder,data,size)!=PYROWAVE_SUCCESS ||
-        !pyrowave_decoder_decode_is_ready(c->decoder,false)) {
-        c->prerecord.reject_unsubmitted_start(ticket);
-        return -3;
-    }
-    *info={}; info->complete=1;
-    if (!c->record_and_submit(c->ring[ticket.slot],info,nullptr,true)) {
-        c->release_poisoned=true; c->prerecord.poisoned=true; return -2;
-    }
-    *out=c->ring[ticket.slot].ahb;
-    return 0; // Output remains reserved and MUST NOT be read/published yet.
+    return pyroclient_prerecord_start_pdf2(c, data, size, UINT32_MAX, nullptr, nullptr, 0, 0, out, info, a, b);
 }
 
 extern "C" int pyroclient_prerecord_pending_status(pyroclient *c) {
@@ -1736,28 +1889,36 @@ extern "C" int pyroclient_prerecord_pending_status(pyroclient *c) {
     c->release_poisoned=true; c->prerecord.poisoned=true; return -2;
 }
 
-extern "C" int pyroclient_prerecord_prepare(pyroclient *c, const void *data, size_t size,
-                                            AHardwareBuffer *a, AHardwareBuffer *b, uint64_t *generation) {
+extern "C" int pyroclient_prerecord_prepare_pdf2(pyroclient *c, const void *data, size_t size,
+                                                 uint32_t slot_id, const void *seq_header_8,
+                                                 const uint32_t *offsets, size_t num_offsets,
+                                                 uint32_t total_blocks,
+                                                 AHardwareBuffer *a, AHardwareBuffer *b, uint64_t *generation) {
     if (generation) *generation=0;
-    if (!c || !data || !size || !generation || !c->prerecord_owned() || c->release_poisoned ||
+    const bool has_input = (slot_id != UINT32_MAX && seq_header_8 && offsets && size) || (data && size);
+    if (!c || !has_input || !generation || !c->prerecord_owned() || c->release_poisoned ||
         !c->pending_submission || c->prerecord.prepared.slot<3) return -6;
     auto ticket=c->prerecord.prepare(c->protected_slots(a,b));
     if (ticket.slot==3) return -4;
     if (pyrowave_device_next_context_ready(c->pyro)!=1) {
         c->prerecord.abandon(ticket); return 0; // Defer, never blind context advance.
     }
-    // The old packet's uploads are already copied/retained in its Granite context.
-    // Fixed geometry is checked by PyroWave's sequence parser. GPU execution of
-    // shared payload/offset/wavelet/planes remains serial. Growth is denied below.
-    pyrowave_decoder_clear(c->decoder);
-    if (pyrowave_decoder_push_packet(c->decoder,data,size)!=PYROWAVE_SUCCESS ||
-        !pyrowave_decoder_decode_is_ready(c->decoder,false)) {
+    // The old packet's uploads are already copied/retained in its Granite context,
+    // and in PDF2 mode Frame B uses an independent LinkedDeviceHost slot while A runs.
+    uint32_t used_slot = UINT32_MAX;
+    if (!push_prerecord_payload(c, data, size, slot_id, seq_header_8, offsets, num_offsets, total_blocks, &used_slot)) {
         c->prerecord.abandon(ticket); return -3;
     }
     if (pyrowave_decoder_prerecord_upload_fits(c->decoder)!=1) {
         c->prerecord.abandon(ticket);
         return -7; // Growth is deferred to a synchronous start AFTER A completes.
     }
+#ifdef PYROWAVE_PDF2_ZERO_COPY
+    if (used_slot != UINT32_MAX) {
+        pyrowave_decoder_set_pdf2_slot_gpu_busy(c->decoder, used_slot, 1);
+        c->prepared_pdf2_slot = used_slot;
+    }
+#endif
     Slot &s=c->ring[ticket.slot];
     c->prepared_first_use=s.first_use;
     c->prepared_planes_initialised=c->planes_initialised;
@@ -1769,10 +1930,21 @@ extern "C" int pyroclient_prerecord_prepare(pyroclient *c, const void *data, siz
     if (!recorded) {
         vkResetCommandBuffer(c->spare_cmd,0);
         s.first_use=c->prepared_first_use; c->planes_initialised=c->prepared_planes_initialised;
+#ifdef PYROWAVE_PDF2_ZERO_COPY
+        if (c->prepared_pdf2_slot != UINT32_MAX) {
+            pyrowave_decoder_set_pdf2_slot_gpu_busy(c->decoder, c->prepared_pdf2_slot, 0);
+            c->prepared_pdf2_slot = UINT32_MAX;
+        }
+#endif
         c->release_poisoned=true; c->prerecord.poisoned=true; return -2;
     }
     *generation=ticket.generation;
     return 1; // B recorded; A may still be running; B has not been submitted.
+}
+
+extern "C" int pyroclient_prerecord_prepare(pyroclient *c, const void *data, size_t size,
+                                            AHardwareBuffer *a, AHardwareBuffer *b, uint64_t *generation) {
+    return pyroclient_prerecord_prepare_pdf2(c, data, size, UINT32_MAX, nullptr, nullptr, 0, 0, a, b, generation);
 }
 
 bool pyroclient::abandon_prepared(uint64_t generation) {
@@ -1784,6 +1956,12 @@ bool pyroclient::abandon_prepared(uint64_t generation) {
     }
     ring[ticket.slot].first_use=prepared_first_use;
     planes_initialised=prepared_planes_initialised;
+#ifdef PYROWAVE_PDF2_ZERO_COPY
+    if (prepared_pdf2_slot != UINT32_MAX) {
+        pyrowave_decoder_set_pdf2_slot_gpu_busy(decoder, prepared_pdf2_slot, 0);
+        prepared_pdf2_slot = UINT32_MAX;
+    }
+#endif
     pyrowave_decoder_clear(decoder);
     // Staging/views stay retained in this context. No resource is recycled now;
     // future checked advance retires it, after the older actual submission.
@@ -1801,9 +1979,17 @@ extern "C" int pyroclient_prerecord_submit(pyroclient *c, uint64_t generation,
     auto ticket=c->prerecord.prepared;
     if (ticket.slot==3 || ticket.generation!=generation || !c->prerecord.submit(ticket)) return -4;
     std::swap(c->cmd,c->spare_cmd); // Old active command was fence-verified, now spare.
+    c->active_pdf2_slot = c->prepared_pdf2_slot;
+    c->prepared_pdf2_slot = UINT32_MAX;
     *info={}; info->complete=1;
     if (vkResetFences(c->device,1,&c->fence)!=VK_SUCCESS ||
         !c->submit_recorded(c->ring[ticket.slot],false,info,nullptr,c->prepared_begin,c->prepared_end,true)) {
+#ifdef PYROWAVE_PDF2_ZERO_COPY
+        if (c->active_pdf2_slot != UINT32_MAX) {
+            pyrowave_decoder_set_pdf2_slot_gpu_busy(c->decoder, c->active_pdf2_slot, 0);
+            c->active_pdf2_slot = UINT32_MAX;
+        }
+#endif
         c->release_poisoned=true; c->prerecord.poisoned=true; return -2;
     }
     *out=c->ring[ticket.slot].ahb;

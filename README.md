@@ -26,8 +26,8 @@
 | 模块 | 核心能力 |
 | --- | --- |
 | 🥽 **5.6K 双投影注视点渲染（PDF2）** | 支持单眼虚拟 **5120×5120 / 5600×5176**，由中心 **2304×2304** 原生密度高清裁切区 + **1536×1536** 背景双投影组合，打包为 **4928×4160 4:4:4 全色域 CDF 5/3（mode 7）**，获眼动权限后在私有局域网自动跟随视线移动高清区。 |
-| 🚀 **头显端纯免 Root 深度加速** | 无需 Root、无需 KernelSU。Adreno 840 Vulkan 解码支持 PDF2 瓦片死区跳过 + 稀疏色度合成 + 批量反量化 + `LinkedDeviceHost` 单次直拷；GLES `P4PW_ATLAS_NATIVE` 原生特化渲染；默认免 Root 自动相位锁定（`-500 µs`）稳满 **90.0 FPS**。 |
-| 🖥️ **跨显卡通用 PC 端快速编码** | 无显卡型号白名单，面向 **AMD / NVIDIA / Intel** 全系显卡：通过标准 Vulkan 1.1 能力探测自动启用 D3D11→Vulkan 共享 Timeline 信号量异步重叠（不支持自动回退 `cpu_event`）；跳过 25.2% 空白死区 workgroup，GPU 原子直出单一密排整帧缓冲并借用视图直传发送，将 CPU `packetize` 降至 **`0.00 ms`**。 |
+| 🚀 **头显端纯免 Root 深度加速** | 无需 Root、无需 KernelSU。Adreno 840 Vulkan 解码支持 **4 槽 `LinkedDeviceHost` 零拷贝直写上传**（UDP 接收流式校验并预建块偏移表，免整帧 `memcpy` 与二次扫描）+ **PDF2 模式 7 命令预录制（Producer Prerecord）** + 瓦片死区跳过 + 稀疏色度合成 + 批量反量化；GLES `P4PW_ATLAS_FAST_OPAQUE` 利用 `GL_EXT_sRGB_write_control` 对 **92.5% 不透明合成像素**跳过 `sRGB→Linear→sRGB` 三次 `pow(2.4)` 往返并消除动态向量索引；默认免 Root 自动相位锁定（`-500 µs`）稳满 **90.0 FPS**。 |
+| 🖥️ **跨显卡通用 PC 端快速编码与渲染提速** | 无显卡型号白名单，面向 **AMD / NVIDIA / Intel** 全系显卡：跳过每帧 293 MB 无谓 D3D11 清屏（26.4 GB/s 显存带宽）+ 无锐化零分支着色器；将 D3D11→Vulkan Timeline 异步重叠、GPU 原子密排直出（`0.00 ms` CPU `packetize`）与复用 Vulkan 缓冲池泛化到全部 **4K 单层 / 4K DFE / 5.6K PDF2** 档位；消除 `pack_dfe` 反复重分配；控制台最小化/失焦后台自动零重绘零轮询。 |
 | 📡 **高带宽低延迟传输（PWS2）** | UDP 帧级 pacing + Windows UDP 分段批量发送（GSO）+ O(1) `Protection::Off` 快速通道 + 4 槽接收端帧缓冲池；固定码率可调 **100–4000 Mbps**，实测在 Wi-Fi 7 6 GHz 320 MHz 下稳定跑满 **2200 Mbps**。 |
 | 🔌 **SteamVR 默认推荐 + 可选独立 OpenXR（PPXR）** | 默认推荐通过 **SteamVR OpenXR** 游玩（兼容性最佳，覆盖全部 SteamVR / OpenVR 与 OpenXR 游戏）；同时内置独立 PC 端 OpenXR 运行时 **PPXR**（`driver_alvr_server.dll` 导出 `xrNegotiateLoaderRuntimeInterface` + `ppxr_openxr.json`），支持 **D3D11 / D3D12 / Vulkan** 原生 OpenXR 游戏免 SteamVR 直连 PyroWave 90 Hz / 5.6K 4:4:4 管线，控制台支持可靠提权、回读核验与一键切回 SteamVR / 恢复原运行时。 |
 | 🪟 **待机透视大厅（Passthrough Lobby）** | 未进入 VR 串流时，头显端自动启用 OpenXR `ALPHA_BLEND` 真实环境透视（无 `ALPHA_BLEND` 时自动回退独立透视层）+ 悬浮深色毛玻璃中文提示卡片，彻底告别待机黑屏；进入 VR 游戏串流后无缝切回不透明低延迟画面。 |
@@ -142,12 +142,17 @@ Windows 端控制台已移除全部非 PICO Space Pro 的串流选项与有线�
    - **同时轻按左右摇杆**：切换性能浮窗（精简 → 完整 → 隐藏）。
    - **同时长按左右摇杆约 0.7 秒**：打开头显内设置菜单，可直接切换预设、双层注视点开关、刷新率、码率、分辨率与浮窗模式。
 
-### 可选环境变量（排障开关）
+### 可选环境变量与头显排障开关
 
-| 环境变量（Windows 服务端） | 作用 |
+| 开关（Windows 服务端环境变量 / 头显 `setprop`） | 作用 |
 | --- | --- |
-| `ALVR_P4PW_GPU_SYNC=0` | 强制关闭 D3D11→Vulkan Timeline 异步重叠，回退至 `cpu_event` 同步 |
-| `ALVR_P4PW_PC_FAST=0` | 强制关闭 PC 端 PDF2 死区跳过与 GPU 原子直出零拷贝路径，回退至标准编码打包 |
+| `ALVR_P4PW_GPU_SYNC=0` | 强制关闭 PC 端 D3D11→Vulkan Timeline 异步重叠，回退至 `cpu_event` 同步 |
+| `ALVR_P4PW_PC_FAST=0` | 强制关闭 PC 端 PDF2/4K GPU 原子直出零拷贝路径，回退至标准编码打包 |
+| `ALVR_P4PW_SKIP_CLEAR=0` | 强制恢复 PC 端每帧 D3D11 RTV 冗余清屏 |
+| `debug.p4pw.zero_copy_upload=0` | 关闭头显端 4 槽 `LinkedDeviceHost` 零拷贝直写上传，回退至主机 RAM 组装 |
+| `debug.p4pw.pdf2_prerecord=0` | 关闭头显端 PDF2 模式 7 命令预录制（Producer Prerecord） |
+| `debug.p4pw.fast_srgb_bypass=0` | 关闭头显端 92.5% 合成像素 sRGB `pow(2.4)` 跳过路径 |
+| `debug.p4pw.vk_present=1` | 实验性探针：启用头显端原生 OpenXR Vulkan 呈现能力握手诊断（未验证环境自动安全回退极速 GLES） |
 
 ---
 

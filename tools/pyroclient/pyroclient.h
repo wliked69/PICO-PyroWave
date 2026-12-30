@@ -69,6 +69,20 @@ int pyroclient_push_packet(pyroclient *c, const void *data, size_t size);
 // complete frame. Caller must clear first and drain any prior submission.
 int pyroclient_push_pdf2(pyroclient *c, const void *data, size_t size);
 
+// Zero-copy LinkedDeviceHost upload pool and pre-built block offset table for PICO PDF2.
+// acquire/release are thread-safe so UDP reassembly can write directly into GPU-visible WC memory.
+int pyroclient_acquire_pdf2_slot(pyroclient *c, uint32_t *slot_id, void **mapped_ptr, size_t *capacity);
+void pyroclient_release_pdf2_slot(pyroclient *c, uint32_t slot_id);
+int pyroclient_push_pdf2_slot(pyroclient *c, uint32_t slot_id, size_t size,
+                              const void *seq_header_8, const uint32_t *offsets,
+                              size_t num_offsets, uint32_t total_blocks);
+int pyroclient_push_pdf2_indexed(pyroclient *c, const void *data, size_t size,
+                                 const uint32_t *offsets, size_t num_offsets,
+                                 uint32_t total_blocks);
+// Reports same-device Vulkan presentation capability (graphics/compute queue family and active present layout).
+int pyroclient_vk_present_capabilities(pyroclient *c, uint32_t *out_queue_family,
+                                       uint32_t *out_present_layout);
+
 // Whether a decode would produce a complete frame (allow_partial=0) or any frame at all (1).
 int pyroclient_is_ready(pyroclient *c, int allow_partial);
 
@@ -118,6 +132,14 @@ int pyroclient_prerecord_enable(pyroclient *c);
 int pyroclient_prerecord_start(pyroclient *c, const void *data, size_t size,
                               AHardwareBuffer **out, pyroclient_frame_info *info,
                               AHardwareBuffer *protected_a, AHardwareBuffer *protected_b);
+// PICO PDF2 variant of prerecord_start supporting zero-copy slot_id (or UINT32_MAX for host RAM)
+// and optional pre-built block offsets from BlockValidator.
+int pyroclient_prerecord_start_pdf2(pyroclient *c, const void *data, size_t size,
+                                    uint32_t slot_id, const void *seq_header_8,
+                                    const uint32_t *offsets, size_t num_offsets,
+                                    uint32_t total_blocks, AHardwareBuffer **out,
+                                    pyroclient_frame_info *info,
+                                    AHardwareBuffer *protected_a, AHardwareBuffer *protected_b);
 // 0 pending, 1 fence signaled (still requires finish_pending), negative failure.
 int pyroclient_prerecord_pending_status(pyroclient *c);
 // prepare: 1 recorded, 0 context not ready, -4 no free output, -7 upload growth
@@ -127,6 +149,12 @@ int pyroclient_prerecord_pending_status(pyroclient *c);
 int pyroclient_prerecord_prepare(pyroclient *c, const void *data, size_t size,
                                 AHardwareBuffer *protected_a, AHardwareBuffer *protected_b,
                                 uint64_t *generation);
+int pyroclient_prerecord_prepare_pdf2(pyroclient *c, const void *data, size_t size,
+                                      uint32_t slot_id, const void *seq_header_8,
+                                      const uint32_t *offsets, size_t num_offsets,
+                                      uint32_t total_blocks,
+                                      AHardwareBuffer *protected_a, AHardwareBuffer *protected_b,
+                                      uint64_t *generation);
 int pyroclient_prerecord_cancel(pyroclient *c, uint64_t generation);
 int pyroclient_prerecord_submit(pyroclient *c, uint64_t generation,
                                AHardwareBuffer **out, pyroclient_frame_info *info);

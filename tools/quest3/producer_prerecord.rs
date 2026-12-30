@@ -48,6 +48,14 @@ pub fn allowed(requested: bool, workers: usize, native_geometry: bool,
     requested && workers == 1 && native_geometry && low_priority && !forbidden_mode
 }
 
+/// PICO Space Pro PDF2 mode-7 producer prerecord gate: single worker, 5.6K PDF2
+/// multi-slot upload path, no conflicting experimental modes. Enabled by default
+/// unless explicitly disabled via `debug.p4pw.pdf2_prerecord=0`.
+pub fn pdf2_allowed(property: &str, workers: usize, swan_pdf2: bool,
+                    forbidden_mode: bool) -> bool {
+    property.trim() != "0" && workers == 1 && swan_pdf2 && !forbidden_mode
+}
+
 /// Called under the receive-slot lock after the ordinary publication wait.
 /// Any new pending payload supersedes the prepared frame; do not compare codec
 /// sequence fields, which wrap independently of the receive order.
@@ -104,6 +112,16 @@ mod tests {
         assert!(!allowed(true,1,false,true,false));
         assert!(!allowed(true,1,true,false,false));
         assert!(!allowed(true,1,true,true,true));
+    }
+    #[test]
+    fn pdf2_prerecord_defaults_on_for_single_swan_pdf2_worker_with_kill_switch() {
+        assert!(pdf2_allowed("", 1, true, false));
+        assert!(pdf2_allowed("1", 1, true, false));
+        assert!(!pdf2_allowed("0", 1, true, false));
+        assert!(!pdf2_allowed(" 0 ", 1, true, false));
+        assert!(!pdf2_allowed("", 2, true, false));
+        assert!(!pdf2_allowed("", 1, false, false));
+        assert!(!pdf2_allowed("", 1, true, true));
     }
     #[test]
     fn latest_receive_supersedes_even_at_order_wrap() {

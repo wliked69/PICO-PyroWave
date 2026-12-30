@@ -1,0 +1,839 @@
+diff --git a/pyrowave-shared.def b/pyrowave-shared.def
+index 1f0a743..c703173 100644
+--- a/pyrowave-shared.def
++++ b/pyrowave-shared.def
+@@ -30,6 +30,7 @@ EXPORTS
+ 	pyrowave_encoder_encode_gpu_synchronous
+ 	pyrowave_encoder_encode_gpu_roi_v1
+ 	pyrowave_encoder_encode_gpu_pdf2
++	pyrowave_encoder_encode_gpu_dense
+ 	pyrowave_encoder_get_pdf2_frame
+ 	pyrowave_encoder_encode_cpu_synchronous
+ 	pyrowave_encoder_compute_num_packets
+@@ -48,6 +49,12 @@ EXPORTS
+ 	pyrowave_decoder_clear
+ 	pyrowave_decoder_push_packet
+ 	pyrowave_decoder_push_pdf2
++	pyrowave_decoder_acquire_pdf2_slot
++	pyrowave_decoder_release_pdf2_slot
++	pyrowave_decoder_set_pdf2_slot_gpu_busy
++	pyrowave_decoder_active_pdf2_slot
++	pyrowave_decoder_push_pdf2_slot
++	pyrowave_decoder_push_pdf2_indexed
+ 	pyrowave_decoder_decode_is_ready
+ 	pyrowave_decoder_decode_is_ready_with_sideband
+ 	pyrowave_decoder_set_fused_dequant_haar
+diff --git a/pyrowave.h b/pyrowave.h
+index 2c00f09..d3894aa 100644
+--- a/pyrowave.h
++++ b/pyrowave.h
+@@ -499,6 +499,13 @@ PYROWAVE_PUBLIC_API pyrowave_result
+ pyrowave_encoder_encode_gpu_pdf2(pyrowave_encoder encoder, const pyrowave_gpu_sync_operation *acquire,
+                                  const pyrowave_gpu_sync_operation *release, const pyrowave_gpu_buffers *buffers,
+                                  const pyrowave_rate_control *rate_control);
++// Generic dense whole-frame encode for any Chroma444 + CDF 5/3 geometry (4K single-layer,
++// 4K DFE with optional ROI, etc.): keeps all pixels intact (no gutter skip) while packing
++// directly into a single contiguous frame buffer via GPU atomics (read back with get_pdf2_frame).
++PYROWAVE_PUBLIC_API pyrowave_result
++pyrowave_encoder_encode_gpu_dense(pyrowave_encoder encoder, const pyrowave_gpu_sync_operation *acquire,
++                                  const pyrowave_gpu_sync_operation *release, const pyrowave_gpu_buffers *buffers,
++                                  const pyrowave_rate_control *rate_control, const pyrowave_frame_roi_v1 *roi);
+ PYROWAVE_PUBLIC_API pyrowave_result
+ pyrowave_encoder_get_pdf2_frame(pyrowave_encoder encoder, const void **data, size_t *size);
+ 
+@@ -670,9 +677,35 @@ pyrowave_decoder_push_packet(pyrowave_decoder decoder, const void *data, size_t
+ // PICO only. Single validated PDF2 layout-1 frame, after clear() and
+ // completion of the preceding submit. Only the four active tiles are defined.
+ #define PYROWAVE_PDF2 1
++#define PYROWAVE_PDF2_ZERO_COPY 1
+ PYROWAVE_PUBLIC_API pyrowave_result
+ pyrowave_decoder_push_pdf2(pyrowave_decoder decoder, const void *data, size_t size, int stats);
+ 
++// Multi-slot LinkedDeviceHost pool for zero-copy PDF2 upload and prerecord ping-pong.
++// acquire/release are thread-safe so a UDP receiver thread can write directly into a
++// write-combined GPU buffer without CPU readbacks or whole-frame memcpy.
++PYROWAVE_PUBLIC_API pyrowave_result
++pyrowave_decoder_acquire_pdf2_slot(pyrowave_decoder decoder, uint32_t *slot_id,
++                                   void **mapped_ptr, size_t *capacity);
++PYROWAVE_PUBLIC_API void
++pyrowave_decoder_release_pdf2_slot(pyrowave_decoder decoder, uint32_t slot_id);
++PYROWAVE_PUBLIC_API void
++pyrowave_decoder_set_pdf2_slot_gpu_busy(pyrowave_decoder decoder, uint32_t slot_id, int busy);
++PYROWAVE_PUBLIC_API uint32_t
++pyrowave_decoder_active_pdf2_slot(pyrowave_decoder decoder);
++// Commit a frame already written into `slot_id` without memcpy or block re-scanning.
++// `seq_header_8` is the validated 8-byte sequence header in L1 RAM (never read back from WC).
++PYROWAVE_PUBLIC_API pyrowave_result
++pyrowave_decoder_push_pdf2_slot(pyrowave_decoder decoder, uint32_t slot_id, size_t size,
++                                const void *seq_header_8, const uint32_t *offsets,
++                                size_t num_offsets, uint32_t total_blocks, int stats);
++// Copy a host RAM PDF2 frame into the next free GPU slot, optionally reusing pre-built
++// block offsets from the packet validator to avoid re-scanning block headers.
++PYROWAVE_PUBLIC_API pyrowave_result
++pyrowave_decoder_push_pdf2_indexed(pyrowave_decoder decoder, const void *data, size_t size,
++                                   const uint32_t *offsets, size_t num_offsets,
++                                   uint32_t total_blocks, int stats, uint32_t *out_slot_id);
++
+ // For error correction purposes, it may be okay to decode a frame which dropped some packets.
+ PYROWAVE_PUBLIC_API bool
+ pyrowave_decoder_decode_is_ready(pyrowave_decoder decoder, bool allow_partial_frame);
+diff --git a/pyrowave_c.cpp b/pyrowave_c.cpp
+index 9c24f0c..ccac7f3 100644
+--- a/pyrowave_c.cpp
++++ b/pyrowave_c.cpp
+@@ -923,6 +923,14 @@ struct pyrowave_encoder_opaque
+ 	BufferHandle queued_meta;
+ 	BufferHandle queued_bitstream;
+ 	BufferHandle pdf2_frame;
++	// Reusable dense-frame staging/device buffers avoid 90 Hz per-frame Vulkan
++	// allocation and free churn (~5.2 MB/frame). Always fence-drained before reuse.
++	BufferHandle dense_meta_gpu;
++	BufferHandle dense_bitstream_gpu;
++	BufferHandle dense_frame_host;
++	VkDeviceSize dense_capacity = 0;
++	size_t dense_target_size = 0;
++	bool dense_host_mapped = false;
+ 	const uint8_t *pdf2_view = nullptr;
+ 	size_t pdf2_bytes = 0;
+ 	bool cdf53 = false;
+@@ -1065,10 +1073,16 @@ pyrowave_encoder_encode_gpu_synchronous(pyrowave_encoder encoder,
+ 
+ static pyrowave_result submit_encode(pyrowave_encoder encoder, const pyrowave_gpu_sync_operation *acquire,
+     const pyrowave_gpu_sync_operation *release, const pyrowave_gpu_buffers *buffers,
+-    const pyrowave_rate_control *rate_control, const pyrowave_frame_roi_v1 *roi, bool pdf2)
++    const pyrowave_rate_control *rate_control, const pyrowave_frame_roi_v1 *roi, bool dense_frame, bool skip_gutters)
+ {
++	if (encoder->dense_host_mapped && encoder->dense_frame_host)
++	{
++		encoder->device->unmap_host_buffer(*encoder->dense_frame_host, MEMORY_ACCESS_READ_BIT);
++		encoder->dense_host_mapped = false;
++	}
+ 	encoder->pdf2_frame.reset();
+ 	encoder->pdf2_view = nullptr;
++	encoder->dense_target_size = 0;
+     if (roi) {
+         if (roi->struct_size != sizeof(*roi) || roi->version != 1 || !roi->geometry_id || !roi->frame_seq ||
+             roi->max_level != 0 || encoder->chroma != ChromaSubsampling::Chroma444 ||
+@@ -1088,27 +1102,10 @@ static pyrowave_result submit_encode(pyrowave_encoder encoder, const pyrowave_gp
+ 	Util::set_thread_logging_interface(&null_logger);
+ 	auto *device = encoder->device;
+ 
+-	device->next_frame_context();
+-
+-	BufferCreateInfo bufinfo = {};
+-	bufinfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+-	                VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+-	                VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+-
+-	bufinfo.size = pdf2 ? sizeof(BitstreamPacket) : encoder->encoder.get_meta_required_size();
+-	bufinfo.domain = BufferDomain::CachedHost;
+-	encoder->queued_meta.reset();
+-	if (!pdf2)
+-		encoder->queued_meta = device->create_buffer(bufinfo);
+-
+-	if (!pdf2 && !encoder->queued_meta)
+-		return PYROWAVE_ERROR_OUT_OF_HOST_MEMORY;
+-
+-	bufinfo.domain = BufferDomain::Device;
+-	auto queued_meta_gpu = device->create_buffer(bufinfo);
++	if (dense_frame && encoder->queued_fence)
++		encoder->queued_fence->wait();
+ 
+-	if (!queued_meta_gpu)
+-		return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
++	device->next_frame_context();
+ 
+ 	auto target_bitstream_size = rate_control->maximum_bitstream_size & ~VkDeviceSize(3u);
+ 
+@@ -1116,20 +1113,72 @@ static pyrowave_result submit_encode(pyrowave_encoder encoder, const pyrowave_gp
+ 	if (target_bitstream_size > UINT32_MAX || target_bitstream_size == 0)
+ 		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+ 
+-	bufinfo.size = pdf2 ? target_bitstream_size : target_bitstream_size + encoder->encoder.get_meta_required_size();
+-	if (bufinfo.size > device->get_gpu_properties().limits.maxStorageBufferRange)
+-		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+-	bufinfo.domain = BufferDomain::CachedHost;
+-	encoder->queued_bitstream = device->create_buffer(bufinfo);
++	BufferCreateInfo bufinfo = {};
++	bufinfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
++	                VK_BUFFER_USAGE_TRANSFER_DST_BIT |
++	                VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+ 
+-	if (!encoder->queued_bitstream)
+-		return PYROWAVE_ERROR_OUT_OF_HOST_MEMORY;
++	BufferHandle queued_meta_gpu;
++	BufferHandle queued_bitstream_gpu;
++
++	if (dense_frame)
++	{
++		if (target_bitstream_size > device->get_gpu_properties().limits.maxStorageBufferRange)
++			return PYROWAVE_ERROR_INVALID_ARGUMENT;
++		encoder->queued_meta.reset();
++		if (!encoder->dense_meta_gpu)
++		{
++			bufinfo.size = sizeof(BitstreamPacket);
++			bufinfo.domain = BufferDomain::Device;
++			encoder->dense_meta_gpu = device->create_buffer(bufinfo);
++			if (!encoder->dense_meta_gpu)
++				return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
++		}
++		if (!encoder->dense_frame_host || !encoder->dense_bitstream_gpu || encoder->dense_capacity < target_bitstream_size)
++		{
++			bufinfo.size = target_bitstream_size;
++			bufinfo.domain = BufferDomain::CachedHost;
++			auto host_buf = device->create_buffer(bufinfo);
++			if (!host_buf)
++				return PYROWAVE_ERROR_OUT_OF_HOST_MEMORY;
++			bufinfo.domain = BufferDomain::Device;
++			auto dev_buf = device->create_buffer(bufinfo);
++			if (!dev_buf)
++				return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
++			encoder->dense_frame_host = std::move(host_buf);
++			encoder->dense_bitstream_gpu = std::move(dev_buf);
++			encoder->dense_capacity = target_bitstream_size;
++		}
++		queued_meta_gpu = encoder->dense_meta_gpu;
++		queued_bitstream_gpu = encoder->dense_bitstream_gpu;
++		encoder->queued_bitstream = encoder->dense_frame_host;
++	}
++	else
++	{
++		bufinfo.size = encoder->encoder.get_meta_required_size();
++		bufinfo.domain = BufferDomain::CachedHost;
++		encoder->queued_meta = device->create_buffer(bufinfo);
++		if (!encoder->queued_meta)
++			return PYROWAVE_ERROR_OUT_OF_HOST_MEMORY;
+ 
+-	bufinfo.domain = BufferDomain::Device;
+-	auto queued_bitstream_gpu = device->create_buffer(bufinfo);
++		bufinfo.domain = BufferDomain::Device;
++		queued_meta_gpu = device->create_buffer(bufinfo);
++		if (!queued_meta_gpu)
++			return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
+ 
+-	if (!queued_bitstream_gpu)
+-		return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
++		bufinfo.size = target_bitstream_size + encoder->encoder.get_meta_required_size();
++		if (bufinfo.size > device->get_gpu_properties().limits.maxStorageBufferRange)
++			return PYROWAVE_ERROR_INVALID_ARGUMENT;
++		bufinfo.domain = BufferDomain::CachedHost;
++		encoder->queued_bitstream = device->create_buffer(bufinfo);
++		if (!encoder->queued_bitstream)
++			return PYROWAVE_ERROR_OUT_OF_HOST_MEMORY;
++
++		bufinfo.domain = BufferDomain::Device;
++		queued_bitstream_gpu = device->create_buffer(bufinfo);
++		if (!queued_bitstream_gpu)
++			return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
++	}
+ 
+ 	Encoder::BitstreamBuffers bitstream_buffers = {};
+ 
+@@ -1140,9 +1189,10 @@ static pyrowave_result submit_encode(pyrowave_encoder encoder, const pyrowave_gp
+ 	bitstream_buffers.meta.buffer = queued_meta_gpu.get();
+ 	bitstream_buffers.meta.size = queued_meta_gpu->get_create_info().size;
+ 	bitstream_buffers.bitstream.buffer = queued_bitstream_gpu.get();
+-	bitstream_buffers.bitstream.size = queued_bitstream_gpu->get_create_info().size;
++	bitstream_buffers.bitstream.size = dense_frame ? target_bitstream_size : queued_bitstream_gpu->get_create_info().size;
+ 	bitstream_buffers.target_size = target_bitstream_size;
+-	bitstream_buffers.pdf2 = pdf2;
++	bitstream_buffers.dense_frame = dense_frame;
++	bitstream_buffers.pdf2_skip_gutters = skip_gutters;
+ 
+ 	auto cmd =
+ 			encoder->pyro_device->cmd
+@@ -1193,7 +1243,7 @@ static pyrowave_result submit_encode(pyrowave_encoder encoder, const pyrowave_gp
+ 	// Performance issue since these memory types are mapped coherent on the GPU.
+ 	// A staging copy is just better. Could avoid it on iGPU, but iGPU isn't really supposed to be
+ 	// used as the encoder when streaming.
+-	if (pdf2)
++	if (dense_frame)
+ 	{
+ 		// Packing uses one atomic word allocator. Leave space for the
+ 		// sequence header and keep every block in allocation order.
+@@ -1228,8 +1278,11 @@ static pyrowave_result submit_encode(pyrowave_encoder encoder, const pyrowave_gp
+ 		device->submit(cmd, &encoder->queued_fence);
+ 
+ 	pyrowave_device_signal_semaphore(device, encoder->pyro_device->queue_type, release);
+-	if (pdf2)
+-		encoder->pdf2_frame = std::move(encoder->queued_bitstream);
++	if (dense_frame)
++	{
++		encoder->pdf2_frame = encoder->dense_frame_host;
++		encoder->dense_target_size = target_bitstream_size;
++	}
+ 
+ 	return PYROWAVE_SUCCESS;
+ }
+@@ -1238,7 +1291,7 @@ pyrowave_result pyrowave_encoder_encode_gpu_roi_v1(pyrowave_encoder encoder, con
+     const pyrowave_gpu_sync_operation *release, const pyrowave_gpu_buffers *buffers,
+     const pyrowave_rate_control *rate_control, const pyrowave_frame_roi_v1 *roi)
+ {
+-	return submit_encode(encoder, acquire, release, buffers, rate_control, roi, false);
++	return submit_encode(encoder, acquire, release, buffers, rate_control, roi, false, false);
+ }
+ 
+ pyrowave_result pyrowave_encoder_encode_gpu_pdf2(pyrowave_encoder encoder, const pyrowave_gpu_sync_operation *acquire,
+@@ -1254,7 +1307,23 @@ pyrowave_result pyrowave_encoder_encode_gpu_pdf2(pyrowave_encoder encoder, const
+ 		    plane.view_format != VK_FORMAT_R8_UNORM || plane.image_format != VK_FORMAT_R8_UNORM ||
+ 		    plane.aspect != VK_IMAGE_ASPECT_COLOR_BIT || plane.swizzle != VK_COMPONENT_SWIZZLE_IDENTITY)
+ 			return PYROWAVE_ERROR_INVALID_ARGUMENT;
+-	return submit_encode(encoder, acquire, release, buffers, rate_control, nullptr, true);
++	return submit_encode(encoder, acquire, release, buffers, rate_control, nullptr, true, true);
++}
++
++pyrowave_result pyrowave_encoder_encode_gpu_dense(pyrowave_encoder encoder, const pyrowave_gpu_sync_operation *acquire,
++    const pyrowave_gpu_sync_operation *release, const pyrowave_gpu_buffers *buffers,
++    const pyrowave_rate_control *rate_control, const pyrowave_frame_roi_v1 *roi)
++{
++	if (!encoder || !buffers || !rate_control || encoder->pyro_device->cmd ||
++	    !encoder->cdf53 || encoder->chroma != ChromaSubsampling::Chroma444 ||
++	    rate_control->maximum_bitstream_size < 16)
++		return PYROWAVE_ERROR_INVALID_ARGUMENT;
++	for (const auto &plane : buffers->planes)
++		if (plane.width != uint32_t(encoder->width) || plane.height != uint32_t(encoder->height) || plane.mip_level ||
++		    plane.view_format != VK_FORMAT_R8_UNORM || plane.image_format != VK_FORMAT_R8_UNORM ||
++		    plane.aspect != VK_IMAGE_ASPECT_COLOR_BIT || plane.swizzle != VK_COMPONENT_SWIZZLE_IDENTITY)
++			return PYROWAVE_ERROR_INVALID_ARGUMENT;
++	return submit_encode(encoder, acquire, release, buffers, rate_control, roi, true, false);
+ }
+ 
+ pyrowave_result pyrowave_encoder_get_pdf2_frame(pyrowave_encoder encoder, const void **data, size_t *size)
+@@ -1272,7 +1341,8 @@ pyrowave_result pyrowave_encoder_get_pdf2_frame(pyrowave_encoder encoder, const
+ 	auto *frame = static_cast<uint8_t *>(device->map_host_buffer(*encoder->pdf2_frame, MEMORY_ACCESS_READ_BIT));
+ 	if (!frame)
+ 		return PYROWAVE_ERROR_GENERIC;
+-	const size_t capacity = encoder->pdf2_frame->get_create_info().size;
++	encoder->dense_host_mapped = true;
++	const size_t capacity = encoder->dense_target_size ? encoder->dense_target_size : encoder->pdf2_frame->get_create_info().size;
+ 	const size_t blocks = encoder->encoder.get_meta_required_size() / sizeof(BitstreamPacket);
+ 	// Two GPU counters occupy the sequence header slot until the fence.
+ 	static_assert(sizeof(BitstreamPacket) == sizeof(BitstreamSequenceHeader));
+@@ -1547,8 +1617,17 @@ pyrowave_encoder_packetize(pyrowave_encoder encoder, pyrowave_packet *packets, s
+ 
+ void pyrowave_encoder_destroy(pyrowave_encoder encoder)
+ {
++	if (!encoder)
++		return;
+ 	auto *device = encoder->device;
+ 	Util::set_thread_logging_interface(&null_logger);
++	if (encoder->queued_fence)
++		encoder->queued_fence->wait();
++	if (encoder->dense_host_mapped && encoder->dense_frame_host)
++	{
++		device->unmap_host_buffer(*encoder->dense_frame_host, MEMORY_ACCESS_READ_BIT);
++		encoder->dense_host_mapped = false;
++	}
+ 	delete encoder;
+ 	device->next_frame_context();
+ }
+@@ -1632,6 +1711,59 @@ pyrowave_decoder_push_pdf2(pyrowave_decoder decoder, const void *data, size_t si
+ 	       PYROWAVE_SUCCESS : PYROWAVE_ERROR_INVALID_ARGUMENT;
+ }
+ 
++pyrowave_result
++pyrowave_decoder_acquire_pdf2_slot(pyrowave_decoder decoder, uint32_t *slot_id,
++                                   void **mapped_ptr, size_t *capacity)
++{
++	Util::set_thread_logging_interface(&null_logger);
++	if (!decoder)
++		return PYROWAVE_ERROR_INVALID_ARGUMENT;
++	return decoder->decoder.acquire_pdf2_slot(slot_id, mapped_ptr, capacity)
++		? PYROWAVE_SUCCESS : PYROWAVE_ERROR_GENERIC;
++}
++
++void pyrowave_decoder_release_pdf2_slot(pyrowave_decoder decoder, uint32_t slot_id)
++{
++	Util::set_thread_logging_interface(&null_logger);
++	if (decoder)
++		decoder->decoder.release_pdf2_slot(slot_id);
++}
++
++void pyrowave_decoder_set_pdf2_slot_gpu_busy(pyrowave_decoder decoder, uint32_t slot_id, int busy)
++{
++	Util::set_thread_logging_interface(&null_logger);
++	if (decoder)
++		decoder->decoder.set_pdf2_slot_gpu_busy(slot_id, busy != 0);
++}
++
++uint32_t pyrowave_decoder_active_pdf2_slot(pyrowave_decoder decoder)
++{
++	Util::set_thread_logging_interface(&null_logger);
++	return decoder ? decoder->decoder.active_pdf2_slot() : UINT32_MAX;
++}
++
++pyrowave_result
++pyrowave_decoder_push_pdf2_slot(pyrowave_decoder decoder, uint32_t slot_id, size_t size,
++                                const void *seq_header_8, const uint32_t *offsets,
++                                size_t num_offsets, uint32_t total_blocks, int stats)
++{
++	Util::set_thread_logging_interface(&null_logger);
++	return decoder && decoder->decoder.push_pdf2_slot(
++	           slot_id, size, seq_header_8, offsets, num_offsets, total_blocks, stats != 0)
++		? PYROWAVE_SUCCESS : PYROWAVE_ERROR_INVALID_ARGUMENT;
++}
++
++pyrowave_result
++pyrowave_decoder_push_pdf2_indexed(pyrowave_decoder decoder, const void *data, size_t size,
++                                   const uint32_t *offsets, size_t num_offsets,
++                                   uint32_t total_blocks, int stats, uint32_t *out_slot_id)
++{
++	Util::set_thread_logging_interface(&null_logger);
++	return decoder && decoder->decoder.push_pdf2_indexed(
++	           data, size, offsets, num_offsets, total_blocks, stats != 0, out_slot_id)
++		? PYROWAVE_SUCCESS : PYROWAVE_ERROR_INVALID_ARGUMENT;
++}
++
+ // For error correction purposes, it may be okay to decode a frame which dropped some packets.
+ bool pyrowave_decoder_decode_is_ready(pyrowave_decoder decoder, bool allow_partial_frame)
+ {
+diff --git a/pyrowave_decoder.cpp b/pyrowave_decoder.cpp
+index 88cf631..34a1a80 100644
+--- a/pyrowave_decoder.cpp
++++ b/pyrowave_decoder.cpp
+@@ -10,6 +10,7 @@
+ #include <bitset>
+ #include <cstdlib>
+ #include <cstring>
++#include <mutex>
+ #include <vector>
+ 
+ namespace PyroWave
+@@ -169,7 +170,24 @@ struct Decoder::Impl final : public WaveletBuffers
+ 	// like haar32 mode 3. Default off.
+ 	bool cdf53v2 = false;
+ 	bool pdf2 = false;
+-	BufferHandle pdf2_payload;
++	static constexpr uint32_t NumPdf2Slots = 4;
++	static constexpr size_t Pdf2SlotCapacity = 4 * 1024 * 1024;
++	std::mutex pdf2_slot_mutex;
++	BufferHandle pdf2_slots[NumPdf2Slots];
++	uint8_t *pdf2_slot_ptrs[NumPdf2Slots] = {};
++	uint32_t pdf2_slot_leased_mask = 0;
++	uint32_t pdf2_slot_gpu_busy_mask = 0;
++	uint32_t pdf2_round_robin = 0;
++	uint32_t active_pdf2_slot = UINT32_MAX;
++	bool pdf2_eligible() const;
++	bool ensure_pdf2_slots_locked();
++	bool acquire_pdf2_slot(uint32_t *slot_id, void **mapped_ptr, size_t *capacity);
++	void release_pdf2_slot(uint32_t slot_id);
++	void set_pdf2_slot_gpu_busy(uint32_t slot_id, bool busy);
++	bool push_pdf2_slot(uint32_t slot_id, size_t size, const void *seq_header_8,
++	                    const uint32_t *offsets, size_t num_offsets, uint32_t total_blocks, bool stats);
++	bool push_pdf2_indexed(const void *data, size_t size, const uint32_t *offsets, size_t num_offsets,
++	                       uint32_t total_blocks, bool stats, uint32_t *out_slot_id);
+ 	bool push_pdf2(const void *data, size_t size, bool stats);
+ 	bool can_cdf53v2(bool dual_chroma = false) const
+ 	{
+@@ -281,31 +299,148 @@ bool Decoder::Impl::upload_payload(CommandBuffer &cmd)
+ 	return true;
+ }
+ 
+-// A caller using this path passes one validated PDF2 codec frame after
+-// clear(), and waits for GPU completion before the next push. Never borrow
+-// the transport buffer or use this allocation for speculative recording.
+-bool Decoder::Impl::push_pdf2(const void *data, size_t size, bool stats)
++bool Decoder::Impl::pdf2_eligible() const
+ {
+-	if (last_seq != UINT32_MAX || !data || size < sizeof(BitstreamHeader) || (size & 3))
+-		return false;
+-
+-	constexpr size_t capacity = 4 * 1024 * 1024;
+ 	const auto &features = device->get_device_features();
+-	if (!cdf53v2 || !present_444_output || width != 4928 || height != 4160 ||
+-	    packed_levels != 4 || size > capacity - 16 ||
+-	    !features.vk12_features.storageBuffer8BitAccess || !features.vk11_features.storageBuffer16BitAccess)
+-		return push_packet(data, size);
++	return cdf53v2 && present_444_output && width == 4928 && height == 4160 &&
++	       packed_levels == 4 &&
++	       features.vk12_features.storageBuffer8BitAccess &&
++	       features.vk11_features.storageBuffer16BitAccess;
++}
+ 
+-	if (!pdf2_payload)
++bool Decoder::Impl::ensure_pdf2_slots_locked()
++{
++	if (!pdf2_eligible())
++		return false;
++	for (uint32_t i = 0; i < NumPdf2Slots; i++)
+ 	{
++		if (pdf2_slots[i] && pdf2_slot_ptrs[i])
++			continue;
+ 		BufferCreateInfo info = {};
+ 		info.domain = BufferDomain::LinkedDeviceHost;
+ 		info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+-		info.size = capacity;
+-		pdf2_payload = device->create_buffer(info);
+-		if (!pdf2_payload)
++		info.size = Pdf2SlotCapacity;
++		auto buf = device->create_buffer(info);
++		if (!buf)
++			return false;
++		auto *ptr = static_cast<uint8_t *>(device->map_host_buffer(*buf, MEMORY_ACCESS_WRITE_BIT));
++		if (!ptr)
++			return false;
++		pdf2_slots[i] = std::move(buf);
++		pdf2_slot_ptrs[i] = ptr;
++	}
++	return true;
++}
++
++bool Decoder::Impl::acquire_pdf2_slot(uint32_t *slot_id, void **mapped_ptr, size_t *capacity)
++{
++	if (!slot_id || !mapped_ptr || !capacity)
++		return false;
++	std::lock_guard<std::mutex> lock(pdf2_slot_mutex);
++	if (!ensure_pdf2_slots_locked())
++		return false;
++	const uint32_t busy = pdf2_slot_leased_mask | pdf2_slot_gpu_busy_mask;
++	for (uint32_t step = 0; step < NumPdf2Slots; step++)
++	{
++		const uint32_t idx = (pdf2_round_robin + step) % NumPdf2Slots;
++		if ((busy & (1u << idx)) == 0)
++		{
++			pdf2_slot_leased_mask |= (1u << idx);
++			pdf2_round_robin = (idx + 1) % NumPdf2Slots;
++			*slot_id = idx;
++			*mapped_ptr = pdf2_slot_ptrs[idx];
++			*capacity = Pdf2SlotCapacity - 16;
++			return true;
++		}
++	}
++	return false;
++}
++
++void Decoder::Impl::release_pdf2_slot(uint32_t slot_id)
++{
++	if (slot_id >= NumPdf2Slots)
++		return;
++	std::lock_guard<std::mutex> lock(pdf2_slot_mutex);
++	pdf2_slot_leased_mask &= ~(1u << slot_id);
++}
++
++void Decoder::Impl::set_pdf2_slot_gpu_busy(uint32_t slot_id, bool busy)
++{
++	if (slot_id >= NumPdf2Slots)
++		return;
++	std::lock_guard<std::mutex> lock(pdf2_slot_mutex);
++	if (busy)
++		pdf2_slot_gpu_busy_mask |= (1u << slot_id);
++	else
++		pdf2_slot_gpu_busy_mask &= ~(1u << slot_id);
++}
++
++bool Decoder::Impl::push_pdf2_slot(uint32_t slot_id, size_t size, const void *seq_header_8,
++                                   const uint32_t *offsets, size_t num_offsets,
++                                   uint32_t total_blocks, bool stats)
++{
++	if (last_seq != UINT32_MAX || slot_id >= NumPdf2Slots || !seq_header_8 || !offsets ||
++	    size < sizeof(BitstreamHeader) || (size & 3) || size > Pdf2SlotCapacity - 16 ||
++	    num_offsets != size_t(block_count_32x32) || stats)
++		return false;
++
++	uint8_t *slot_ptr = nullptr;
++	{
++		std::lock_guard<std::mutex> lock(pdf2_slot_mutex);
++		if (!pdf2_slots[slot_id] || !pdf2_slot_ptrs[slot_id])
++			return false;
++		slot_ptr = pdf2_slot_ptrs[slot_id];
++	}
++
++	BitstreamHeader header;
++	memcpy(&header, seq_header_8, sizeof(header));
++	if (!header.extended || !push_packet(&header, sizeof(header)) ||
++	    total_blocks_in_sequence <= 0 || total_blocks_in_sequence > block_count_32x32 ||
++	    total_blocks != uint32_t(total_blocks_in_sequence))
++		return false;
++
++	memcpy(dequant_offset_buffer_cpu.data(), offsets, num_offsets * sizeof(uint32_t));
++	decoded_blocks = total_blocks_in_sequence;
++	memset(slot_ptr + size, 0, 16);
++	device->unmap_host_buffer(*pdf2_slots[slot_id], MEMORY_ACCESS_WRITE_BIT, 0, size + 16);
++	active_pdf2_slot = slot_id;
++	pdf2 = true;
++	return true;
++}
++
++bool Decoder::Impl::push_pdf2_indexed(const void *data, size_t size, const uint32_t *offsets,
++                                      size_t num_offsets, uint32_t total_blocks, bool stats,
++                                      uint32_t *out_slot_id)
++{
++	if (out_slot_id)
++		*out_slot_id = UINT32_MAX;
++	if (last_seq != UINT32_MAX || !data || size < sizeof(BitstreamHeader) || (size & 3))
++		return false;
++
++	if (!pdf2_eligible() || size > Pdf2SlotCapacity - 16)
++		return push_packet(data, size);
++
++	uint32_t chosen_slot = UINT32_MAX;
++	uint8_t *slot_ptr = nullptr;
++	{
++		std::lock_guard<std::mutex> lock(pdf2_slot_mutex);
++		if (!ensure_pdf2_slots_locked())
+ 			return push_packet(data, size);
++		const uint32_t busy = pdf2_slot_leased_mask | pdf2_slot_gpu_busy_mask;
++		for (uint32_t step = 0; step < NumPdf2Slots; step++)
++		{
++			const uint32_t idx = (pdf2_round_robin + step) % NumPdf2Slots;
++			if ((busy & (1u << idx)) == 0)
++			{
++				chosen_slot = idx;
++				slot_ptr = pdf2_slot_ptrs[idx];
++				pdf2_round_robin = (idx + 1) % NumPdf2Slots;
++				break;
++			}
++		}
+ 	}
++	if (chosen_slot == UINT32_MAX || !slot_ptr)
++		return push_packet(data, size);
+ 
+ 	// Use the codec's sequence parser. Direct offsets count the sequence
+ 	// header too, so the whole frame can be copied in one operation.
+@@ -316,41 +451,56 @@ bool Decoder::Impl::push_pdf2(const void *data, size_t size, bool stats)
+ 	    total_blocks_in_sequence <= 0 || total_blocks_in_sequence > block_count_32x32)
+ 		return false;
+ 
+-	for (size_t pos = sizeof(header); pos < size;)
++	if (offsets && num_offsets == size_t(block_count_32x32) && !stats &&
++	    total_blocks == uint32_t(total_blocks_in_sequence))
+ 	{
+-		if (size - pos < sizeof(header))
+-			return false;
+-		memcpy(&header, bytes + pos, sizeof(header));
+-		const size_t n = size_t(header.payload_words) * sizeof(uint32_t);
+-		if (header.extended || header.sequence != last_seq || n < sizeof(header) ||
+-		    n > size - pos || header.block_index >= uint32_t(block_count_32x32))
+-			return false;
+-		auto &offset = dequant_offset_buffer_cpu[header.block_index];
+-		if (offset != UINT32_MAX)
+-			return false;
+-		offset = uint32_t(pos / sizeof(uint32_t));
+-		++decoded_blocks;
+-		if (stats)
+-			count_block(header);
+-		pos += n;
++		memcpy(dequant_offset_buffer_cpu.data(), offsets, num_offsets * sizeof(uint32_t));
++		decoded_blocks = total_blocks_in_sequence;
+ 	}
+-	if (decoded_blocks != total_blocks_in_sequence)
+-		return false;
+-
+-	auto *dst = device->map_host_buffer(*pdf2_payload, MEMORY_ACCESS_WRITE_BIT, 0, size + 16);
+-	if (!dst)
++	else
+ 	{
+-		clear();
+-		return push_packet(data, size);
++		for (size_t pos = sizeof(header); pos < size;)
++		{
++			if (size - pos < sizeof(header))
++				return false;
++			memcpy(&header, bytes + pos, sizeof(header));
++			const size_t n = size_t(header.payload_words) * sizeof(uint32_t);
++			if (header.extended || header.sequence != last_seq || n < sizeof(header) ||
++			    n > size - pos || header.block_index >= uint32_t(block_count_32x32))
++				return false;
++			auto &offset = dequant_offset_buffer_cpu[header.block_index];
++			if (offset != UINT32_MAX)
++				return false;
++			offset = uint32_t(pos / sizeof(uint32_t));
++			++decoded_blocks;
++			if (stats)
++				count_block(header);
++			pos += n;
++		}
++		if (decoded_blocks != total_blocks_in_sequence)
++			return false;
+ 	}
+-	memcpy(dst, data, size);
+-	memset(static_cast<uint8_t *>(dst) + size, 0, 16);
+-	device->unmap_host_buffer(*pdf2_payload, MEMORY_ACCESS_WRITE_BIT, 0, size + 16);
++
++	memcpy(slot_ptr, data, size);
++	memset(slot_ptr + size, 0, 16);
++	device->unmap_host_buffer(*pdf2_slots[chosen_slot], MEMORY_ACCESS_WRITE_BIT, 0, size + 16);
+ 	// The queue submit makes the flushed host writes visible to compute.
++	active_pdf2_slot = chosen_slot;
+ 	pdf2 = true;
++	if (out_slot_id)
++		*out_slot_id = chosen_slot;
+ 	return true;
+ }
+ 
++// A caller using this path passes one validated PDF2 codec frame after
++// clear(), and waits for GPU completion before the next push. Multi-slot
++// allocation also permits safe ping-pong prerecord without overwriting an
++// in-flight frame's GPU buffer.
++bool Decoder::Impl::push_pdf2(const void *data, size_t size, bool stats)
++{
++	return push_pdf2_indexed(data, size, nullptr, 0, 0, stats, nullptr);
++}
++
+ void Decoder::Impl::count_block(const BitstreamHeader &header)
+ {
+ 	const int cls = block_class[header.block_index];
+@@ -684,7 +834,7 @@ bool Decoder::Impl::dequant(CommandBuffer &cmd)
+ 				cmd.set_storage_buffer(0, 1, *dequant_offset_buffer);
+ 
+ 				if (pdf2)
+-					cmd.set_storage_buffer(0, 2, *pdf2_payload);
++					cmd.set_storage_buffer(0, 2, *pdf2_slots[active_pdf2_slot]);
+ 				else if (payload_r8_image && payload_r16_image && payload_r32_image)
+ 				{
+ 					cmd.set_texture(0, 2, payload_r32_image->get_view());
+@@ -1649,6 +1799,7 @@ void Decoder::Impl::clear()
+ 	decoded_frame_for_current_sequence = false;
+ 	total_blocks_in_sequence = block_count_32x32;
+ 	pdf2 = false;
++	active_pdf2_slot = UINT32_MAX;
+ 	payload_data_cpu.clear();
+ }
+ 
+@@ -1837,6 +1988,40 @@ bool Decoder::push_pdf2(const void *data, size_t size, bool stats)
+ 	return impl->push_pdf2(data, size, stats);
+ }
+ 
++bool Decoder::acquire_pdf2_slot(uint32_t *slot_id, void **mapped_ptr, size_t *capacity)
++{
++	return impl->acquire_pdf2_slot(slot_id, mapped_ptr, capacity);
++}
++
++void Decoder::release_pdf2_slot(uint32_t slot_id)
++{
++	impl->release_pdf2_slot(slot_id);
++}
++
++void Decoder::set_pdf2_slot_gpu_busy(uint32_t slot_id, bool busy)
++{
++	impl->set_pdf2_slot_gpu_busy(slot_id, busy);
++}
++
++uint32_t Decoder::active_pdf2_slot() const
++{
++	return impl->pdf2 ? impl->active_pdf2_slot : UINT32_MAX;
++}
++
++bool Decoder::push_pdf2_slot(uint32_t slot_id, size_t size, const void *seq_header_8,
++                             const uint32_t *offsets, size_t num_offsets,
++                             uint32_t total_blocks, bool stats)
++{
++	return impl->push_pdf2_slot(slot_id, size, seq_header_8, offsets, num_offsets, total_blocks, stats);
++}
++
++bool Decoder::push_pdf2_indexed(const void *data, size_t size, const uint32_t *offsets,
++                                size_t num_offsets, uint32_t total_blocks, bool stats,
++                                uint32_t *out_slot_id)
++{
++	return impl->push_pdf2_indexed(data, size, offsets, num_offsets, total_blocks, stats, out_slot_id);
++}
++
+ bool Decoder::push_packet(const void *data, size_t size)
+ {
+ 	return impl->push_packet(data, size);
+@@ -1968,6 +2153,10 @@ bool Decoder::decode_is_ready(bool allow_partial_frame, int num_pristine_bands,
+ namespace PyroWave {
+ void Decoder::set_timestamp_recording(bool enabled) { impl->timestamp_recording = enabled; }
+ bool Decoder::prerecord_upload_fits() const {
++    if (impl->pdf2) {
++        return impl->active_pdf2_slot < Impl::NumPdf2Slots &&
++               bool(impl->pdf2_slots[impl->active_pdf2_slot]);
++    }
+     if (!impl->payload_data) return false;
+     const uint64_t capacity = impl->payload_data->get_create_info().size;
+     // Same +16 robustness padding as upload_payload. No growth/replacement of
+diff --git a/pyrowave_decoder.hpp b/pyrowave_decoder.hpp
+index 93f4533..915750f 100644
+--- a/pyrowave_decoder.hpp
++++ b/pyrowave_decoder.hpp
+@@ -33,6 +33,14 @@ public:
+ 
+ 	void clear();
+ 	bool push_pdf2(const void *data, size_t size, bool stats);
++	bool acquire_pdf2_slot(uint32_t *slot_id, void **mapped_ptr, size_t *capacity);
++	void release_pdf2_slot(uint32_t slot_id);
++	void set_pdf2_slot_gpu_busy(uint32_t slot_id, bool busy);
++	uint32_t active_pdf2_slot() const;
++	bool push_pdf2_slot(uint32_t slot_id, size_t size, const void *seq_header_8,
++	                    const uint32_t *offsets, size_t num_offsets, uint32_t total_blocks, bool stats);
++	bool push_pdf2_indexed(const void *data, size_t size, const uint32_t *offsets, size_t num_offsets,
++	                       uint32_t total_blocks, bool stats, uint32_t *out_slot_id);
+ 	bool push_packet(const void *data, size_t size);
+ 
+ 	// If fragment path is enabled, the command buffer must support graphics operations.
+diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
+index 6eef579..34c0283 100644
+--- a/pyrowave_encoder.cpp
++++ b/pyrowave_encoder.cpp
+@@ -344,7 +344,10 @@ bool Encoder::Impl::block_packing(CommandBuffer &cmd, const BitstreamBuffers &bu
+ 				auto quant_res = quant_scale < 0.0f ? get_quant_resolution(level, component, band) : quant_scale;
+ 				packing_push.quant_resolution_code = encode_quant(1.0f / quant_res);
+ 				packing_push.sequence_count = sequence_count;
+-				packing_push.pdf2_step = buffers.pdf2 ? 2u << level : 0u;
++				// constants.h: pdf2_gutter(wg, step) returns false when step == 0 or step >= 32,
++				// while block_packing.comp uses pdf2_step != 0 to emit dense atomic whole-frame output.
++				packing_push.pdf2_step = buffers.pdf2_skip_gutters ? (2u << level)
++				                       : (buffers.dense_frame ? 32u : 0u);
+ 
+ 				auto &meta = block_meta[component][level][band];
+ 
+@@ -364,9 +367,9 @@ bool Encoder::Impl::block_packing(CommandBuffer &cmd, const BitstreamBuffers &bu
+ 	}
+ 
+ 	auto end_packing = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+-	// PDF2 also copies alignment padding initialized by the transfer clear.
+-	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | (buffers.pdf2 ? VK_PIPELINE_STAGE_2_CLEAR_BIT : 0),
+-	            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | (buffers.pdf2 ? VK_ACCESS_2_TRANSFER_WRITE_BIT : 0),
++	// Dense packing also copies alignment padding initialized by the transfer clear.
++	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | (buffers.dense_frame ? VK_PIPELINE_STAGE_2_CLEAR_BIT : 0),
++	            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | (buffers.dense_frame ? VK_ACCESS_2_TRANSFER_WRITE_BIT : 0),
+ 	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_COPY_BIT,
+ 	            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT);
+ 
+@@ -1313,10 +1316,10 @@ bool Encoder::Impl::encode_quant_and_coding(
+ {
+ 	cmd.enable_subgroup_size_control(true);
+ 
+-	if (!quant(cmd, quant_scale, roi, buffers.pdf2))
++	if (!quant(cmd, quant_scale, roi, buffers.pdf2_skip_gutters))
+ 		return false;
+ 
+-	if (!analyze_rdo(cmd, buffers.pdf2))
++	if (!analyze_rdo(cmd, buffers.pdf2_skip_gutters))
+ 		return false;
+ 
+ 	if (!resolve_rdo(cmd, buffers.target_size))
+@@ -1363,14 +1366,14 @@ bool Encoder::Impl::encode(CommandBuffer &cmd, const ViewBuffers &views, const B
+ 	cmd.fill_buffer(*bucket_buffer, 0);
+ 	cmd.fill_buffer(*quant_buffer, 0);
+ 
+-	if (buffers.pdf2)
++	if (buffers.dense_frame)
+ 	{
+ 		cmd.fill_buffer(*buffers.meta.buffer, 0);
+ 		cmd.fill_buffer(*buffers.bitstream.buffer, 0);
+ 	}
+ 
+ 	cmd.enable_subgroup_size_control(true);
+-	if (!dwt(cmd, views, buffers.pdf2))
++	if (!dwt(cmd, views, buffers.dense_frame))
+ 		return false;
+ 	cmd.enable_subgroup_size_control(false);
+ 
+diff --git a/pyrowave_encoder.hpp b/pyrowave_encoder.hpp
+index b0c4b02..2c25eff 100644
+--- a/pyrowave_encoder.hpp
++++ b/pyrowave_encoder.hpp
+@@ -33,8 +33,10 @@ public:
+ 			uint64_t size;
+ 		} meta, bitstream;
+ 		size_t target_size;
+-		// Layout 1 only. Zero-filled gutters and whole-frame readback.
+-		bool pdf2 = false;
++		// Dense GPU-atomic single-frame packing (no CPU packetize).
++		bool dense_frame = false;
++		// Layout 1 only. Zero-filled gutters skip empty workgroups.
++		bool pdf2_skip_gutters = false;
+ 	};
+ 
+ 	bool init(Vulkan::Device *device, int width, int height, ChromaSubsampling chroma, bool legall53 = false, bool haar = false);
